@@ -158,7 +158,17 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    match expect_msg::<_, FileReq>(r, MAX_CONTROL_MSG).await? {
+    let req = expect_msg::<_, FileReq>(r, MAX_CONTROL_MSG).await?;
+    serve_req(req, r, w, inbox).await
+}
+
+/// [`serve`] with the request already read.
+pub async fn serve_req<R, W>(req: FileReq, r: &mut R, w: &mut W, inbox: &Path) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    match req {
         FileReq::Push { name, size } => {
             let Some(name) = sanitize_name(&name) else {
                 write_msg(w, &FileResp::Reject { reason: "invalid file name".into() }).await?;

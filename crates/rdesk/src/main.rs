@@ -22,8 +22,10 @@ use rdesk_common::transport;
 #[cfg(feature = "host")]
 use rdesk_common::transport::HostIdentity;
 #[cfg(feature = "client")]
+use rdesk_proto::GroupPerms;
+#[cfg(feature = "client")]
 use rdesk_proto::api::{
-    GroupRole, Machine, MachineRequest, NewEnrollKey, SetShares, ShareRole, UpdateMachine, Visibility,
+    Machine, MachineRequest, NewEnrollKey, SetShares, ShareRole, ShareSpec, ShareTo, UpdateMachine, Visibility,
 };
 #[cfg(feature = "host")]
 use ssh_key::PublicKey;
@@ -370,16 +372,19 @@ enum MachinesCmd {
     /// Show whom a computer is shared with.
     Shares { machine: String },
     /// Set whom a computer is shared with (replaces the list; also sets it to "shared").
-    /// Add `:view` or `:files` for view-only or files-only (default: full control).
+    /// Add `:profile` for an access profile (control, view, files, terminal, or one the
+    /// server's admins created; default: full control).
     Share {
         machine: String,
-        /// `email[:control|view|files]` (repeat for several).
+        /// `email[:profile]` (repeat for several).
         #[arg(long = "user")]
         users: Vec<String>,
-        /// `group[:control|view|files]` (repeat for several).
+        /// `group[:profile]` (repeat for several).
         #[arg(long = "group")]
         groups: Vec<String>,
     },
+    /// The access profiles a share can grant.
+    Profiles,
     /// Show or set (owner only) the other managers of a computer.
     Managers {
         machine: String,
@@ -449,7 +454,7 @@ enum GroupsCmd {
     Delete {
         group: String,
     },
-    /// Add a member (or change their role with `role`).
+    /// Add a member (or change what they may do with `role`).
     Add {
         group: String,
         email: String,
@@ -457,11 +462,26 @@ enum GroupsCmd {
         #[arg(long)]
         admin: bool,
     },
+    /// What a member may do in the group: `admin`, `member`, or some of add-members,
+    /// remove-members, roles, add-machines, remove-machines, rename, delete (comma-separated).
     Role {
         group: String,
         email: String,
-        #[arg(value_parser = ["admin", "member"])]
         role: String,
+    },
+    /// Share a computer you manage with the group (or change its access profile there).
+    AddComputer {
+        group: String,
+        machine: String,
+        /// The access profile (control, view, files, terminal, or one the server's admins
+        /// created).
+        #[arg(long, default_value = "control")]
+        profile: String,
+    },
+    /// Take a computer out of the group.
+    RemoveComputer {
+        group: String,
+        machine: String,
     },
     Remove {
         group: String,
@@ -1248,19 +1268,21 @@ async fn machines_cmd(cmd: MachinesCmd) -> Result<()> {
         }
         MachinesCmd::Keys(KeysCmd::Create { name, days, once, visibility, groups }) => {
             let all_groups = api.all_groups().await?;
-            let mut gids = Vec::new();
+            let profiles = api.profiles().await?;
+            let mut lines = Vec::new();
             for spec in &groups {
-                let (g, role) = split_role(spec)?;
+                let (g, profile) = split_profile(spec, &profiles)?;
                 let found = all_groups.iter().find(|x| x.name.eq_ignore_ascii_case(&g));
-                gids.push((found.ok_or_else(|| anyhow!("no group {g}"))?.id, role));
+                let id = found.ok_or_else(|| anyhow!("no group {g}"))?.id;
+                lines.push(ShareSpec { id, group: true, profile, until: None });
             }
-            let visibility = if gids.is_empty() { visibility.into() } else { Visibility::Shared };
+            let visibility = if lines.is_empty() { visibility.into() } else { Visibility::Shared };
             let req = NewEnrollKey {
                 name,
                 reusable: !once,
                 expires_in_days: days,
                 visibility,
-                shares: SetShares { users: Vec::new(), groups: gids },
+                shares: SetShares::from_specs(lines, role_of(&profiles)),
             };
             let c = api.create_enroll_key(&req).await?;
             println!("{}", c.key);
@@ -1318,13 +1340,13 @@ async fn machines_cmd(cmd: MachinesCmd) -> Result<()> {
         MachinesCmd::Rename { machine, name } => {
             let list = api.machines().await?;
             let m = find_machine(&list, &machine)?;
-            let change = UpdateMachine { name: Some(name), visibility: None };
+            let change = UpdateMachine { name: Some(name), ..Default::default() };
             println!("Renamed to {}.", api.update_machine(m.id, &change).await?.name);
         }
         MachinesCmd::Visibility { machine, visibility } => {
             let list = api.machines().await?;
             let m = find_machine(&list, &machine)?;
-            let change = UpdateMachine { name: None, visibility: Some(visibility.into()) };
+            let change = UpdateMachine { visibility: Some(visibility.into()), ..Default::default() };
             let m = api.update_machine(m.id, &change).await?;
             println!("{}: {}.", m.name, vis_label(m.visibility));
         }
@@ -1333,11 +1355,45 @@ async fn machines_cmd(cmd: MachinesCmd) -> Result<()> {
             let m = find_machine(&list, &machine)?;
             let sh = api.shares(m.id).await?;
             println!("{} ({}):", m.name, vis_label(m.visibility));
-            for (u, r) in sh.users {
-                println!("  user  {} ({})", u.email, r.label());
+            match sh.lines {
+                Some(lines) => {
+                    let profiles = api.profiles().await?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    for l in lines {
+                        let profile = profiles.iter().find(|p| p.id == l.profile);
+                        let mut what = profile.map_or_else(|| format!("profile {}", l.profile), |p| p.name.clone());
+                        if let Some(u) = l.until {
+                            what = format!("{what}, {}", rdesk_common::i18n::ends_label(u, now));
+                        }
+                        match l.to {
+                            ShareTo::User(u) => println!("  user  {} ({what})", u.email),
+                            ShareTo::Group(g) => println!("  group {} ({what})", g.name),
+                        }
+                    }
+                }
+                None => {
+                    for (u, r) in sh.users {
+                        println!("  user  {} ({})", u.email, r.label());
+                    }
+                    for (g, r) in sh.groups {
+                        println!("  group {} ({})", g.name, r.label());
+                    }
+                }
             }
-            for (g, r) in sh.groups {
-                println!("  group {} ({})", g.name, r.label());
+        }
+        MachinesCmd::Profiles => {
+            for p in api.profiles().await? {
+                let mut extra = String::new();
+                if p.ask {
+                    extra.push_str(", asks first");
+                }
+                if let Some(h) = &p.hours {
+                    extra.push_str(&format!(", {}", rdesk_common::i18n::hours_label(h)));
+                }
+                println!("{}	{}{extra}", p.name, p.perms.label());
             }
         }
         MachinesCmd::Share { machine, users, groups } => {
@@ -1345,21 +1401,23 @@ async fn machines_cmd(cmd: MachinesCmd) -> Result<()> {
             let m = find_machine(&list, &machine)?;
             let dir = api.directory().await?;
             let all_groups = api.all_groups().await?;
-            let mut uids = Vec::new();
+            let profiles = api.profiles().await?;
+            let mut lines = Vec::new();
             for spec in &users {
-                let (e, role) = split_role(spec)?;
+                let (e, profile) = split_profile(spec, &profiles)?;
                 let e = e.to_lowercase();
-                uids.push((dir.iter().find(|u| u.email == e).ok_or_else(|| anyhow!("no user {e}"))?.id, role));
+                let id = dir.iter().find(|u| u.email == e).ok_or_else(|| anyhow!("no user {e}"))?.id;
+                lines.push(ShareSpec { id, group: false, profile, until: None });
             }
-            let mut gids = Vec::new();
             for spec in &groups {
-                let (g, role) = split_role(spec)?;
+                let (g, profile) = split_profile(spec, &profiles)?;
                 let found = all_groups.iter().find(|x| x.name.eq_ignore_ascii_case(&g));
-                gids.push((found.ok_or_else(|| anyhow!("no group {g}"))?.id, role));
+                let id = found.ok_or_else(|| anyhow!("no group {g}"))?.id;
+                lines.push(ShareSpec { id, group: true, profile, until: None });
             }
-            api.set_shares(m.id, uids, gids).await?;
+            api.set_shares(m.id, &SetShares::from_specs(lines, role_of(&profiles))).await?;
             if m.visibility != Visibility::Shared {
-                let change = UpdateMachine { name: None, visibility: Some(Visibility::Shared) };
+                let change = UpdateMachine { visibility: Some(Visibility::Shared), ..Default::default() };
                 api.update_machine(m.id, &change).await?;
             }
             println!("{} is shared with {} user(s) and {} group(s).", m.name, users.len(), groups.len());
@@ -1415,14 +1473,32 @@ async fn machines_cmd(cmd: MachinesCmd) -> Result<()> {
 
 /// `name[:control|view|files]`.
 #[cfg(feature = "client")]
-fn split_role(spec: &str) -> Result<(String, ShareRole)> {
+/// `name[:profile]`: the name, and the access profile's id (full control by default). A
+/// profile is a role's word (control, view, files, terminal) or a profile's name.
+fn split_profile(spec: &str, profiles: &[rdesk_proto::api::Profile]) -> Result<(String, i64)> {
     match spec.rsplit_once(':') {
-        Some((name, role)) => match ShareRole::parse(role.trim()) {
-            Some(r) => Ok((name.trim().to_string(), r)),
-            None => bail!("{role}: use control, view or files"),
-        },
-        None => Ok((spec.trim().to_string(), ShareRole::Control)),
+        Some((name, word)) => Ok((name.trim().to_string(), profile_id(word, profiles)?)),
+        None => Ok((spec.trim().to_string(), rdesk_proto::api::PROFILE_CONTROL)),
     }
+}
+
+fn profile_id(word: &str, profiles: &[rdesk_proto::api::Profile]) -> Result<i64> {
+    let word = word.trim();
+    if let Some(r) = ShareRole::parse(word) {
+        return Ok(r.profile());
+    }
+    match profiles.iter().find(|p| p.name.eq_ignore_ascii_case(word)) {
+        Some(p) => Ok(p.id),
+        None => {
+            let names: Vec<&str> = profiles.iter().filter(|p| p.builtin.is_none()).map(|p| p.name.as_str()).collect();
+            bail!("{word}: use control, view, files, terminal or a profile ({})", names.join(", "))
+        }
+    }
+}
+
+/// For servers that only know roles: each profile's closest role.
+fn role_of(profiles: &[rdesk_proto::api::Profile]) -> impl Fn(i64) -> ShareRole + '_ {
+    move |id| profiles.iter().find(|p| p.id == id).map_or(ShareRole::View, |p| ShareRole::closest(p.perms))
 }
 
 #[cfg(feature = "client")]
@@ -1447,13 +1523,14 @@ async fn groups_cmd(cmd: GroupsCmd) -> Result<()> {
         GroupsCmd::List => {
             for g in api.groups().await? {
                 let mine = match g.my_role {
-                    Some(GroupRole::Admin) => " (you: admin)",
-                    Some(GroupRole::Member) => " (you: member)",
-                    None => "",
+                    Some(_) => format!(" (you: {})", g.my_perms().to_text()),
+                    None => String::new(),
                 };
                 println!("{}{mine}", g.name);
                 for m in g.members {
-                    println!("  {}{}", m.user.email, if m.role == GroupRole::Admin { " (admin)" } else { "" });
+                    let what = m.perms();
+                    let what = if what == GroupPerms::NONE { String::new() } else { format!(" ({})", what.to_text()) };
+                    println!("  {}{what}", m.user.email);
                 }
             }
         }
@@ -1469,15 +1546,39 @@ async fn groups_cmd(cmd: GroupsCmd) -> Result<()> {
         }
         GroupsCmd::Add { group, email, admin } => {
             let g = find(&group).await?;
-            let role = if admin { GroupRole::Admin } else { GroupRole::Member };
-            api.add_member(g.id, &email, role).await?;
+            let perms = if admin { GroupPerms::ALL } else { GroupPerms::NONE };
+            api.add_member(g.id, &email, perms).await?;
             println!("{} is in {}.", email.trim(), g.name);
         }
         GroupsCmd::Role { group, email, role } => {
             let g = find(&group).await?;
-            let role = if role == "admin" { GroupRole::Admin } else { GroupRole::Member };
-            api.set_member_role(g.id, member(&g, &email)?, role).await?;
+            let known = role
+                .split(',')
+                .map(str::trim)
+                .all(|w| matches!(w, "admin" | "member") || rdesk_proto::GroupPerm::from_word(w).is_some());
+            if !known {
+                bail!(
+                    "{role}: use admin, member, or some of add-members, remove-members, roles, add-machines, \
+                     remove-machines, rename, delete"
+                );
+            }
+            api.set_member_perms(g.id, member(&g, &email)?, GroupPerms::parse(&role)).await?;
             println!("Done.");
+        }
+        GroupsCmd::AddComputer { group, machine, profile } => {
+            let g = find(&group).await?;
+            let list = api.machines().await?;
+            let m = find_machine(&list, &machine)?;
+            let profile = profile_id(&profile, &api.profiles().await?)?;
+            api.set_group_machine(g.id, m.id, rdesk_proto::api::GroupShare { profile, until: None }).await?;
+            println!("{} is in {}.", m.name, g.name);
+        }
+        GroupsCmd::RemoveComputer { group, machine } => {
+            let g = find(&group).await?;
+            let list = api.machines().await?;
+            let m = find_machine(&list, &machine)?;
+            api.remove_group_machine(g.id, m.id).await?;
+            println!("{} is out of {}.", m.name, g.name);
         }
         GroupsCmd::Remove { group, email } => {
             let g = find(&group).await?;

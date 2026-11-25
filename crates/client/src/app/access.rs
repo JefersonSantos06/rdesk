@@ -5,31 +5,52 @@
 //! * **Only me** (`Private`): the owner and the managers. The list of people and groups
 //!   stays saved on the server but grants nothing.
 //! * **People and groups** (`Shared`): the owner, the managers, and each person and group
-//!   in the list with its role (a member of a group gets the group's role; the widest wins).
-//! * **Everyone on the server** (`Everyone`): every account on the server, with full
-//!   control. The list stays saved but adds nothing.
+//!   in the list with its access profile, for good or until a given time (a member of a group
+//!   gets the group's profile; several add up).
+//! * **Everyone on the server** (`Everyone`): every account on the server, with the profile
+//!   chosen for everyone. The list stays saved but adds nothing.
+//!
+//! An access profile ([`Profile`]) is what a line grants: the built-in ones (full control,
+//! view only, files only, terminal only) and those the server's admins create (any mix of
+//! permissions, asking the person at the computer first, only at some hours). Servers before
+//! profiles know the built-in ones only, and shares that do not end.
 //!
 //! Managers (chosen by the owner only) always have full control, whatever the choice, and
 //! may manage the computer too. Saving sends only what changed: the list (`set_shares`),
-//! the choice (`update_machine`), the managers (`set_managers`).
+//! the choice and everyone's profile (`update_machine`), the managers (`set_managers`).
 
 use std::sync::mpsc::Receiver;
 
 use egui::{RichText, Ui};
 use rdesk_common::account::{Api, Session};
-use rdesk_common::i18n::role_label;
+use rdesk_common::i18n::{ends_label, hours_label, perms_list, profile_name};
 use rdesk_common::{t, tf};
-use rdesk_proto::api::{GroupRef, Machine, ShareRole, Shares, UpdateMachine, UserRef, Visibility};
+use rdesk_proto::api::{
+    GroupRef, Machine, PROFILE_CONTROL, Profile, SetShares, ShareRole, ShareSpec, ShareTo, Shares, UpdateMachine,
+    UserRef, Visibility,
+};
 
 use super::account::spawn;
 use crate::ui::{self, icons, pal, size, space};
 
-/// Everyone, every group, the current list, and (for the owner) the managers.
-type Load = Result<(Vec<UserRef>, Vec<GroupRef>, Shares, Option<Vec<UserRef>>), String>;
+/// Everyone, every group, the profiles, the current list, and (for the owner) the managers.
+type Loaded = (Vec<UserRef>, Vec<GroupRef>, Vec<Profile>, Shares, Option<Vec<UserRef>>);
+type Load = Result<Loaded, String>;
+
+/// What a line grants: an access profile, for good or until a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Grant {
+    profile: i64,
+    until: Option<i64>,
+}
+
+impl Grant {
+    const CONTROL: Grant = Grant { profile: PROFILE_CONTROL, until: None };
+}
 
 struct Person {
     user: UserRef,
-    role: ShareRole,
+    grant: Grant,
     /// A manager (the owner chooses them): full control, and may manage it.
     manage: bool,
     /// In the list on the server already (a manager keeps that line as it was).
@@ -38,24 +59,29 @@ struct Person {
 
 struct GroupLine {
     group: GroupRef,
-    role: ShareRole,
+    grant: Grant,
 }
 
 /// What was on the server when the dialog opened, to send only what changed.
 #[derive(Default)]
 struct Original {
-    users: Vec<(i64, ShareRole)>,
-    groups: Vec<(i64, ShareRole)>,
+    lines: Vec<ShareSpec>,
     managers: Vec<i64>,
 }
 
 pub(super) struct AccessDialog {
     machine: Machine,
     mode: Visibility,
+    /// The profile everyone gets with [`Visibility::Everyone`].
+    everyone_profile: i64,
     people: Vec<Person>,
     groups: Vec<GroupLine>,
     everyone: Vec<UserRef>,
     all_groups: Vec<GroupRef>,
+    profiles: Vec<Profile>,
+    /// The server knows profiles beyond the built-in ones, shares that end and everyone's
+    /// profile.
+    detailed: bool,
     original: Original,
     /// `None` while loading.
     loaded: Option<Result<(), String>>,
@@ -70,26 +96,26 @@ pub(super) struct Plan {
     id: i64,
     name: String,
     visibility: Option<Visibility>,
-    shares: Option<(Lines, Lines)>,
+    everyone_profile: Option<i64>,
+    shares: Option<SetShares>,
     managers: Option<Vec<i64>>,
 }
 
-/// `(user or group id, role)`.
-type Lines = Vec<(i64, ShareRole)>;
-
 impl Plan {
     pub(super) fn is_empty(&self) -> bool {
-        self.visibility.is_none() && self.shares.is_none() && self.managers.is_none()
+        self.visibility.is_none() && self.everyone_profile.is_none() && self.shares.is_none() && self.managers.is_none()
     }
 
     /// Run the calls. The list goes first and the choice after it, so nobody is let in by a
     /// choice before the list it refers to is right.
     pub(super) async fn apply(self, api: Api) -> anyhow::Result<String> {
-        if let Some((users, groups)) = self.shares {
-            api.set_shares(self.id, users, groups).await?;
+        if let Some(s) = &self.shares {
+            api.set_shares(self.id, s).await?;
         }
-        if let Some(v) = self.visibility {
-            api.update_machine(self.id, &UpdateMachine { name: None, visibility: Some(v) }).await?;
+        if self.visibility.is_some() || self.everyone_profile.is_some() {
+            let change =
+                UpdateMachine { name: None, visibility: self.visibility, everyone_profile: self.everyone_profile };
+            api.update_machine(self.id, &change).await?;
         }
         if let Some(m) = self.managers {
             api.set_managers(self.id, m).await?;
@@ -111,17 +137,8 @@ fn sorted<T: Ord + Clone>(v: &[T]) -> Vec<T> {
     v
 }
 
-fn role_key(r: ShareRole) -> u8 {
-    match r {
-        ShareRole::Control => 0,
-        ShareRole::View => 1,
-        ShareRole::Files => 2,
-        ShareRole::Terminal => 3,
-    }
-}
-
-fn pairs_sorted(v: &[(i64, ShareRole)]) -> Vec<(i64, u8)> {
-    sorted(&v.iter().map(|(i, r)| (*i, role_key(*r))).collect::<Vec<_>>())
+fn lines_sorted(v: &[ShareSpec]) -> Vec<(bool, i64, i64, Option<i64>)> {
+    sorted(&v.iter().map(|l| (l.group, l.id, l.profile, l.until)).collect::<Vec<_>>())
 }
 
 /// What a person is called in a line.
@@ -138,8 +155,40 @@ pub(super) fn mode_label(v: Visibility) -> &'static str {
     }
 }
 
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// What a share line grants, short: "view only", "Suporte · ends in 3 days".
+pub(super) fn line_label(l: &rdesk_proto::api::ShareLine) -> String {
+    let name = match rdesk_proto::api::builtin_role(l.profile) {
+        Some(r) => rdesk_common::i18n::role_label(r).to_string(),
+        None => l.profile_name.clone(),
+    };
+    match l.until {
+        Some(u) => format!("{name} · {}", ends_label(u, now())),
+        None => name,
+    }
+}
+
+/// What a profile allows, as a hover text: its permissions, asking, hours.
+pub(super) fn profile_details(p: &Profile) -> String {
+    let mut s = perms_list(p.perms);
+    if p.ask {
+        s.push_str(t!(
+            "\nAsks the person at the computer first (nobody there: no session).",
+            "\nPergunta antes a quem está no computador (ninguém lá: sem sessão)."
+        ));
+    }
+    if let Some(h) = &p.hours {
+        s.push_str(&tf!("\nOnly {}", "\nSó {}", hours_label(h)));
+    }
+    s
+}
+
 impl AccessDialog {
-    /// Opened: everyone, the groups, the current list and the managers load in the background.
+    /// Opened: everyone, the groups, the profiles, the current list and the managers load in
+    /// the background.
     pub(super) fn new(ctx: &egui::Context, m: &Machine) -> Self {
         let mut d = Self::empty(m);
         if let Some(s) = Session::load() {
@@ -150,9 +199,10 @@ impl AccessDialog {
                 let f = async {
                     let users = api.directory().await?;
                     let groups = api.all_groups().await?;
+                    let profiles = api.profiles().await?;
                     let shares = api.shares(id).await?;
                     let managers = if owner { Some(api.managers(id).await?.users) } else { None };
-                    anyhow::Ok((users, groups, shares, managers))
+                    anyhow::Ok((users, groups, profiles, shares, managers))
                 };
                 f.await.map_err(|e| format!("{e:#}"))
             }));
@@ -166,10 +216,13 @@ impl AccessDialog {
         Self {
             machine: m.clone(),
             mode: m.visibility,
+            everyone_profile: m.everyone_profile,
             people: Vec::new(),
             groups: Vec::new(),
             everyone: Vec::new(),
             all_groups: Vec::new(),
+            profiles: Profile::builtins(),
+            detailed: false,
             original: Original::default(),
             loaded: None,
             job: None,
@@ -186,55 +239,86 @@ impl AccessDialog {
         &self.machine
     }
 
-    fn take(&mut self, (users, groups, shares, managers): (Vec<UserRef>, Vec<GroupRef>, Shares, Option<Vec<UserRef>>)) {
+    fn take(&mut self, (users, groups, profiles, shares, managers): Loaded) {
+        self.detailed = shares.lines.is_some();
+        // From a server before profiles: the roles are the built-in profiles.
+        let lines = shares.lines.unwrap_or_else(|| {
+            let line = |to, r: ShareRole| rdesk_proto::api::ShareLine {
+                to,
+                profile: r.profile(),
+                until: None,
+                profile_name: r.label().into(),
+            };
+            let users = shares.users.iter().map(|(u, r)| line(ShareTo::User(u.clone()), *r));
+            users.chain(shares.groups.iter().map(|(g, r)| line(ShareTo::Group(g.clone()), *r))).collect()
+        });
         self.original = Original {
-            users: shares.users.iter().map(|(u, r)| (u.id, *r)).collect(),
-            groups: shares.groups.iter().map(|(g, r)| (g.id, *r)).collect(),
+            lines: lines
+                .iter()
+                .map(|l| match &l.to {
+                    ShareTo::User(u) => ShareSpec { id: u.id, group: false, profile: l.profile, until: l.until },
+                    ShareTo::Group(g) => ShareSpec { id: g.id, group: true, profile: l.profile, until: l.until },
+                })
+                .collect(),
             managers: managers.iter().flatten().map(|u| u.id).collect(),
         };
-        self.people = shares
-            .users
-            .iter()
-            .map(|(u, r)| Person { user: u.clone(), role: *r, manage: false, listed: true })
-            .collect();
+        self.people.clear();
+        self.groups.clear();
+        for l in lines {
+            let grant = Grant { profile: l.profile, until: l.until };
+            match l.to {
+                ShareTo::User(user) => self.people.push(Person { user, grant, manage: false, listed: true }),
+                ShareTo::Group(group) => self.groups.push(GroupLine { group, grant }),
+            }
+        }
         for u in managers.into_iter().flatten() {
             match self.people.iter_mut().find(|p| p.user.id == u.id) {
                 Some(p) => p.manage = true,
-                None => self.people.push(Person { user: u, role: ShareRole::Control, manage: true, listed: false }),
+                None => self.people.push(Person { user: u, grant: Grant::CONTROL, manage: true, listed: false }),
             }
         }
-        self.groups = shares.groups.into_iter().map(|(g, r)| GroupLine { group: g, role: r }).collect();
         self.everyone = users;
         self.all_groups = groups;
+        self.profiles = profiles;
         self.loaded = Some(Ok(()));
+    }
+
+    fn profile(&self, id: i64) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.id == id)
     }
 
     /// The calls to make (only what changed).
     fn plan(&self) -> Plan {
-        let users: Vec<(i64, ShareRole)> = self
+        let mut lines: Vec<ShareSpec> = self
             .people
             .iter()
             .filter(|p| !p.manage || p.listed)
             .map(|p| {
                 // A manager's own line stays as it was (they have full control anyway).
-                let role = if p.manage {
-                    self.original.users.iter().find(|(i, _)| *i == p.user.id).map(|(_, r)| *r).unwrap_or(p.role)
-                } else {
-                    p.role
-                };
-                (p.user.id, role)
+                let kept = self.original.lines.iter().find(|l| !l.group && l.id == p.user.id).copied();
+                match kept {
+                    Some(l) if p.manage => l,
+                    _ => ShareSpec { id: p.user.id, group: false, profile: p.grant.profile, until: p.grant.until },
+                }
             })
             .collect();
-        let groups: Vec<(i64, ShareRole)> = self.groups.iter().map(|g| (g.group.id, g.role)).collect();
-        let shares_changed = pairs_sorted(&users) != pairs_sorted(&self.original.users)
-            || pairs_sorted(&groups) != pairs_sorted(&self.original.groups);
+        lines.extend(self.groups.iter().map(|g| ShareSpec {
+            id: g.group.id,
+            group: true,
+            profile: g.grant.profile,
+            until: g.grant.until,
+        }));
+        let shares_changed = lines_sorted(&lines) != lines_sorted(&self.original.lines);
         let managers: Vec<i64> = self.people.iter().filter(|p| p.manage).map(|p| p.user.id).collect();
         let managers_changed = self.machine.is_owner && sorted(&managers) != sorted(&self.original.managers);
+        let role_of = |id: i64| self.profile(id).map_or(ShareRole::View, |p| ShareRole::closest(p.perms));
         Plan {
             id: self.machine.id,
             name: self.machine.name.clone(),
             visibility: (self.mode != self.machine.visibility).then_some(self.mode),
-            shares: shares_changed.then_some((users, groups)),
+            everyone_profile: (self.detailed && self.everyone_profile != self.machine.everyone_profile)
+                .then_some(self.everyone_profile),
+            shares: shares_changed.then(|| SetShares::from_specs(lines, role_of)),
             managers: managers_changed.then_some(managers),
         }
     }
@@ -257,7 +341,7 @@ pub(super) fn show(ctx: &egui::Context, d: &mut AccessDialog) -> Outcome {
     d.poll();
     let title = tf!("Manage access · {}", "Gerenciar acesso · {}", d.machine.name);
     let ready = matches!(d.loaded, Some(Ok(())));
-    let r = ui::dialog_with_footer(ctx, "computers-access", &title, 600.0, |ui| body(ui, d), |ui| footer(ui, ready));
+    let r = ui::dialog_with_footer(ctx, "computers-access", &title, 640.0, |ui| body(ui, d), |ui| footer(ui, ready));
     match r.inner.1 {
         Some(true) => {
             let plan = d.plan();
@@ -312,6 +396,7 @@ fn body(ui: &mut Ui, d: &mut AccessDialog) {
     );
     ui.add_space(space::S);
     let owner_email = d.machine.owner.email.clone();
+    let everyone_gets = d.profile(d.everyone_profile).map(profile_name).unwrap_or_default().to_lowercase();
     let explain = match d.mode {
         Visibility::Private if d.machine.is_owner && d.people.iter().any(|p| p.manage) => {
             t!("Only you and its managers can see and reach it.", "Só você e os gestores podem vê-lo e acessá-lo.")
@@ -325,19 +410,27 @@ fn body(ui: &mut Ui, d: &mut AccessDialog) {
             "Só o dono ({owner_email}) e os gestores podem vê-lo e acessá-lo."
         ),
         Visibility::Shared => t!(
-            "You and the people and groups below, each with the access chosen. Members of a group get \
-             the group's access.",
-            "Você e as pessoas e grupos abaixo, cada um com o acesso escolhido. Quem está num grupo recebe \
-             o acesso do grupo."
+            "You and the people and groups below, each with the access profile chosen. Members of a group \
+             get the group's profile; when someone has several, they add up.",
+            "Você e as pessoas e grupos abaixo, cada um com o perfil de acesso escolhido. Quem está num \
+             grupo recebe o perfil do grupo; quem tem vários soma todos."
         )
         .to_string(),
-        Visibility::Everyone => t!(
-            "Everyone with an account on this server can see it and has full control.",
-            "Todas as pessoas com conta neste servidor podem vê-lo e têm controle total."
-        )
-        .to_string(),
+        Visibility::Everyone => tf!(
+            "Everyone with an account on this server can see it, with this access: {everyone_gets}.",
+            "Todas as pessoas com conta neste servidor podem vê-lo, com este acesso: {everyone_gets}."
+        ),
     };
     ui::paragraph(ui, &explain);
+    if d.mode == Visibility::Everyone && d.detailed {
+        ui.add_space(space::XS);
+        ui.horizontal(|ui| {
+            ui.label(t!("Everyone gets", "Todos recebem"));
+            let mut g = Grant { profile: d.everyone_profile, until: None };
+            profile_menu(ui, "everyone", &d.profiles, &mut g, false, None);
+            d.everyone_profile = g.profile;
+        });
+    }
     let narrows = (d.mode == Visibility::Private && d.machine.visibility != Visibility::Private)
         || (d.mode == Visibility::Shared && d.machine.visibility == Visibility::Everyone);
     if narrows {
@@ -451,10 +544,10 @@ fn shared_ui(ui: &mut Ui, d: &mut AccessDialog) {
                 }
             });
         if let Some(g) = add_group {
-            d.groups.push(GroupLine { group: g, role: ShareRole::Control });
+            d.groups.push(GroupLine { group: g, grant: Grant::CONTROL });
             d.query.clear();
         } else if let Some(u) = add_person {
-            d.people.push(Person { user: u, role: ShareRole::Control, manage: false, listed: false });
+            d.people.push(Person { user: u, grant: Grant::CONTROL, manage: false, listed: false });
             d.query.clear();
         }
         if enter {
@@ -476,6 +569,7 @@ fn shared_ui(ui: &mut Ui, d: &mut AccessDialog) {
             },
         );
     });
+    let (profiles, detailed) = (&d.profiles, d.detailed);
     let mut remove_group = None;
     for (i, g) in d.groups.iter_mut().enumerate() {
         entry_frame(ui, |ui| {
@@ -493,7 +587,7 @@ fn shared_ui(ui: &mut Ui, d: &mut AccessDialog) {
                     if ui::icon_button(ui, icons::X, &tf!("Remove {}", "Remover {}", g.group.name)).clicked() {
                         remove_group = Some(i);
                     }
-                    role_menu(ui, ("g", g.group.id), &mut g.role, None);
+                    profile_menu(ui, ("g", g.group.id), profiles, &mut g.grant, detailed, None);
                 },
             );
         });
@@ -520,7 +614,8 @@ fn shared_ui(ui: &mut Ui, d: &mut AccessDialog) {
                     if !owner && p.manage {
                         ui::badge(ui, t!("manager", "gestor"), ui::Tone::Accent);
                     } else {
-                        role_menu(ui, ("u", p.user.id), &mut p.role, owner.then_some(&mut p.manage));
+                        let manage = owner.then_some(&mut p.manage);
+                        profile_menu(ui, ("u", p.user.id), profiles, &mut p.grant, detailed, manage);
                     }
                 },
             );
@@ -540,8 +635,10 @@ fn shared_ui(ui: &mut Ui, d: &mut AccessDialog) {
     ui::caption(
         ui,
         t!(
-            "Full control: screen, keyboard, mouse, clipboard, files and terminal. View only: just the screen.",
-            "Controle total: tela, teclado, mouse, área de transferência, arquivos e terminal. Só visualizar: só a tela."
+            "An access profile says what someone may do there (hover over one to see it). The server's \
+             admins create profiles under Administration.",
+            "Um perfil de acesso diz o que a pessoa pode fazer ali (passe o mouse sobre um para ver). Os \
+             administradores do servidor criam perfis em Administração."
         ),
     );
     if owner {
@@ -602,26 +699,69 @@ fn suggestion(ui: &mut Ui, icon: &str, name: &str, sub: &str) -> egui::Response 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// A role as a button sized to its text, with a menu; `manage` adds "can manage" (owner).
-fn role_menu(
+/// How long a share may last, for the menu.
+const ENDS: [(Option<i64>, &str, &str); 5] = [
+    (None, "for good", "sem prazo"),
+    (Some(3600), "for 1 hour", "por 1 hora"),
+    (Some(86_400), "for 1 day", "por 1 dia"),
+    (Some(7 * 86_400), "for 7 days", "por 7 dias"),
+    (Some(30 * 86_400), "for 30 days", "por 30 dias"),
+];
+
+/// An access profile (and, with `ends`, how long) as a button sized to its text, with a
+/// menu; `manage` adds "can manage" (owner).
+fn profile_menu(
     ui: &mut Ui,
     salt: impl std::hash::Hash + std::fmt::Debug,
-    role: &mut ShareRole,
+    profiles: &[Profile],
+    grant: &mut Grant,
+    ends: bool,
     manage: Option<&mut bool>,
 ) {
     let managing = manage.as_ref().is_some_and(|m| **m);
-    let text =
-        if managing { t!("full control, can manage", "controle total e pode gerenciar") } else { role_label(*role) };
+    let current = profiles.iter().find(|p| p.id == grant.profile);
+    let mut text = if managing {
+        t!("full control, can manage", "controle total e pode gerenciar").to_string()
+    } else {
+        current.map(profile_name).unwrap_or_else(|| t!("(profile removed)", "(perfil removido)").into())
+    };
+    if !managing && let Some(u) = grant.until {
+        text = format!("{text} · {}", ends_label(u, now()));
+    }
     ui.push_id(salt, |ui| {
         let mut manage = manage;
-        ui.menu_button(format!("{text}  {}", icons::CARET_DOWN), |ui| {
-            for r in ShareRole::ALL {
-                if ui.radio(!managing && *role == r, role_label(r)).clicked() {
-                    *role = r;
+        let r = ui.menu_button(format!("{text}  {}", icons::CARET_DOWN), |ui| {
+            for p in profiles {
+                let mut label = profile_name(p);
+                if p.ask {
+                    label.push_str(t!(" · asks first", " · pergunta antes"));
+                }
+                if p.hours.is_some() {
+                    label.push_str(t!(" · some hours", " · em horários"));
+                }
+                if ui.radio(!managing && grant.profile == p.id, label).on_hover_text(profile_details(p)).clicked() {
+                    grant.profile = p.id;
                     if let Some(m) = manage.as_deref_mut() {
                         *m = false;
                     }
                     ui.close();
+                }
+            }
+            if ends && !managing {
+                ui.separator();
+                ui::caption(ui, t!("How long", "Por quanto tempo"));
+                let left = grant.until.map(|u| u - now());
+                for (secs, en, pt) in ENDS {
+                    let on = match (secs, left) {
+                        (None, None) => true,
+                        // The choice closest to what is left.
+                        (Some(s), Some(l)) => ENDS.iter().filter_map(|e| e.0).min_by_key(|e| (e - l).abs()) == Some(s),
+                        _ => false,
+                    };
+                    if ui.radio(on, rdesk_common::i18n::pick(en, pt)).clicked() {
+                        grant.until = secs.map(|s| now() + s);
+                        ui.close();
+                    }
                 }
             }
             if let Some(m) = manage {
@@ -639,6 +779,11 @@ fn role_menu(
                 }
             }
         });
+        if let Some(p) = current
+            && !managing
+        {
+            r.response.on_hover_text(profile_details(p));
+        }
     });
 }
 
@@ -671,9 +816,44 @@ pub(super) fn segmented<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, items
     changed
 }
 
+/// A profile and how long, chosen in a menu elsewhere (the group page).
+pub(super) struct ProfileChoice {
+    grant: Grant,
+}
+
+impl ProfileChoice {
+    pub(super) fn new(profile: i64, until: Option<i64>) -> Self {
+        Self { grant: Grant { profile, until } }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, profiles: &[Profile]) {
+        profile_menu(ui, salt, profiles, &mut self.grant, true, None);
+    }
+
+    pub(super) fn get(&self) -> (i64, Option<i64>) {
+        (self.grant.profile, self.grant.until)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Gallery
 // ---------------------------------------------------------------------------
+
+/// A profile like the ones admins create, for samples.
+#[cfg(test)]
+pub(super) fn sample_profiles() -> Vec<Profile> {
+    use rdesk_proto::{Perm, Perms};
+    let mut v = Profile::builtins();
+    v.push(Profile {
+        id: 7,
+        name: "Suporte nível 1".into(),
+        perms: Perms::of(&[Perm::Screen, Perm::Input, Perm::Clipboard, Perm::Audio]),
+        ask: true,
+        hours: Some(rdesk_proto::api::Hours { days: 0x1f, from: 8 * 60, to: 18 * 60, utc_offset: -180 }),
+        builtin: None,
+    });
+    v
+}
 
 #[cfg(test)]
 impl AccessDialog {
@@ -696,13 +876,19 @@ impl AccessDialog {
             GroupRef { id: 11, name: "Família".into() },
             GroupRef { id: 12, name: "Marketing".into() },
         ];
+        let line = |to, profile, until| rdesk_proto::api::ShareLine { to, profile, until, profile_name: String::new() };
         let shares = Shares {
-            users: vec![(everyone[1].clone(), ShareRole::View), (everyone[2].clone(), ShareRole::Files)],
-            groups: vec![(groups[0].clone(), ShareRole::Control)],
+            users: Vec::new(),
+            groups: Vec::new(),
+            lines: Some(vec![
+                line(ShareTo::User(everyone[1].clone()), 2, None),
+                line(ShareTo::User(everyone[2].clone()), 3, Some(now() + 3 * 86_400)),
+                line(ShareTo::Group(groups[0].clone()), 7, None),
+            ]),
         };
         let managers = m.is_owner.then(|| vec![everyone[3].clone()]);
         let mut d = Self::empty(m);
-        d.take((everyone, groups, shares, managers));
+        d.take((everyone, groups, sample_profiles(), shares, managers));
         d.mode = mode;
         d.query = query.into();
         d.me = Some(1);

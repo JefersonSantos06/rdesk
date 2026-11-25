@@ -104,6 +104,9 @@ pub struct ApiError {
 
 pub const PATH_MACHINES: &str = "/api/machines";
 pub const PATH_GROUPS: &str = "/api/groups";
+/// Access profiles: named sets of permissions that shares grant (everyone reads them,
+/// system admins change them).
+pub const PATH_PROFILES: &str = "/api/profiles";
 /// Everyone on the server (to pick whom to share with).
 pub const PATH_USERS: &str = "/api/users";
 pub const PATH_ADMIN_MACHINES: &str = "/api/admin/machines";
@@ -289,6 +292,119 @@ pub struct Machine {
     /// ([`PATH_MACHINES`]`/{id}/wake`).
     #[serde(default)]
     pub can_wake: bool,
+    /// What the requesting user may do there, in detail (`access` is the coarse view).
+    #[serde(default)]
+    pub perms: crate::Perms,
+    /// It runs an rdesk too old to apply the requesting user's access exactly: they get
+    /// less (`perms`) until it updates.
+    #[serde(default)]
+    pub narrowed: bool,
+    /// With [`Visibility::Everyone`]: the access profile everyone gets.
+    #[serde(default = "default_profile")]
+    pub everyone_profile: i64,
+}
+
+fn default_profile() -> i64 {
+    PROFILE_CONTROL
+}
+
+/// The built-in profiles, one per [`ShareRole`] (their ids never change).
+pub const PROFILE_CONTROL: i64 = 1;
+pub const PROFILE_VIEW: i64 = 2;
+pub const PROFILE_FILES: i64 = 3;
+pub const PROFILE_TERMINAL: i64 = 4;
+
+/// When a profile lets people in: some days of the week, between two times of day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hours {
+    /// Bit 0 Monday … bit 6 Sunday.
+    pub days: u8,
+    /// Minutes after midnight. `to <= from` runs past midnight (into the next day); equal
+    /// times mean the whole day.
+    pub from: u16,
+    pub to: u16,
+    /// The times' time zone, as minutes east of UTC (-180 for Brasília).
+    pub utc_offset: i16,
+}
+
+impl Hours {
+    const DAY: i64 = 86_400;
+
+    fn length(&self) -> i64 {
+        let (from, to) = (self.from as i64 % 1440, self.to as i64 % 1440);
+        let m = (to - from).rem_euclid(1440);
+        (if m == 0 { 1440 } else { m }) * 60
+    }
+
+    /// The window `t` falls in, as `(start, end)` (Unix seconds), if any.
+    pub fn window_at(&self, t: i64) -> Option<(i64, i64)> {
+        let utc = self.utc_offset as i64 * 60;
+        let local = t + utc;
+        let midnight = local.div_euclid(Self::DAY) * Self::DAY;
+        // Today's window, or yesterday's running past midnight.
+        for day in [midnight, midnight - Self::DAY] {
+            // 1970-01-01 was a Thursday (Monday is 0).
+            let weekday = (day.div_euclid(Self::DAY) + 3).rem_euclid(7);
+            if self.days & (1 << weekday) == 0 {
+                continue;
+            }
+            let start = day + (self.from as i64 % 1440) * 60;
+            let end = start + self.length();
+            if (start..end).contains(&local) {
+                return Some((start - utc, end - utc));
+            }
+        }
+        None
+    }
+
+    pub fn allows(&self, t: i64) -> bool {
+        self.window_at(t).is_some()
+    }
+}
+
+/// `GET` [`PATH_PROFILES`]: what a share can grant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    pub id: i64,
+    pub name: String,
+    pub perms: crate::Perms,
+    /// Ask the person at the computer before each session (nobody there: no session).
+    #[serde(default)]
+    pub ask: bool,
+    /// Only at these times (always when `None`).
+    #[serde(default)]
+    pub hours: Option<Hours>,
+    /// One of the built-in profiles (cannot be changed or deleted).
+    #[serde(default)]
+    pub builtin: Option<ShareRole>,
+}
+
+impl Profile {
+    /// The four built-in profiles, as servers before profiles grant them.
+    pub fn builtins() -> Vec<Profile> {
+        ShareRole::ALL
+            .into_iter()
+            .map(|r| Profile {
+                id: r.profile(),
+                name: r.label().into(),
+                perms: r.perms(),
+                ask: false,
+                hours: None,
+                builtin: Some(r),
+            })
+            .collect()
+    }
+}
+
+/// `POST` [`PATH_PROFILES`], `PUT` [`PATH_PROFILES`]`/{id}` (system admins).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetProfile {
+    pub name: String,
+    pub perms: crate::Perms,
+    #[serde(default)]
+    pub ask: bool,
+    #[serde(default)]
+    pub hours: Option<Hours>,
 }
 
 /// What a share grants.
@@ -308,6 +424,27 @@ pub enum ShareRole {
 
 impl ShareRole {
     pub const ALL: [ShareRole; 4] = [ShareRole::Control, ShareRole::View, ShareRole::Files, ShareRole::Terminal];
+
+    /// Its built-in profile.
+    pub fn profile(self) -> i64 {
+        match self {
+            ShareRole::Control => PROFILE_CONTROL,
+            ShareRole::View => PROFILE_VIEW,
+            ShareRole::Files => PROFILE_FILES,
+            ShareRole::Terminal => PROFILE_TERMINAL,
+        }
+    }
+
+    pub fn perms(self) -> crate::Perms {
+        crate::Perms::from_access(self.access())
+    }
+
+    /// The role closest to `p` without giving more (for apps that only know roles): full
+    /// control only for everything. Nothing fits (a profile without the screen, files or
+    /// terminal): view only.
+    pub fn closest(p: crate::Perms) -> ShareRole {
+        ShareRole::ALL.into_iter().find(|r| p.covers(r.perms())).unwrap_or(ShareRole::View)
+    }
 
     pub fn access(self) -> crate::Access {
         match self {
@@ -377,21 +514,89 @@ pub struct UpdateMachine {
     pub name: Option<String>,
     #[serde(default)]
     pub visibility: Option<Visibility>,
+    /// The profile everyone gets with [`Visibility::Everyone`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyone_profile: Option<i64>,
 }
 
 /// `GET`/`PUT /api/machines/{id}/shares`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Shares {
+    /// For apps that only know roles: each line's [`ShareRole::closest`].
     pub users: Vec<(UserRef, ShareRole)>,
     pub groups: Vec<(GroupRef, ShareRole)>,
+    /// The whole list (`None` from servers before profiles: they only know roles, and
+    /// shares that do not end).
+    #[serde(default)]
+    pub lines: Option<Vec<ShareLine>>,
+}
+
+/// One person or group a computer is shared with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShareLine {
+    pub to: ShareTo,
+    pub profile: i64,
+    /// The share ends then (Unix seconds).
+    #[serde(default)]
+    pub until: Option<i64>,
+    /// The profile's name (to show the list without loading the profiles).
+    #[serde(default)]
+    pub profile_name: String,
+}
+
+/// A share's profile, as people read it: the built-in ones in the reader's words (`role`
+/// names them), the others by their name.
+pub fn builtin_role(profile: i64) -> Option<ShareRole> {
+    ShareRole::ALL.into_iter().find(|r| r.profile() == profile)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ShareTo {
+    User(UserRef),
+    Group(GroupRef),
+}
+
+/// [`ShareLine`] as it is sent: ids only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ShareSpec {
+    /// A user id, or a group id with `group`.
+    pub id: i64,
+    #[serde(default)]
+    pub group: bool,
+    pub profile: i64,
+    #[serde(default)]
+    pub until: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SetShares {
-    /// `(user id, role)`.
+    /// `(user id, role)`. Servers with profiles use `lines` instead when it is there.
     pub users: Vec<(i64, ShareRole)>,
     /// `(group id, role)`.
     pub groups: Vec<(i64, ShareRole)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Vec<ShareSpec>>,
+}
+
+impl SetShares {
+    /// The list, from `lines` or else from the roles.
+    pub fn specs(&self) -> Vec<ShareSpec> {
+        if let Some(l) = &self.lines {
+            return l.clone();
+        }
+        let line = |group: bool| {
+            move |(id, r): &(i64, ShareRole)| ShareSpec { id: *id, group, profile: r.profile(), until: None }
+        };
+        self.users.iter().map(line(false)).chain(self.groups.iter().map(line(true))).collect()
+    }
+
+    /// Both forms, so older servers (roles) and newer ones (lines) read the same list.
+    pub fn from_specs(specs: Vec<ShareSpec>, role_of: impl Fn(i64) -> ShareRole) -> SetShares {
+        let roles = |group: bool| -> Vec<(i64, ShareRole)> {
+            specs.iter().filter(|s| s.group == group).map(|s| (s.id, role_of(s.profile))).collect()
+        };
+        SetShares { users: roles(false), groups: roles(true), lines: Some(specs.clone()) }
+    }
 }
 
 /// `GET`/`PUT /api/machines/{id}/managers` (owner only): who else may manage it.
@@ -456,10 +661,34 @@ pub enum GroupRole {
     Member,
 }
 
+impl GroupRole {
+    /// For apps that only know roles: admin only with every permission.
+    pub fn of(p: crate::GroupPerms) -> GroupRole {
+        if p.is_admin() { GroupRole::Admin } else { GroupRole::Member }
+    }
+
+    pub fn perms(self) -> crate::GroupPerms {
+        match self {
+            GroupRole::Admin => crate::GroupPerms::ALL,
+            GroupRole::Member => crate::GroupPerms::NONE,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GroupMember {
     pub user: UserRef,
     pub role: GroupRole,
+    /// What they may do in the group (`role` is the coarse view; servers before group
+    /// permissions send none, see [`GroupMember::perms`]).
+    #[serde(default, rename = "perms")]
+    pub group_perms: Option<crate::GroupPerms>,
+}
+
+impl GroupMember {
+    pub fn perms(&self) -> crate::GroupPerms {
+        self.group_perms.unwrap_or(self.role.perms())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -468,11 +697,24 @@ pub struct Group {
     pub name: String,
     /// The requesting user's role (`None` for a system admin looking from outside).
     pub my_role: Option<GroupRole>,
+    /// What the requesting user may do in it (everything for a system admin; servers before
+    /// group permissions send none, see [`Group::my_perms`]).
+    #[serde(default, rename = "my_perms")]
+    pub my_group_perms: Option<crate::GroupPerms>,
     pub members: Vec<GroupMember>,
     /// How many computers [`PATH_GROUPS`]`/{id}/machines` lists for the requesting user
     /// (0 from servers before it).
     #[serde(default)]
     pub machine_count: u32,
+}
+
+impl Group {
+    pub fn my_perms(&self) -> crate::GroupPerms {
+        self.my_group_perms.unwrap_or(match self.my_role {
+            Some(r) => r.perms(),
+            None => crate::GroupPerms::NONE,
+        })
+    }
 }
 
 /// `GET` [`PATH_GROUPS`]`/{id}/machines` (its members and system admins): a computer shared
@@ -485,6 +727,21 @@ pub struct GroupMachine {
     /// The share lets the group in now. A private computer keeps its shares but lets nobody in
     /// through them: only whoever manages it sees it listed then (to share it again).
     pub active: bool,
+    /// The group's access profile there (`role` is the coarse view; 0 from servers before
+    /// profiles).
+    #[serde(default)]
+    pub profile: i64,
+    #[serde(default)]
+    pub until: Option<i64>,
+}
+
+/// `PUT` [`PATH_GROUPS`]`/{id}/machines/{machine}`: share a computer one manages with the
+/// group, or change how; a private computer becomes shared.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GroupShare {
+    pub profile: i64,
+    #[serde(default)]
+    pub until: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,11 +753,36 @@ pub struct NewGroup {
 pub struct AddMember {
     pub email: String,
     pub role: GroupRole,
+    /// Servers with group permissions use these instead of `role` when given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perms: Option<crate::GroupPerms>,
+}
+
+impl AddMember {
+    pub fn new(email: String, perms: crate::GroupPerms) -> AddMember {
+        AddMember { email, role: GroupRole::of(perms), perms: Some(perms) }
+    }
+
+    pub fn perms(&self) -> crate::GroupPerms {
+        self.perms.unwrap_or(self.role.perms())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetRole {
     pub role: GroupRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perms: Option<crate::GroupPerms>,
+}
+
+impl SetRole {
+    pub fn new(perms: crate::GroupPerms) -> SetRole {
+        SetRole { role: GroupRole::of(perms), perms: Some(perms) }
+    }
+
+    pub fn perms(&self) -> crate::GroupPerms {
+        self.perms.unwrap_or(self.role.perms())
+    }
 }
 
 /// `POST /api/agent/sync`: the machine reports itself and waits (up to ~25 s) for news.
@@ -529,7 +811,14 @@ pub struct AgentSync {
     /// Its network cards on local networks ("aa:bb:cc:dd:ee:ff"), to be woken up later.
     #[serde(default)]
     pub macs: Vec<String>,
+    /// The host applies tickets' detailed permissions ([`crate::Perms`]); 0: only the
+    /// coarse access, so the server narrows what it grants there.
+    #[serde(default)]
+    pub perms_rev: u16,
 }
+
+/// What [`AgentSync::perms_rev`] hosts of this version report.
+pub const PERMS_REV: u16 = 1;
 
 /// Wake a computer on this one's network: send Wake-on-LAN packets for `macs`, also to the
 /// broadcast address of the networks of `addrs` (the sleeping computer's last addresses).

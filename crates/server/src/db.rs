@@ -177,6 +177,32 @@ const SCHEMA: &[&str] = &[
     r#"
     ALTER TABLE machines ADD COLUMN macs TEXT NOT NULL DEFAULT '';
     "#,
+    // v8: access profiles (what a share grants, asking first, hours), shares that end, what
+    // "everyone" gets, and whether each host applies detailed permissions. The four roles
+    // become the built-in profiles 1–4 (their permissions come from the code). Group
+    // members' `role` also holds detailed group permissions ("admin", "member" or words).
+    r#"
+    CREATE TABLE profiles (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        perms TEXT NOT NULL,
+        ask INTEGER NOT NULL DEFAULT 0,
+        hours TEXT NOT NULL DEFAULT '',
+        builtin TEXT UNIQUE,
+        created_at INTEGER NOT NULL
+    );
+    INSERT INTO profiles (id, name, perms, builtin, created_at) VALUES
+        (1, 'Full control', 'control', 'control', 0),
+        (2, 'View only', 'screen,audio', 'view', 0),
+        (3, 'Files only', 'download,upload', 'files', 0),
+        (4, 'Terminal only', 'terminal', 'terminal', 0);
+    ALTER TABLE machine_shares ADD COLUMN profile_id INTEGER NOT NULL DEFAULT 1;
+    UPDATE machine_shares SET profile_id =
+        CASE role WHEN 'view' THEN 2 WHEN 'files' THEN 3 WHEN 'terminal' THEN 4 ELSE 1 END;
+    ALTER TABLE machine_shares ADD COLUMN until INTEGER;
+    ALTER TABLE machines ADD COLUMN everyone_profile INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE machines ADD COLUMN perms_rev INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 pub fn now() -> i64 {

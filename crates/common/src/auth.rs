@@ -260,7 +260,7 @@ pub struct HostAuthConfig {
     /// or mouse, and `AuthOk` says so, so the client opens the terminal and files instead.
     pub screenless: bool,
     /// The most any session here may do (`[allow]` in host.toml), whatever the login gives.
-    pub ceiling: rdesk_proto::Access,
+    pub ceiling: rdesk_proto::Perms,
 }
 
 /// Parse an OpenSSH `authorized_keys` file (options are not supported and rejected).
@@ -297,8 +297,10 @@ pub struct Authenticated {
     pub client_name: String,
     /// Who the server's ticket let in (also kept across resumes).
     pub user: Option<TicketUser>,
-    /// What the session may do (everything for logins without a ticket).
+    /// What the session may do (everything for logins without a ticket): the coarse view
+    /// of `perms`.
     pub access: rdesk_proto::Access,
+    pub perms: rdesk_proto::Perms,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -454,19 +456,22 @@ where
 
         let resume_token = store.issue(session_id, ticket_user.clone());
         // Logins without a server ticket (LAN, password/key) may do everything.
-        let mut access = ticket_user.as_ref().map_or(rdesk_proto::Access::FULL, |u| u.access);
+        let mut perms = ticket_user.as_ref().map_or(rdesk_proto::Perms::ALL, |u| u.perms);
         if cfg.screenless {
-            access.screen = false;
-            access.input = false;
-            if access.is_none() {
+            use rdesk_proto::Perm;
+            for p in [Perm::Screen, Perm::Input, Perm::Clipboard, Perm::Audio, Perm::Lock, Perm::Privacy] {
+                perms = perms.without(p);
+            }
+            if perms.is_none() {
                 return Err(fail(w, "this computer has no screen, and this access is only to see or control it").await);
             }
         }
         // What this computer allows at all.
-        access = access.intersect(cfg.ceiling);
-        if access.is_none() {
+        perms = perms.intersect(cfg.ceiling);
+        if perms.is_none() {
             return Err(fail(w, "this computer does not allow what this access is for").await);
         }
+        let access = perms.access();
         write_msg(
             w,
             &HostMsg::AuthOk(AuthOk {
@@ -478,7 +483,7 @@ where
             }),
         )
         .await?;
-        return Ok(Authenticated { session_id, kind, client_name, user: ticket_user, access });
+        return Ok(Authenticated { session_id, kind, client_name, user: ticket_user, access, perms });
     }
     Err(fail(w, "too many authentication attempts").await)
 }

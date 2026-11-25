@@ -15,8 +15,8 @@ use rdesk_common::files;
 use rdesk_common::transport;
 use rdesk_common::{t, tf};
 use rdesk_proto::{
-    ClientMsg, EXT_REV, ExtClient, ExtHost, Feature, FrameAck, HostMsg, InputEvent, MAX_CONTROL_MSG, MAX_SMALL_MSG,
-    MonitorInfo, StreamOpen, TermClient, expect_msg, read_msg, write_msg,
+    ClientMsg, EXT_REV, ExtClient, ExtHost, Feature, FileReq, FileResp, FrameAck, HostMsg, InputEvent, MAX_CONTROL_MSG,
+    MAX_SMALL_MSG, MonitorInfo, Perm, Perms, StreamOpen, TermClient, expect_msg, read_msg, write_msg,
 };
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{mpsc, watch};
@@ -117,15 +117,10 @@ pub async fn run(
 ) -> Result<Ended> {
     let peer = transport::describe_peer(&conn);
     let access = auth.access;
-    let allow = shared.cfg.allow;
-    // What the login was given (the session's access is that, less what this computer
-    // allows and, on a computer with no screen now, the screen, keyboard and mouse).
-    let granted = auth.user.as_ref().map_or(rdesk_proto::Access::FULL, |u| u.access);
-    // Full control of the computer: restarting it, the black screen, a phone's buttons.
-    let control = granted == rdesk_proto::Access::FULL && access.input;
-    // Port tunnels need full control too (they reach no further than a terminal), with or
-    // without a screen.
-    let tunnels = granted == rdesk_proto::Access::FULL && allow.tunnel;
+    // What the login was given, less what this computer allows ([allow]) and, on a computer
+    // with no screen now, what needs one: each thing a session does checks its permission.
+    let perms = auth.perms;
+    let tunnels = perms.has(Perm::Tunnel);
     let activity = Activity::new();
     // Lock the computer when it ends: this computer's setting, or the client's wish.
     let lock_on_end = Arc::new(AtomicBool::new(shared.cfg.lock_on_end && access.screen && crate::lock::supported()));
@@ -179,11 +174,11 @@ pub async fn run(
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<HostMsg>();
     let stats = Arc::new(std::sync::Mutex::new(VideoStats { frames: 0, bytes: 0 }));
 
-    // The clipboard goes both ways, so it needs full control.
+    // The clipboard goes both ways.
     // Images copied here, for the extensions stream once the client asks for them.
     let (img_tx, img_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let clip_images = Arc::new(std::sync::Mutex::new(Some(img_rx)));
-    let clipboard = if shared.cfg.clipboard && access.input {
+    let clipboard = if shared.cfg.clipboard && perms.has(Perm::Clipboard) {
         let (clip_tx, mut clip_rx) = mpsc::unbounded_channel::<String>();
         let sync = ClipboardSync::spawn(clip_tx, Some(img_tx)).map(Arc::new);
         let out = out_tx.clone();
@@ -259,10 +254,13 @@ pub async fn run(
                             c.set(text);
                         }
                     }
-                    ClientMsg::ListDir { req, path } if !access.files => {
-                        let result =
-                            Err(t!("this session may not access files", "esta sessão não pode acessar arquivos")
-                                .to_string());
+                    // Browsing is for copying files from it.
+                    ClientMsg::ListDir { req, path } if !perms.has(Perm::Download) => {
+                        let result = Err(t!(
+                            "this session may not copy files from this computer",
+                            "esta sessão não pode copiar arquivos deste computador"
+                        )
+                        .to_string());
                         let _ = out.send(HostMsg::DirListing { req, path, result });
                     }
                     ClientMsg::ListDir { req, path } => {
@@ -326,7 +324,7 @@ pub async fn run(
                                 while let Some(ev) = read_msg::<_, InputEvent>(&mut s, MAX_SMALL_MSG).await? {
                                     activity.touch();
                                     // View-only sessions: everything is read and dropped.
-                                    if access.input {
+                                    if perms.has(Perm::Input) {
                                         injector.event(ev);
                                     }
                                 }
@@ -364,16 +362,16 @@ pub async fn run(
         let capturer = shared.capturer.clone();
         let inbox = shared.cfg.inbox_dir();
         let chosen_inbox = shared.cfg.inbox_dir.clone();
-        // Administrator rights in a terminal: only with every other right too.
+        // Administrator rights in a terminal: a permission of its own.
         let admin_refused = if !shared.cfg.admin_terminal {
             Some(t!(
                 "this computer does not allow a terminal as administrator",
                 "este computador não permite um terminal como administrador"
             ))
-        } else if granted != rdesk_proto::Access::FULL || !access.terminal || !access.input {
+        } else if !perms.has(Perm::AdminTerminal) || !perms.has(Perm::Terminal) {
             Some(t!(
-                "a terminal as administrator needs full control",
-                "um terminal como administrador precisa de controle total"
+                "your access does not include a terminal as administrator",
+                "seu acesso não inclui um terminal como administrador"
             ))
         } else {
             None
@@ -397,11 +395,28 @@ pub async fn run(
                 tokio::spawn(async move {
                     let res: Result<()> = async {
                         match expect_msg::<_, StreamOpen>(&mut r, MAX_SMALL_MSG).await? {
-                            StreamOpen::File if !access.files => Err(anyhow!("this session may not access files")),
-                            StreamOpen::File if files_as_user => {
-                                serve_as_user(&mut r, &mut w, chosen_inbox.as_deref()).await
+                            StreamOpen::File => {
+                                let req = expect_msg::<_, FileReq>(&mut r, MAX_CONTROL_MSG).await?;
+                                let refused = match &req {
+                                    FileReq::Push { .. } if !perms.has(Perm::Upload) => Some(t!(
+                                        "this session may not send files to this computer",
+                                        "esta sessão não pode enviar arquivos para este computador"
+                                    )),
+                                    FileReq::Pull { .. } if !perms.has(Perm::Download) => Some(t!(
+                                        "this session may not copy files from this computer",
+                                        "esta sessão não pode copiar arquivos deste computador"
+                                    )),
+                                    _ => None,
+                                };
+                                if let Some(reason) = refused {
+                                    write_msg(&mut w, &FileResp::Reject { reason: reason.into() }).await?;
+                                    Ok(())
+                                } else if files_as_user {
+                                    serve_as_user(req, &mut r, &mut w, chosen_inbox.as_deref()).await
+                                } else {
+                                    files::serve_req(req, &mut r, &mut w, &inbox).await
+                                }
                             }
-                            StreamOpen::File => files::serve(&mut r, &mut w, &inbox).await,
                             StreamOpen::Terminal if !access.terminal => {
                                 let reason = t!(
                                     "this session may not open a terminal",
@@ -433,7 +448,7 @@ pub async fn run(
                                 reporter.terminal(-1, admin);
                                 r2
                             }
-                            StreamOpen::Audio => serve_audio(&mut r, &mut w, access.screen && allow.audio).await,
+                            StreamOpen::Audio => serve_audio(&mut r, &mut w, perms.has(Perm::Audio)).await,
                             StreamOpen::Tunnel => {
                                 crate::tunnel::serve(&mut r, &mut w, tunnels, |to| {
                                     reporter.event(
@@ -447,15 +462,11 @@ pub async fn run(
                                 let ext = ExtCtx {
                                     settings: &settings_tx,
                                     injector,
-                                    screen: access.screen,
-                                    input: access.input,
+                                    perms,
                                     report: report_rx,
                                     capturer,
                                     clipboard,
                                     clip_images,
-                                    control,
-                                    allow,
-                                    tunnels,
                                     who: who.clone(),
                                     lock_on_end,
                                 };
@@ -639,21 +650,14 @@ fn privacy_off() {
 struct ExtCtx<'a> {
     settings: &'a watch::Sender<VideoSettings>,
     injector: Injector,
-    screen: bool,
-    /// Keyboard and mouse (for the lock keys).
-    input: bool,
+    /// What the session may do (with what this computer allows taken out already).
+    perms: Perms,
     report: watch::Receiver<(u8, u8, u8)>,
     capturer: Capturer,
-    /// The clipboard (full control only), and images copied here waiting for a client that
-    /// takes them.
+    /// The clipboard (when the session may use it), and images copied here waiting for a
+    /// client that takes them.
     clipboard: Option<Arc<ClipboardSync>>,
     clip_images: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>>,
-    /// Full control (restart, black screen, blocking the local keyboard, a phone's buttons).
-    control: bool,
-    /// What this computer allows sessions at all (host.toml's `[allow]`).
-    allow: rdesk_common::config::AllowConfig,
-    /// Port tunnels (full control, with or without a screen).
-    tunnels: bool,
     /// Who is connected (for the restart's reason).
     who: String,
     /// Lock the computer when the session ends ([`ExtClient::LockOnEnd`] sets it).
@@ -668,22 +672,10 @@ where
     R: AsyncRead + Unpin,
 {
     use std::sync::atomic::AtomicU8;
-    let ExtCtx {
-        settings,
-        injector,
-        screen,
-        input,
-        mut report,
-        capturer,
-        clipboard,
-        clip_images,
-        control,
-        allow,
-        tunnels,
-        who,
-        lock_on_end,
-    } = ctx;
-    let can_lock = input && screen && crate::lock::supported();
+    let ExtCtx { settings, injector, perms, mut report, capturer, clipboard, clip_images, who, lock_on_end } = ctx;
+    let (screen, input) = (perms.has(Perm::Screen), perms.has(Perm::Input));
+    let (power, privacy) = (perms.has(Perm::Power), perms.has(Perm::Privacy));
+    let can_lock = perms.has(Perm::Lock) && screen && crate::lock::supported();
     let (mut privacy_on, mut blocked) = (false, false);
     let ExtClient::Hello { rev } = expect_msg::<_, ExtClient>(r, MAX_SMALL_MSG).await? else {
         return Err(anyhow!("extensions stream must start with Hello"));
@@ -697,32 +689,29 @@ where
         if crate::cursor::supported() {
             features.push(Feature::CursorShape);
         }
-        if allow.audio && crate::audio::supported() {
+        if perms.has(Perm::Audio) && crate::audio::supported() {
             features.push(Feature::Audio);
         }
     }
     if rev >= 2 && clipboard.is_some() && ClipboardSync::supports_images() {
         features.push(Feature::ClipboardImage);
     }
-    if rev >= 2 && tunnels {
+    if rev >= 2 && perms.has(Perm::Tunnel) {
         features.push(Feature::Tunnel);
     }
-    // Restarting, the black screen, blocking the local keyboard: full control only, and
-    // what this computer allows.
-    if rev >= 2 && control {
-        if allow.restart && crate::restart::supported() {
-            features.push(Feature::Power);
-        }
-        #[cfg(windows)]
-        if allow.privacy && crate::elevation::is_elevated() {
-            features.push(Feature::BlockInput);
-            if crate::win::privacy::supported() {
-                features.push(Feature::Privacy);
-            }
+    // Restarting, the black screen, blocking the local keyboard: each its own permission.
+    if rev >= 2 && power && crate::restart::supported() {
+        features.push(Feature::Power);
+    }
+    #[cfg(windows)]
+    if rev >= 2 && privacy && crate::elevation::is_elevated() {
+        features.push(Feature::BlockInput);
+        if crate::win::privacy::supported() {
+            features.push(Feature::Privacy);
         }
     }
     // A phone's system buttons, and typing as text where the host has no keyboard layout.
-    if rev >= 3 && control && screen {
+    if rev >= 3 && input && screen {
         let caps = crate::input::caps();
         if caps.nav {
             features.push(Feature::Nav);
@@ -743,6 +732,10 @@ where
         features.push(Feature::Lock);
     }
     write_msg(w, &ExtHost::Hello { rev: rev.min(EXT_REV), features }).await?;
+    // What the session may do, in detail, for clients that know it.
+    if rev >= 6 {
+        write_msg(w, &ExtHost::Perms(perms)).await?;
+    }
 
     // 0: off; 1: on; 2: on, and send the next position even if it did not move.
     let follow = Arc::new(AtomicU8::new(0));
@@ -844,7 +837,7 @@ where
                         c.set_image(png);
                     }
                 }
-                ExtClient::Power(action) if control && allow.restart => {
+                ExtClient::Power(action) if power => {
                     let safe = action == rdesk_proto::PowerAction::RestartSafeMode;
                     let who = who.clone();
                     let r = tokio::task::spawn_blocking(move || crate::restart::restart(safe, &who)).await?;
@@ -862,7 +855,7 @@ where
                     };
                     let _ = notices.send(ExtHost::Notice(text)).await;
                 }
-                ExtClient::Privacy { on } if control && allow.privacy => {
+                ExtClient::Privacy { on } if privacy => {
                     #[cfg(windows)]
                     let r = tokio::task::spawn_blocking(move || crate::win::privacy::set(on)).await?;
                     #[cfg(not(windows))]
@@ -875,8 +868,8 @@ where
                         }
                     }
                 }
-                ExtClient::Nav(action) if control => injector_local.send(InputCmd::Nav(action)),
-                ExtClient::Touch(points) if control => injector_local.send(InputCmd::Touch(points)),
+                ExtClient::Nav(action) if input => injector_local.send(InputCmd::Nav(action)),
+                ExtClient::Touch(points) if input => injector_local.send(InputCmd::Touch(points)),
                 ExtClient::Locks { caps, num } if input => injector_local.send(InputCmd::Locks { caps, num }),
                 ExtClient::Lock if can_lock => {
                     if let Err(e) = tokio::task::spawn_blocking(crate::lock::lock).await? {
@@ -885,7 +878,7 @@ where
                     }
                 }
                 ExtClient::LockOnEnd { on } if can_lock => lock_on_end.store(on, Ordering::Release),
-                ExtClient::BlockInput { on } if control && allow.privacy => {
+                ExtClient::BlockInput { on } if privacy => {
                     let (rtx, rrx) = tokio::sync::oneshot::channel();
                     injector_local.send(InputCmd::BlockLocal(on, rtx));
                     match rrx.await.unwrap_or_else(|_| Err(anyhow!("input thread gone"))) {
@@ -953,7 +946,7 @@ async fn list_as_user(_: &str) -> Result<(String, Vec<rdesk_proto::DirEntry>), S
 }
 
 #[cfg(not(windows))]
-async fn serve_as_user<R, W>(_: &mut R, _: &mut W, _: Option<&std::path::Path>) -> Result<()> {
+async fn serve_as_user<R, W>(_: FileReq, _: &mut R, _: &mut W, _: Option<&std::path::Path>) -> Result<()> {
     Err(anyhow!("not available"))
 }
 

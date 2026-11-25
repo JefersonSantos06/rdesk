@@ -338,12 +338,23 @@ pub async fn enroll(State(st): State<Shared>, Json(req): Json<EnrollRequest>) ->
             let user = user.ok_or_else(|| err(StatusCode::FORBIDDEN, BAD_KEY))?;
             if !st.db.was_removed(&hex_id)? {
                 let (m, _) = st.db.register_machine(user.id, &hex_id, &req.name, &clean_os(&req.os), k.visibility)?;
-                // Shares of the key, minus users and groups removed since.
-                let users: Vec<_> =
-                    k.shares.users.iter().copied().filter(|(u, _)| st.db.user(*u).ok().flatten().is_some()).collect();
-                let groups: Vec<_> =
-                    k.shares.groups.iter().copied().filter(|(g, _)| st.db.group(*g).ok().flatten().is_some()).collect();
-                st.db.set_shares(m.id, &users, &groups)?;
+                // Shares of the key, minus users, groups and profiles removed since.
+                let lines: Vec<_> = k
+                    .shares
+                    .specs()
+                    .into_iter()
+                    .filter(|l| {
+                        let to = if l.group {
+                            st.db.group(l.id).ok().flatten().is_some()
+                        } else {
+                            st.db.user(l.id).ok().flatten().is_some()
+                        };
+                        to && st.db.profile(l.profile).ok().flatten().is_some()
+                    })
+                    // A key outlives a short share: it would end before it began.
+                    .map(|l| rdesk_proto::api::ShareSpec { until: l.until.filter(|u| *u > crate::db::now()), ..l })
+                    .collect();
+                st.db.set_shares(m.id, &lines)?;
                 st.db.count_enroll_key_use(k.id)?;
                 st.db.audit(
                     Some(user.id),
@@ -461,7 +472,7 @@ fn key_view(st: &Shared, k: &KeyRow) -> EnrollKey {
         prefix: k.prefix.clone(),
         reusable: k.reusable,
         visibility: k.visibility,
-        shares: shares_view(st, &k.shares.users, &k.shares.groups),
+        shares: shares_view(st, &k.shares.specs()).unwrap_or_default(),
         created_at: k.created_at,
         expires_at: k.expires_at,
         uses: k.uses,
@@ -480,11 +491,15 @@ pub async fn create_key(
     Authed(s): Authed,
     Json(req): Json<NewEnrollKey>,
 ) -> Result<Json<CreatedEnrollKey>, Error> {
-    for (u, _) in &req.shares.users {
-        st.db.user(*u)?.ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("no user {u}")))?;
-    }
-    for (g, _) in &req.shares.groups {
-        st.db.group(*g)?.ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("no group {g}")))?;
+    for l in req.shares.specs() {
+        if l.group {
+            st.db.group(l.id)?.ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("no group {}", l.id)))?;
+        } else {
+            st.db.user(l.id)?.ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("no user {}", l.id)))?;
+        }
+        st.db
+            .profile(l.profile)?
+            .ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("no access profile {}", l.profile)))?;
     }
     let (k, secret) = st.db.create_enroll_key(
         s.user.id,
@@ -546,7 +561,7 @@ mod tests {
     fn keys_expire_and_are_single_use_unless_reusable() {
         let db = Db::memory().unwrap();
         let ana = db.add_user("ana@example.com", false).unwrap().id;
-        let shares = SetShares { users: vec![(ana, ShareRole::View)], groups: vec![] };
+        let shares = SetShares { users: vec![(ana, ShareRole::View)], groups: vec![], lines: None };
         let (k, secret) = db.create_enroll_key(ana, "pis", false, 7, Visibility::Shared, &shares).unwrap();
         assert!(secret.starts_with(ENROLL_KEY_PREFIX) && secret.starts_with(&k.prefix));
         let found = db.enroll_key_by_secret(&secret).unwrap().unwrap();

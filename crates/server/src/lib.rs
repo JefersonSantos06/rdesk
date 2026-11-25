@@ -17,6 +17,7 @@ pub mod login;
 pub mod machines;
 pub mod oauth;
 pub mod pages;
+pub mod profiles;
 pub mod relay;
 pub mod selfupdate;
 pub mod state;
@@ -89,6 +90,15 @@ pub fn router(st: Shared) -> Router {
         .route(&format!("{}/{{id}}", paths::PATH_GROUPS), axum::routing::patch(groups::rename).delete(groups::delete))
         .route(&format!("{}/{{id}}/members", paths::PATH_GROUPS), post(groups::add_member))
         .route(&format!("{}/{{id}}/machines", paths::PATH_GROUPS), get(groups::machines))
+        .route(
+            &format!("{}/{{id}}/machines/{{machine}}", paths::PATH_GROUPS),
+            axum::routing::put(groups::set_machine).delete(groups::remove_machine),
+        )
+        .route(paths::PATH_PROFILES, get(profiles::list).post(profiles::create))
+        .route(
+            &format!("{}/{{id}}", paths::PATH_PROFILES),
+            axum::routing::put(profiles::update).delete(profiles::delete),
+        )
         .route(
             &format!("{}/{{id}}/members/{{user}}", paths::PATH_GROUPS),
             axum::routing::patch(groups::set_role).delete(groups::remove_member),
@@ -209,6 +219,27 @@ pub async fn start_full(
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 st.sweep();
+            }
+        });
+    }
+    // Access that time alone takes away (a share ends, a profile's hours close) ends the
+    // sessions it allowed.
+    {
+        let st = st.clone();
+        tokio::spawn(async move {
+            let mut last = None;
+            loop {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                let db = st.db.clone();
+                let prev = last.take();
+                match tokio::task::spawn_blocking(move || db.timed_tick(prev)).await {
+                    Ok(Ok((touched, next))) => {
+                        st.wake(&touched);
+                        last = next;
+                    }
+                    Ok(Err(e)) => tracing::warn!("access that ends with time: {e:#}"),
+                    Err(e) => tracing::warn!("access that ends with time: {e}"),
+                }
             }
         });
     }

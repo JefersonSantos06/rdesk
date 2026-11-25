@@ -86,8 +86,10 @@ rdesk machines unregister                                   # descadastra este c
 rdesk machines rename "PC da sala" "PC da sala 2"
 rdesk machines visibility "PC da sala" private|shared|everyone
 rdesk machines shares "PC da sala"                          # com quem está compartilhado
-rdesk machines share "PC da sala" --user maria@gmail.com:view --group Família
-#   níveis: control (padrão), view, files, terminal. Substitui a lista e muda para "shared".
+rdesk machines share "PC da sala" --user maria@gmail.com:view --group Família:Suporte
+#   perfis: control (padrão), view, files, terminal ou o nome de um perfil criado pelos
+#   admins. Substitui a lista e muda para "shared".
+rdesk machines profiles                                     # os perfis de acesso
 rdesk machines managers "PC da sala"                        # mostra os gestores
 rdesk machines managers "PC da sala" --set joao@gmail.com   # define (só o dono; --set vazio limpa)
 rdesk machines history "PC da sala"
@@ -112,6 +114,10 @@ rdesk groups list
 rdesk groups create Família
 rdesk groups add Família joao@gmail.com [--admin]
 rdesk groups role Família joao@gmail.com admin|member
+rdesk groups role Família joao@gmail.com add-members,add-machines,remove-machines
+#   permissões: add-members, remove-members, roles, add-machines, remove-machines, rename, delete
+rdesk groups add-computer Família "PC da sala" [--profile view]   # um computador que você gerencia
+rdesk groups remove-computer Família "PC da sala"
 rdesk groups remove Família joao@gmail.com
 rdesk groups rename Família "Família Silva"
 rdesk groups leave Família

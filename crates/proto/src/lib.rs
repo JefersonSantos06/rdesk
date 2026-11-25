@@ -4,6 +4,7 @@ pub mod api;
 pub mod codec;
 pub mod key;
 pub mod msg;
+pub mod perms;
 pub mod release;
 pub mod ticket;
 
@@ -13,6 +14,7 @@ pub use codec::{
 };
 pub use key::Key;
 pub use msg::*;
+pub use perms::{GroupPerm, GroupPerms, Perm, Perms};
 
 /// Bumped on any incompatible change to the message types (2: access tickets).
 pub const PROTOCOL_VERSION: u16 = 2;

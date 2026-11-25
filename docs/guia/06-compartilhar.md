@@ -12,16 +12,16 @@ dele). O dono decide quem mais pode acessar.
 | Opção | Quem acessa |
 |---|---|
 | **Só eu** | você e os seus gestores. A lista de pessoas e grupos fica guardada, mas não vale. |
-| **Pessoas e grupos** | você, os gestores e quem estiver na lista, cada um com o seu nível. |
-| **Todos do servidor** | todo mundo com conta no servidor, com controle total. |
+| **Pessoas e grupos** | você, os gestores e quem estiver na lista, cada um com o seu perfil de acesso. |
+| **Todos do servidor** | todo mundo com conta no servidor, com o perfil escolhido em **Todos recebem** (controle total, se ninguém mudar). |
 
 4. Em **Pessoas e grupos**, digite no campo **Adicionar pessoa ou grupo** e clique no
    resultado (só aparecem pessoas com conta no servidor e grupos que existem). Para cada um,
-   escolha o nível no menu ao lado:
-   - **controle total**: tela, teclado e mouse, área de transferência, arquivos e terminal;
-   - **só visualizar**: só ver a tela;
-   - **só arquivos**: enviar, baixar e navegar nas pastas, sem a tela;
-   - **só terminal**: um terminal, sem a tela;
+   escolha no menu ao lado:
+   - o **perfil de acesso** (veja abaixo). Passe o mouse sobre um perfil para ver o que ele
+     permite;
+   - **por quanto tempo**: *sem prazo*, *por 1 hora*, *1 dia*, *7 dias* ou *30 dias*. Quando
+     o prazo acaba, o compartilhamento some e a sessão de quem estiver conectado cai;
    - **controle total e pode gerenciar** (só o dono vê esta opção): vira **gestor**.
 
    O **X** tira a pessoa ou o grupo da lista.
@@ -32,6 +32,33 @@ sessão cai.
 
 Quem está em vários lugares (por exemplo, numa pessoa e num grupo) fica com a soma das
 permissões.
+
+## Perfis de acesso
+
+Um perfil diz o que a pessoa pode fazer no computador. Há quatro prontos:
+
+- **Controle total**: tudo (tela, teclado e mouse, área de transferência, arquivos nos dois
+  sentidos, terminal, terminal como administrador, túneis, som, reiniciar, bloquear, tela
+  preta);
+- **Só visualizar**: a tela e o som;
+- **Só arquivos**: copiar arquivos dele e enviar para ele, sem a tela;
+- **Só terminal**: um terminal, sem a tela.
+
+Os **admins do servidor** criam outros em **Admin → Perfis de acesso → Novo perfil**,
+marcando cada permissão (ex.: "Suporte": ver, teclado e mouse e área de transferência, sem
+arquivos nem terminal). Um perfil também pode:
+
+- **perguntar a quem está no computador** antes de cada sessão. Se ninguém responder, ou
+  se o computador estiver bloqueado, a sessão não começa;
+- valer **só em alguns horários**: dias da semana, das 08:00 às 18:00, num fuso. Fora do
+  horário a pessoa não conecta, e quem estiver conectado cai quando o horário acaba.
+
+Mudar um perfil muda o acesso de todos que o receberam. Só dá para excluir um perfil que
+nenhum compartilhamento usa.
+
+Um computador com uma versão do rdesk **anterior aos perfis** só entende os quatro prontos.
+Nele, um perfil personalizado vale o que couber sem dar nada a mais. Um perfil que pergunta
+antes não vale nele até ser atualizado.
 
 ## Gestores
 
@@ -45,23 +72,52 @@ Em vez de adicionar pessoa por pessoa em cada computador, crie um grupo (ex.: "F
 "Suporte") e compartilhe com ele.
 
 1. **Grupos** (barra lateral) → **Novo grupo** → nome → **Criar**. Quem cria vira
-   **admin do grupo**.
+   **administrador do grupo**.
 2. Selecione o grupo e abra a aba **Membros**. Em **Adicionar uma pessoa**, digite o nome ou
-   e-mail e clique em **Adicionar** (marque *como admin do grupo* se for o caso).
-3. No **⋯** de cada membro: **Tornar admin** / **Tornar membro** e **Remover do grupo…**.
+   e-mail e clique em **Adicionar**. Em **Entra como**, escolha o que ela pode fazer no grupo.
+3. No **⋯** de cada membro: **O que pode fazer no grupo…** e **Remover do grupo…**.
 4. Para renomear, clique no lápis ao lado do nome do grupo.
 5. **Sair do grupo** e **Excluir grupo…** ficam no fim da página.
 
-Depois, compartilhe os computadores com o grupo em **Gerenciar acesso**. Quem entra no
-grupo ganha o acesso; quem sai perde na hora.
+### O que cada membro pode fazer no grupo
+
+Todo membro usa os computadores compartilhados com o grupo. Além disso, cada um pode ter
+permissões para cuidar do grupo:
+
+| Permissão | O que deixa fazer |
+|---|---|
+| adicionar pessoas | colocar gente no grupo |
+| remover pessoas | tirar gente do grupo |
+| mudar o que os membros podem fazer | dar ou tirar estas permissões de outros membros |
+| adicionar computadores | colocar no grupo computadores que **a própria pessoa gerencia**, e mudar o perfil do grupo neles |
+| remover computadores | tirar computadores do grupo |
+| renomear o grupo | mudar o nome |
+| excluir o grupo | apagar o grupo |
+
+Atalhos: **administrador** tem todas; **gerencia pessoas** adiciona e remove pessoas;
+**gerencia computadores** adiciona e remove computadores; **membro** não tem nenhuma.
+
+Ninguém dá a outro uma permissão que não tem, nem muda ou remove alguém que pode mais que
+ele. Todo grupo mantém pelo menos um administrador. Os admins do servidor podem tudo em
+qualquer grupo, menos colocar nele computadores que não gerenciam.
+
+### Os computadores do grupo
 
 A aba **Computadores** do grupo (a primeira) mostra tudo o que está compartilhado com ele,
-num lugar só: quem está online, de quem é cada um e o que o grupo pode fazer lá (*controle
-total*, *só visualizar*, *só arquivos*, *só terminal*). **Conectar** e o botão de terminal
-abrem a sessão dali mesmo. Um computador marcado **privado** guarda o compartilhamento, mas
-o grupo não acessa enquanto ele estiver em **Só eu**; só quem o gerencia o vê nessa lista.
+num lugar só: quem está online, de quem é cada um, o perfil que o grupo tem lá e até quando.
+**Conectar** e o botão de terminal abrem a sessão dali mesmo.
 
-Excluir um grupo tira o acesso que ele dava aos membros.
+Quem pode **adicionar computadores** vê **Adicionar computador…**: escolhe um computador que
+gerencia, o perfil e por quanto tempo. Se o computador estiver em **Só eu**, ele passa para
+**Pessoas e grupos** (o diálogo avisa). No **⋯** de cada computador há **Acesso do grupo…**
+e **Tirar do grupo**. Também dá para compartilhar pelo **Gerenciar acesso** do computador.
+
+Um computador marcado **privado** guarda o compartilhamento, mas o grupo não acessa enquanto
+ele estiver em **Só eu**. Só quem o gerencia, ou pode tirar computadores do grupo, o vê
+nessa lista.
+
+Quem entra no grupo ganha o acesso; quem sai perde na hora. Excluir um grupo tira o acesso
+que ele dava aos membros.
 
 ## Aprovar computadores que pediram para entrar
 

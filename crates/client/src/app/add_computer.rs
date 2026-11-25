@@ -163,6 +163,7 @@ impl KeysPanel {
                             } else {
                                 Vec::new()
                             },
+                            lines: None,
                         },
                     };
                     f.error = None;

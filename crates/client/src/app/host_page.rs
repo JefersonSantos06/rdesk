@@ -2755,10 +2755,25 @@ fn who_here(ui: &mut Ui, m: Option<&Machine>, access: Option<&Result<(Shares, Ve
                     small(ui, t!("Not shared with anyone yet.", "Ainda não compartilhado com ninguém."))
                 }
                 Visibility::Shared => {
-                    let role = |r| rdesk_common::i18n::role_label(r);
-                    let mut who: Vec<String> =
-                        shares.groups.iter().map(|(g, r)| format!("{} ({})", g.name, role(*r))).collect();
-                    who.extend(shares.users.iter().map(|(u, r)| format!("{} ({})", person(u), role(*r))));
+                    let who: Vec<String> = match &shares.lines {
+                        Some(lines) => lines
+                            .iter()
+                            .map(|l| {
+                                let name = match &l.to {
+                                    rdesk_proto::api::ShareTo::Group(g) => g.name.clone(),
+                                    rdesk_proto::api::ShareTo::User(u) => person(u),
+                                };
+                                format!("{name} ({})", super::access::line_label(l))
+                            })
+                            .collect(),
+                        None => {
+                            let role = |r| rdesk_common::i18n::role_label(r);
+                            let mut who: Vec<String> =
+                                shares.groups.iter().map(|(g, r)| format!("{} ({})", g.name, role(*r))).collect();
+                            who.extend(shares.users.iter().map(|(u, r)| format!("{} ({})", person(u), role(*r))));
+                            who
+                        }
+                    };
                     small(ui, &tf!("Shared with: {}", "Compartilhado com: {}", who.join(", ")));
                 }
             }
@@ -3287,6 +3302,9 @@ mod sample {
                 ring: Default::default(),
                 here: Some(Here::View),
                 can_wake: false,
+                perms: if mine { rdesk_proto::Perms::ALL } else { rdesk_proto::Perms::NONE },
+                narrowed: false,
+                everyone_profile: rdesk_proto::api::PROFILE_CONTROL,
             };
             let shares = Shares {
                 users: vec![
@@ -3294,6 +3312,7 @@ mod sample {
                     (user(3, "mariana.costa@exemplo.com", "Mariana Costa"), ShareRole::View),
                 ],
                 groups: vec![(GroupRef { id: 1, name: "Família".into() }, ShareRole::Files)],
+                lines: None,
             };
             let managers = vec![user(4, "carlos@exemplo.com", "Carlos")];
             self.access = Some(((m.id, Ok((shares, managers))), Instant::now()));

@@ -1,19 +1,28 @@
 //! Machines, groups, sharing and who may access what.
 //!
-//! Access is a set of permissions ([`Access`]: screen, input, files). The owner and the
-//! co-managers have all of them; "everyone" gives all of them to every user; "shared"
-//! gives each user what their shares grant (directly or through groups), combined.
+//! What a user may do on a machine is a [`Grant`]: permissions ([`Perms`]), whether the
+//! person at the computer must agree first, and until when it holds as it is. The owner and
+//! the co-managers may do everything; "everyone" gives every user the machine's
+//! `everyone_profile`; "shared" gives each user what their shares grant (directly or
+//! through groups). A share names an access profile ([`Profile`]: permissions, asking,
+//! hours) and may end at a given time. Several shares add up ([`Grant::combine`]).
 //! System admins see every machine but follow the same rule to access one.
 //!
-//! When a change takes access away (or narrows it), a revocation is recorded for that
-//! machine and user: the host refuses the user's older tickets (they last at most 12 h, so
-//! revocations older than that are dropped) and ends their session.
+//! When a change takes access away (or narrows it, or starts asking), a revocation is
+//! recorded for that machine and user: the host refuses the user's older tickets (they last
+//! at most 12 h, so revocations older than that are dropped) and ends their session. Shares
+//! that end and profiles' hours change access with time alone: [`Db::timed_tick`] finds
+//! those changes.
+//!
+//! In a group, each member has [`GroupPerms`]: what they may do in the group itself (add and
+//! remove people and computers, change roles, rename, delete). A group keeps at least one
+//! member with all of them (an admin).
 
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, bail};
-use rdesk_proto::Access;
-use rdesk_proto::api::{AccessRecord, GroupRole, HistoryEntry, ShareRole, Visibility};
+use rdesk_proto::api::{AccessRecord, HistoryEntry, Hours, Profile, SetProfile, ShareRole, ShareSpec, Visibility};
+use rdesk_proto::{GroupPerms, Perms};
 use rusqlite::{OptionalExtension, params};
 
 use crate::db::{Db, hash_token, now, random_token};
@@ -32,17 +41,6 @@ pub(crate) fn parse_visibility(s: &str) -> Visibility {
         "everyone" => Visibility::Everyone,
         _ => Visibility::Private,
     }
-}
-
-fn role_str(r: GroupRole) -> &'static str {
-    match r {
-        GroupRole::Admin => "admin",
-        GroupRole::Member => "member",
-    }
-}
-
-fn parse_role(s: &str) -> GroupRole {
-    if s == "admin" { GroupRole::Admin } else { GroupRole::Member }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +62,10 @@ pub struct MachineRow {
     pub ring: rdesk_proto::api::Ring,
     /// Its network cards on local networks (for Wake-on-LAN).
     pub macs: Vec<String>,
+    /// The profile everyone gets with [`Visibility::Everyone`].
+    pub everyone_profile: i64,
+    /// Its host applies detailed permissions (see `AgentSync::perms_rev`).
+    pub perms_rev: u16,
 }
 
 /// "aa:bb:cc:dd:ee:ff".
@@ -96,6 +98,8 @@ impl MachineRow {
                 rdesk_proto::api::Ring::All
             },
             macs: r.get::<_, String>("macs")?.split(',').filter(|a| !a.is_empty()).map(str::to_string).collect(),
+            everyone_profile: r.get("everyone_profile")?,
+            perms_rev: r.get("perms_rev")?,
         })
     }
 }
@@ -104,15 +108,132 @@ impl MachineRow {
 pub struct GroupRow {
     pub id: i64,
     pub name: String,
-    /// `(user_id, role)`.
-    pub members: Vec<(i64, GroupRole)>,
+    /// `(user_id, what they may do in the group)`.
+    pub members: Vec<(i64, GroupPerms)>,
 }
 
-/// `(user or group id, role)` pairs.
-pub type Grants = Vec<(i64, ShareRole)>;
+impl GroupRow {
+    /// What `user` may do in the group (nothing when not a member).
+    pub fn perms_of(&self, user: i64) -> GroupPerms {
+        self.members.iter().find(|(u, _)| *u == user).map_or(GroupPerms::NONE, |(_, p)| *p)
+    }
+
+    pub fn is_member(&self, user: i64) -> bool {
+        self.members.iter().any(|(u, _)| *u == user)
+    }
+}
+
+/// What one user may do on one machine at a given time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Grant {
+    pub perms: Perms,
+    /// The person at the computer must agree before each session.
+    pub ask: bool,
+    /// It may change then (a share ends, or a profile's hours do): tickets do not outlast it.
+    pub until: Option<i64>,
+}
+
+impl Grant {
+    pub const NONE: Grant = Grant { perms: Perms::NONE, ask: false, until: None };
+    pub const FULL: Grant = Grant { perms: Perms::ALL, ask: false, until: None };
+
+    pub fn is_none(self) -> bool {
+        self.perms.is_none()
+    }
+
+    /// Nothing `old` allowed is lost, and nothing that went without asking now asks.
+    pub fn keeps(self, old: Grant) -> bool {
+        self.perms.covers(old.perms) && (!self.ask || old.ask || old.perms.is_none())
+    }
+
+    /// Several grants together add up. Asking is needed only when the grants that ask give
+    /// more than those that do not; then it covers everything.
+    pub fn combine(parts: &[Grant]) -> Grant {
+        let free = parts.iter().filter(|g| !g.ask).fold(Perms::NONE, |a, g| a.union(g.perms));
+        let asking = parts.iter().filter(|g| g.ask).fold(Perms::NONE, |a, g| a.union(g.perms));
+        let (perms, ask) = if free.covers(asking) { (free, false) } else { (free.union(asking), true) };
+        // It changes when a part with an end ends, unless what never ends gives it all anyway.
+        let lasting = parts.iter().filter(|g| g.until.is_none() && !g.ask).fold(Perms::NONE, |a, g| a.union(g.perms));
+        let until = if lasting.covers(perms) && !ask {
+            None
+        } else {
+            parts.iter().filter(|g| !g.is_none()).filter_map(|g| g.until).min()
+        };
+        Grant { perms, ask, until }
+    }
+
+    /// What a profile gives at `t` through a share that ends at `ends` (nothing outside its
+    /// hours or after the end).
+    fn of_profile(p: &Profile, ends: Option<i64>, t: i64) -> Grant {
+        if ends.is_some_and(|e| e <= t) {
+            return Grant::NONE;
+        }
+        let mut until = ends;
+        if let Some(h) = p.hours {
+            let Some((_, end)) = h.window_at(t) else { return Grant::NONE };
+            until = Some(until.map_or(end, |u| u.min(end)));
+        }
+        Grant { perms: p.perms, ask: p.ask, until }
+    }
+
+    /// What a host with `perms_rev` applies of it, and whether that is less. Hosts before
+    /// detailed permissions only know the coarse access ([`Perms::legacy`]), and cannot be
+    /// made to ask: an asking grant gives nothing there.
+    pub fn on_host(self, perms_rev: u16) -> (Perms, bool) {
+        if perms_rev >= rdesk_proto::api::PERMS_REV || self.is_none() {
+            return (self.perms, false);
+        }
+        if self.ask {
+            return (Perms::NONE, true);
+        }
+        let p = Perms::from_access(self.perms.legacy());
+        (p, p != self.perms)
+    }
+
+    /// The ticket's text for a host with `perms_rev`.
+    pub fn ticket_text(self, perms_rev: u16) -> String {
+        if perms_rev >= rdesk_proto::api::PERMS_REV {
+            self.perms.ticket_text(self.ask)
+        } else {
+            self.perms.legacy().to_text()
+        }
+    }
+}
 
 /// What each user may do on each machine before a change, to find who lost access after it.
-pub type Snapshot = HashMap<i64, HashMap<i64, Access>>;
+pub type Snapshot = HashMap<i64, HashMap<i64, Grant>>;
+
+fn hours_text(h: Option<Hours>) -> String {
+    h.map(|h| serde_json::to_string(&h).unwrap_or_default()).unwrap_or_default()
+}
+
+fn profile_from_row(r: &rusqlite::Row) -> rusqlite::Result<Profile> {
+    let builtin = r.get::<_, Option<String>>("builtin")?.and_then(|b| ShareRole::parse(&b));
+    let hours: String = r.get("hours")?;
+    Ok(Profile {
+        id: r.get("id")?,
+        name: r.get("name")?,
+        // The built-in ones always mean what the roles meant.
+        perms: match builtin {
+            Some(role) => role.perms(),
+            None => Perms::parse(&r.get::<_, String>("perms")?),
+        },
+        ask: r.get("ask")?,
+        hours: serde_json::from_str(&hours).ok(),
+        builtin,
+    })
+}
+
+fn clean_hours(h: Option<Hours>) -> Result<Option<Hours>> {
+    let Some(h) = h else { return Ok(None) };
+    if h.days & 0x7f == 0 {
+        bail!("choose at least one day of the week");
+    }
+    if h.from >= 1440 || h.to >= 1440 || !(-14 * 60..=14 * 60).contains(&h.utc_offset) {
+        bail!("those hours are not valid");
+    }
+    Ok(Some(Hours { days: h.days & 0x7f, ..h }))
+}
 
 impl Db {
     // ---- machines ---------------------------------------------------------------------
@@ -220,8 +341,8 @@ impl Db {
         self.with(|c| {
             c.execute(
                 "UPDATE machines SET addrs = ?2, os = ?3, in_session = ?4, last_seen = ?5, direct_access = ?6, \
-                 version = ?7 WHERE id = ?1",
-                params![id, addrs.join(","), os, in_session, now(), direct, version],
+                 version = ?7, perms_rev = ?8 WHERE id = ?1",
+                params![id, addrs.join(","), os, in_session, now(), direct, version, seen.perms_rev],
             )?;
             if !macs.is_empty() {
                 c.execute("UPDATE machines SET macs = ?2 WHERE id = ?1", params![id, macs.join(",")])?;
@@ -233,39 +354,168 @@ impl Db {
 
     // ---- sharing ----------------------------------------------------------------------
 
-    /// `(users, groups)` the machine is shared with, with their roles.
-    pub fn shares(&self, machine_id: i64) -> Result<(Grants, Grants)> {
-        let rows: Vec<(Option<i64>, Option<i64>, String)> = self.with(|c| {
-            let mut st = c.prepare("SELECT user_id, group_id, role FROM machine_shares WHERE machine_id = ?1")?;
-            st.query_map([machine_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
-        })?;
-        let role = |s: &str| ShareRole::parse(s).unwrap_or_default();
-        Ok((
-            rows.iter().filter_map(|r| r.0.map(|u| (u, role(&r.2)))).collect(),
-            rows.iter().filter_map(|r| r.1.map(|g| (g, role(&r.2)))).collect(),
-        ))
+    /// The people and groups the machine is shared with (users first).
+    pub fn shares(&self, machine_id: i64) -> Result<Vec<ShareSpec>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT user_id, group_id, profile_id, until FROM machine_shares WHERE machine_id = ?1
+                 ORDER BY group_id IS NOT NULL, COALESCE(user_id, group_id)",
+            )?;
+            st.query_map([machine_id], |r| {
+                let (user, group): (Option<i64>, Option<i64>) = (r.get(0)?, r.get(1)?);
+                Ok(ShareSpec {
+                    id: user.or(group).unwrap_or_default(),
+                    group: group.is_some(),
+                    profile: r.get(2)?,
+                    until: r.get(3)?,
+                })
+            })?
+            .collect()
+        })
     }
 
-    pub fn set_shares(&self, machine_id: i64, users: &[(i64, ShareRole)], groups: &[(i64, ShareRole)]) -> Result<()> {
+    /// Replace the list. Every profile must exist; one person or group appears once (the
+    /// last line wins).
+    pub fn set_shares(&self, machine_id: i64, lines: &[ShareSpec]) -> Result<()> {
+        let profiles = self.profile_map()?;
+        let mut seen = HashMap::new();
+        for l in lines {
+            let Some(p) = profiles.get(&l.profile) else { bail!("no access profile {}", l.profile) };
+            seen.insert((l.id, l.group), (*l, ShareRole::closest(p.perms)));
+        }
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM machine_shares WHERE machine_id = ?1", [machine_id])?;
-        let users: HashMap<i64, ShareRole> = users.iter().copied().collect();
-        let groups: HashMap<i64, ShareRole> = groups.iter().copied().collect();
-        for (u, r) in users {
+        for (l, role) in seen.values() {
+            let (user, group) = if l.group { (None, Some(l.id)) } else { (Some(l.id), None) };
             tx.execute(
-                "INSERT INTO machine_shares (machine_id, user_id, role) VALUES (?1, ?2, ?3)",
-                params![machine_id, u, r.as_str()],
-            )?;
-        }
-        for (g, r) in groups {
-            tx.execute(
-                "INSERT INTO machine_shares (machine_id, group_id, role) VALUES (?1, ?2, ?3)",
-                params![machine_id, g, r.as_str()],
+                "INSERT INTO machine_shares (machine_id, user_id, group_id, role, profile_id, until)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![machine_id, user, group, role.as_str(), l.profile, l.until],
             )?;
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Share the machine with a group (or change how), leaving the other lines as they are.
+    pub fn set_group_share(&self, machine_id: i64, group: i64, profile: i64, until: Option<i64>) -> Result<()> {
+        let mut lines: Vec<ShareSpec> =
+            self.shares(machine_id)?.into_iter().filter(|l| !(l.group && l.id == group)).collect();
+        lines.push(ShareSpec { id: group, group: true, profile, until });
+        self.set_shares(machine_id, &lines)
+    }
+
+    /// Stop sharing the machine with a group. Returns whether it was.
+    pub fn remove_group_share(&self, machine_id: i64, group: i64) -> Result<bool> {
+        let n = self.with(|c| {
+            c.execute("DELETE FROM machine_shares WHERE machine_id = ?1 AND group_id = ?2", params![machine_id, group])
+        })?;
+        Ok(n > 0)
+    }
+
+    pub fn set_everyone_profile(&self, machine_id: i64, profile: i64) -> Result<()> {
+        if self.profile(profile)?.is_none() {
+            bail!("no access profile {profile}");
+        }
+        self.with(|c| {
+            c.execute("UPDATE machines SET everyone_profile = ?2 WHERE id = ?1", params![machine_id, profile])
+        })?;
+        Ok(())
+    }
+
+    // ---- access profiles ---------------------------------------------------------------
+
+    pub fn profiles(&self) -> Result<Vec<Profile>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT * FROM profiles ORDER BY builtin IS NULL, id")?;
+            st.query_map([], profile_from_row)?.collect()
+        })
+    }
+
+    pub fn profile(&self, id: i64) -> Result<Option<Profile>> {
+        self.with(|c| c.query_row("SELECT * FROM profiles WHERE id = ?1", [id], profile_from_row).optional())
+    }
+
+    fn profile_map(&self) -> Result<HashMap<i64, Profile>> {
+        Ok(self.profiles()?.into_iter().map(|p| (p.id, p)).collect())
+    }
+
+    pub fn create_profile(&self, p: &SetProfile) -> Result<Profile> {
+        let name = clean_name(&p.name)?;
+        if p.perms.is_none() {
+            bail!("a profile must allow something");
+        }
+        let hours = clean_hours(p.hours)?;
+        let id = self.with(|c| {
+            c.execute(
+                "INSERT INTO profiles (name, perms, ask, hours, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![name, p.perms.to_text(), p.ask, hours_text(hours), now()],
+            )?;
+            Ok(c.last_insert_rowid())
+        })?;
+        Ok(self.profile(id)?.expect("just added"))
+    }
+
+    pub fn update_profile(&self, id: i64, p: &SetProfile) -> Result<Profile> {
+        let Some(old) = self.profile(id)? else { bail!("no such access profile") };
+        if old.builtin.is_some() {
+            bail!("the built-in profiles cannot be changed: create another one");
+        }
+        let name = clean_name(&p.name)?;
+        if p.perms.is_none() {
+            bail!("a profile must allow something");
+        }
+        let hours = clean_hours(p.hours)?;
+        self.with(|c| {
+            c.execute(
+                "UPDATE profiles SET name = ?2, perms = ?3, ask = ?4, hours = ?5 WHERE id = ?1",
+                params![id, name, p.perms.to_text(), p.ask, hours_text(hours)],
+            )
+        })?;
+        Ok(self.profile(id)?.expect("exists"))
+    }
+
+    /// How many shares and computers use the profile (enrollment keys included).
+    pub fn profile_uses(&self, id: i64) -> Result<i64> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT (SELECT COUNT(*) FROM machine_shares WHERE profile_id = ?1)
+                      + (SELECT COUNT(*) FROM machines WHERE visibility = 'everyone' AND everyone_profile = ?1)",
+                [id],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    pub fn delete_profile(&self, id: i64) -> Result<()> {
+        let Some(old) = self.profile(id)? else { bail!("no such access profile") };
+        if old.builtin.is_some() {
+            bail!("the built-in profiles cannot be deleted");
+        }
+        let uses = self.profile_uses(id)?;
+        if uses > 0 {
+            bail!("{uses} share(s) use this profile: give them another one first");
+        }
+        self.with(|c| {
+            c.execute(
+                "UPDATE machines SET everyone_profile = ?2 WHERE everyone_profile = ?1",
+                params![id, rdesk_proto::api::PROFILE_CONTROL],
+            )?;
+            c.execute("DELETE FROM profiles WHERE id = ?1", [id])
+        })?;
+        Ok(())
+    }
+
+    /// The machines a profile gives access to (their access changes with it).
+    pub fn machines_with_profile(&self, id: i64) -> Result<Vec<i64>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT machine_id FROM machine_shares WHERE profile_id = ?1
+                 UNION SELECT id FROM machines WHERE everyone_profile = ?1",
+            )?;
+            st.query_map([id], |r| r.get(0))?.collect()
+        })
     }
 
     // ---- co-managers ------------------------------------------------------------------
@@ -294,47 +544,55 @@ impl Db {
     }
 
     /// What every user may do on `m` right now (users with no access are left out).
-    pub fn access_map(&self, m: &MachineRow) -> Result<HashMap<i64, Access>> {
-        let mut map: HashMap<i64, Access> = HashMap::new();
-        let mut grant = |u: i64, a: Access| {
-            let e = map.entry(u).or_insert(Access::NONE);
-            *e = e.union(a);
-        };
-        grant(m.owner_id, Access::FULL);
+    pub fn access_map(&self, m: &MachineRow) -> Result<HashMap<i64, Grant>> {
+        self.access_map_at(m, now())
+    }
+
+    pub fn access_map_at(&self, m: &MachineRow, t: i64) -> Result<HashMap<i64, Grant>> {
+        let mut parts: HashMap<i64, Vec<Grant>> = HashMap::new();
+        parts.entry(m.owner_id).or_default().push(Grant::FULL);
         for u in self.managers(m.id)? {
-            grant(u, Access::FULL);
+            parts.entry(u).or_default().push(Grant::FULL);
         }
         match m.visibility {
             Visibility::Private => {}
             Visibility::Everyone => {
+                let profile = match self.profile(m.everyone_profile)? {
+                    Some(p) => p,
+                    None => self.profile(rdesk_proto::api::PROFILE_CONTROL)?.expect("built-in profile"),
+                };
+                let grant = Grant::of_profile(&profile, None, t);
                 let all: Vec<i64> = self.with(|c| {
                     let mut st = c.prepare("SELECT id FROM users WHERE disabled = 0")?;
                     st.query_map([], |r| r.get(0))?.collect()
                 })?;
                 for u in all {
-                    grant(u, Access::FULL);
+                    parts.entry(u).or_default().push(grant);
                 }
             }
             Visibility::Shared => {
-                let rows: Vec<(i64, String)> = self.with(|c| {
+                let profiles = self.profile_map()?;
+                let rows: Vec<(i64, i64, Option<i64>)> = self.with(|c| {
                     let mut st = c.prepare(
-                        "SELECT user_id, role FROM machine_shares WHERE machine_id = ?1 AND user_id IS NOT NULL
+                        "SELECT user_id, profile_id, until FROM machine_shares WHERE machine_id = ?1 AND user_id IS NOT NULL
                          UNION ALL
-                         SELECT gm.user_id, s.role FROM machine_shares s JOIN group_members gm ON gm.group_id = s.group_id
-                         WHERE s.machine_id = ?1",
+                         SELECT gm.user_id, s.profile_id, s.until FROM machine_shares s
+                         JOIN group_members gm ON gm.group_id = s.group_id WHERE s.machine_id = ?1",
                     )?;
-                    st.query_map([m.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+                    st.query_map([m.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
                 })?;
-                for (u, role) in rows {
-                    grant(u, ShareRole::parse(&role).unwrap_or_default().access());
+                for (u, profile, ends) in rows {
+                    if let Some(p) = profiles.get(&profile) {
+                        parts.entry(u).or_default().push(Grant::of_profile(p, ends, t));
+                    }
                 }
             }
         }
-        Ok(map)
+        Ok(parts.into_iter().map(|(u, g)| (u, Grant::combine(&g))).filter(|(_, g)| !g.is_none()).collect())
     }
 
-    pub fn access_of(&self, user_id: i64, m: &MachineRow) -> Result<Access> {
-        Ok(self.access_map(m)?.get(&user_id).copied().unwrap_or(Access::NONE))
+    pub fn access_of(&self, user_id: i64, m: &MachineRow) -> Result<Grant> {
+        Ok(self.access_map(m)?.get(&user_id).copied().unwrap_or(Grant::NONE))
     }
 
     pub fn can_access(&self, user_id: i64, m: &MachineRow) -> Result<bool> {
@@ -353,17 +611,24 @@ impl Db {
     }
 
     /// Record a revocation for everyone whose access in `before` is not fully kept now (lost,
-    /// or narrowed: their tickets carry the old permissions). Returns the machines with new
-    /// revocations (to wake their hosts).
+    /// narrowed, or now asking: their tickets carry the old permissions). Returns the
+    /// machines with new revocations (to wake their hosts).
     pub fn revoke_lost(&self, before: Snapshot) -> Result<Vec<i64>> {
+        let ids: Vec<i64> = before.keys().copied().collect();
+        let after = self.snapshot(Some(&ids))?;
+        self.revoke_changed(before, &after)
+    }
+
+    /// [`Db::revoke_lost`] against a snapshot taken already.
+    fn revoke_changed(&self, before: Snapshot, after: &Snapshot) -> Result<Vec<i64>> {
         let t = now();
         let mut touched = Vec::new();
         for (mid, had) in before {
-            let Some(m) = self.machine(mid)? else { continue };
-            let has = self.access_map(&m)?;
+            // Unregistered meanwhile: nothing to revoke there.
+            let Some(has) = after.get(&mid) else { continue };
             let lost: Vec<i64> = had
                 .iter()
-                .filter(|(u, old)| !has.get(u).copied().unwrap_or(Access::NONE).covers(**old))
+                .filter(|(u, old)| !has.get(u).copied().unwrap_or(Grant::NONE).keeps(**old))
                 .map(|(u, _)| *u)
                 .collect();
             if lost.is_empty() {
@@ -381,6 +646,37 @@ impl Db {
             touched.push(mid);
         }
         Ok(touched)
+    }
+
+    /// Shares with an end, or profiles with hours, are in use: access can change with time.
+    pub fn has_timed_access(&self) -> Result<bool> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM machine_shares WHERE until IS NOT NULL)
+                     OR EXISTS (SELECT 1 FROM profiles p WHERE p.hours != '' AND
+                        (EXISTS (SELECT 1 FROM machine_shares s WHERE s.profile_id = p.id)
+                         OR EXISTS (SELECT 1 FROM machines m WHERE m.visibility = 'everyone' AND m.everyone_profile = p.id)))",
+                [],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    /// Called every little while: revokes what time alone took away since `last` (a share
+    /// ended, a profile's hours closed), and drops ended shares. Returns the machines with
+    /// new revocations, and what to compare with next time (`None` when access does not
+    /// depend on time).
+    pub fn timed_tick(&self, last: Option<Snapshot>) -> Result<(Vec<i64>, Option<Snapshot>)> {
+        if !self.has_timed_access()? {
+            return Ok((Vec::new(), None));
+        }
+        let now_snap = self.snapshot(None)?;
+        let touched = match last {
+            Some(before) => self.revoke_changed(before, &now_snap)?,
+            None => Vec::new(),
+        };
+        self.with(|c| c.execute("DELETE FROM machine_shares WHERE until IS NOT NULL AND until <= ?1", [now()]))?;
+        Ok((touched, Some(now_snap)))
     }
 
     /// Void all of a user's tickets everywhere (disabled or removed). Returns the machines.
@@ -490,8 +786,8 @@ impl Db {
         tx.execute("INSERT INTO groups (name, created_at) VALUES (?1, ?2)", params![name, now()])?;
         let id = tx.last_insert_rowid();
         tx.execute(
-            "INSERT INTO group_members (group_id, user_id, role) VALUES (?1, ?2, 'admin')",
-            params![id, creator],
+            "INSERT INTO group_members (group_id, user_id, role) VALUES (?1, ?2, ?3)",
+            params![id, creator, GroupPerms::ALL.to_text()],
         )?;
         tx.commit()?;
         Ok(id)
@@ -508,7 +804,7 @@ impl Db {
             )?;
             st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
         })?;
-        Ok(Some(GroupRow { id, name, members: members.into_iter().map(|(u, r)| (u, parse_role(&r))).collect() }))
+        Ok(Some(GroupRow { id, name, members: members.into_iter().map(|(u, r)| (u, GroupPerms::parse(&r))).collect() }))
     }
 
     pub fn groups(&self) -> Result<Vec<GroupRow>> {
@@ -530,16 +826,16 @@ impl Db {
         Ok(())
     }
 
-    /// Add a member, or change the role of one.
-    pub fn set_member(&self, group: i64, user: i64, role: GroupRole) -> Result<()> {
-        if role == GroupRole::Member {
+    /// Add a member, or change what one may do in the group.
+    pub fn set_member(&self, group: i64, user: i64, perms: GroupPerms) -> Result<()> {
+        if !perms.is_admin() {
             self.ensure_group_admin_left(group, user)?;
         }
         self.with(|c| {
             c.execute(
                 "INSERT INTO group_members (group_id, user_id, role) VALUES (?1, ?2, ?3)
                  ON CONFLICT (group_id, user_id) DO UPDATE SET role = excluded.role",
-                params![group, user, role_str(role)],
+                params![group, user, perms.to_text()],
             )
         })?;
         Ok(())
@@ -556,8 +852,8 @@ impl Db {
     /// A group keeps at least one admin (delete the group instead).
     fn ensure_group_admin_left(&self, group: i64, leaving: i64) -> Result<()> {
         let Some(g) = self.group(group)? else { bail!("no such group") };
-        let is_admin = g.members.iter().any(|(u, r)| *u == leaving && *r == GroupRole::Admin);
-        let others = g.members.iter().filter(|(u, r)| *u != leaving && *r == GroupRole::Admin).count();
+        let is_admin = g.perms_of(leaving).is_admin();
+        let others = g.members.iter().filter(|(u, p)| *u != leaving && p.is_admin()).count();
         if is_admin && others == 0 {
             bail!("a group needs at least one admin: make someone else admin first, or delete the group");
         }
@@ -603,17 +899,17 @@ mod tests {
 
         // Shared with a user and with a group.
         let fam = db.create_group("Família", caio).unwrap();
-        db.set_shares(m.id, &[(bia, ShareRole::View)], &[(fam, ShareRole::Control)]).unwrap();
+        db.set_shares(m.id, &[line(bia, false, ShareRole::View), line(fam, true, ShareRole::Control)]).unwrap();
         assert_eq!(users(&m), HashSet::from([ana]), "shares only count when shared");
         db.set_visibility(m.id, Visibility::Shared).unwrap();
         let m = db.machine(m.id).unwrap().unwrap();
         assert_eq!(users(&m), HashSet::from([ana, bia, caio]));
-        assert_eq!(db.access_of(bia, &m).unwrap(), Access::VIEW);
-        assert_eq!(db.access_of(caio, &m).unwrap(), Access::FULL);
+        assert_eq!(db.access_of(bia, &m).unwrap().perms, Perms::VIEW);
+        assert_eq!(db.access_of(caio, &m).unwrap(), Grant::FULL);
 
         // Caio leaves the group → loses access → revocation.
-        db.set_member(fam, bia, GroupRole::Admin).unwrap();
-        db.set_member(fam, ana, GroupRole::Admin).unwrap();
+        db.set_member(fam, bia, GroupPerms::ALL).unwrap();
+        db.set_member(fam, ana, GroupPerms::ALL).unwrap();
         let before = db.snapshot(Some(&db.machines_shared_with_group(fam).unwrap())).unwrap();
         db.remove_member(fam, caio).unwrap();
         assert_eq!(db.revoke_lost(before).unwrap(), vec![m.id]);
@@ -625,10 +921,10 @@ mod tests {
         let before = db.snapshot(Some(&[m.id])).unwrap();
         db.remove_member(fam, bia).unwrap();
         assert_eq!(db.revoke_lost(before).unwrap(), vec![m.id]);
-        assert_eq!(db.access_of(bia, &m).unwrap(), Access::VIEW);
+        assert_eq!(db.access_of(bia, &m).unwrap().perms, Perms::VIEW);
         // A co-manager has full access and may manage.
         db.set_managers(m.id, &[bia]).unwrap();
-        assert_eq!(db.access_of(bia, &m).unwrap(), Access::FULL);
+        assert_eq!(db.access_of(bia, &m).unwrap(), Grant::FULL);
         assert!(db.can_manage(bia, &m).unwrap() && !db.can_manage(caio, &m).unwrap());
         db.set_managers(m.id, &[]).unwrap();
 
@@ -651,13 +947,99 @@ mod tests {
         let a = db.add_user("a@example.com", false).unwrap().id;
         let b = db.add_user("b@example.com", false).unwrap().id;
         let g = db.create_group("G", a).unwrap();
-        db.set_member(g, b, GroupRole::Member).unwrap();
+        db.set_member(g, b, GroupPerms::NONE).unwrap();
         assert!(db.remove_member(g, a).is_err(), "last admin cannot leave");
-        assert!(db.set_member(g, a, GroupRole::Member).is_err(), "nor be demoted");
-        db.set_member(g, b, GroupRole::Admin).unwrap();
+        assert!(db.set_member(g, a, GroupPerms::PEOPLE).is_err(), "nor lose any permission");
+        db.set_member(g, b, GroupPerms::ALL).unwrap();
         db.remove_member(g, a).unwrap();
-        assert_eq!(db.group(g).unwrap().unwrap().members, vec![(b, GroupRole::Admin)]);
+        assert_eq!(db.group(g).unwrap().unwrap().members, vec![(b, GroupPerms::ALL)]);
+        // Stored as the old roles where they fit, so older servers read them.
+        db.set_member(g, a, GroupPerms::COMPUTERS).unwrap();
+        assert_eq!(db.group(g).unwrap().unwrap().perms_of(a), GroupPerms::COMPUTERS);
     }
+
+    #[test]
+    fn profiles_hours_ends_and_asking() {
+        use rdesk_proto::Perm;
+        let db = Db::memory().unwrap();
+        let ana = db.add_user("ana@example.com", false).unwrap().id;
+        let bia = db.add_user("bia@example.com", false).unwrap().id;
+        let (m, _) = db.register_machine(ana, &"ab".repeat(32), "PC", "windows", Visibility::Shared).unwrap();
+        // The built-in profiles are there, and cannot change.
+        assert_eq!(db.profiles().unwrap().len(), 4);
+        let set = |name: &str, perms: Perms, ask: bool, hours: Option<Hours>| SetProfile {
+            name: name.into(),
+            perms,
+            ask,
+            hours,
+        };
+        assert!(db.update_profile(1, &set("x", Perms::VIEW, false, None)).is_err());
+        assert!(db.delete_profile(1).is_err());
+
+        // Support: see and control, no files, asking first.
+        let support = Perms::of(&[Perm::Screen, Perm::Input, Perm::Clipboard]);
+        let p = db.create_profile(&set("Suporte", support, true, None)).unwrap();
+        db.set_shares(m.id, &[ShareSpec { id: bia, group: false, profile: p.id, until: None }]).unwrap();
+        let g = db.access_of(bia, &db.machine(m.id).unwrap().unwrap()).unwrap();
+        assert_eq!((g.perms, g.ask), (support, true));
+        // With view only besides (no asking), asking still covers the rest.
+        assert_eq!(
+            Grant::combine(&[g, Grant { perms: Perms::VIEW, ask: false, until: None }]),
+            Grant { perms: support.union(Perms::VIEW), ask: true, until: None }
+        );
+        // Free control besides: nothing to ask.
+        assert!(!Grant::combine(&[g, Grant::FULL]).ask);
+        // An owner's tickets do not end with a group's share of the same computer.
+        let timed = Grant { perms: Perms::VIEW, ask: false, until: Some(5) };
+        assert_eq!(Grant::combine(&[Grant::FULL, timed]).until, None);
+        assert_eq!(Grant::combine(&[Grant { perms: Perms::FILES, ..Grant::FULL }, timed]).until, Some(5));
+        // Turning asking on counts as narrowing.
+        assert!(!g.keeps(Grant { ask: false, ..g }));
+        assert!(Grant { ask: false, ..g }.keeps(g));
+        // A profile in use cannot be deleted.
+        assert!(db.delete_profile(p.id).is_err());
+
+        // Older hosts: they cannot ask (nothing), and get the coarse access that fits.
+        assert_eq!(g.on_host(0), (Perms::NONE, true));
+        let free = Grant { ask: false, ..g };
+        assert_eq!(free.on_host(0).0, Perms::of(&[Perm::Input, Perm::Clipboard]));
+        assert_eq!(free.on_host(rdesk_proto::api::PERMS_REV), (support, false));
+        assert_eq!(Grant::FULL.on_host(0), (Perms::ALL, false));
+
+        // Hours: Mondays 09:00–18:00 in UTC-3. 2024-01-01 was a Monday.
+        let monday = 1_704_067_200; // 2024-01-01 00:00 UTC
+        let hours = Hours { days: 1, from: 9 * 60, to: 18 * 60, utc_offset: -180 };
+        let office = db.create_profile(&set("Escritório", Perms::VIEW, false, Some(hours))).unwrap();
+        db.set_shares(m.id, &[ShareSpec { id: bia, group: false, profile: office.id, until: None }]).unwrap();
+        let m = db.machine(m.id).unwrap().unwrap();
+        let at = |h: i64| db.access_map_at(&m, monday + h * 3600).unwrap().get(&bia).copied().unwrap_or_default();
+        assert!(at(11).is_none(), "08:00 there");
+        assert_eq!(at(12).perms, Perms::VIEW, "09:00 there");
+        assert_eq!(at(12).until, Some(monday + 21 * 3600), "until 18:00 there");
+        assert!(at(21).is_none(), "18:00 there");
+        assert!(at(24 + 12).is_none(), "Tuesday");
+
+        // A share that ends.
+        let t = now();
+        db.set_shares(m.id, &[ShareSpec { id: bia, group: false, profile: 2, until: Some(t + 3600) }]).unwrap();
+        assert_eq!(db.access_of(bia, &m).unwrap().until, Some(t + 3600));
+        assert!(!db.access_map_at(&m, t + 3600).unwrap().contains_key(&bia));
+
+        // Time alone takes it away: the tick revokes it and drops the share.
+        let (_, last) = db.timed_tick(None).unwrap();
+        let mut last = last.expect("access depends on time");
+        last.get_mut(&m.id).unwrap().insert(bia, Grant::FULL);
+        db.with(|c| c.execute("UPDATE machine_shares SET until = ?1", [t - 1])).unwrap();
+        let (touched, _) = db.timed_tick(Some(last)).unwrap();
+        assert_eq!(touched, vec![m.id]);
+        assert!(db.shares(m.id).unwrap().is_empty());
+        assert!(!db.has_timed_access().unwrap());
+    }
+}
+
+#[cfg(test)]
+fn line(id: i64, group: bool, role: ShareRole) -> ShareSpec {
+    ShareSpec { id, group, profile: role.profile(), until: None }
 }
 
 #[cfg(test)]

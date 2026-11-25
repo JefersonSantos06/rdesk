@@ -220,8 +220,25 @@ impl Default for AllowConfig {
 
 impl AllowConfig {
     /// The most a session here may get.
-    pub fn ceiling(&self) -> rdesk_proto::Access {
-        rdesk_proto::Access { screen: true, input: self.input, files: self.files, terminal: self.terminal }
+    pub fn ceiling(&self) -> rdesk_proto::Perms {
+        use rdesk_proto::Perm;
+        let mut p = rdesk_proto::Perms::ALL;
+        for (perm, on) in [
+            (Perm::Input, self.input),
+            (Perm::Clipboard, self.input),
+            (Perm::Lock, self.input),
+            (Perm::Download, self.files),
+            (Perm::Upload, self.files),
+            (Perm::Terminal, self.terminal),
+            (Perm::AdminTerminal, self.terminal),
+            (Perm::Tunnel, self.tunnel),
+            (Perm::Audio, self.audio),
+            (Perm::Power, self.restart),
+            (Perm::Privacy, self.privacy),
+        ] {
+            p.set(perm, on);
+        }
+        p
     }
 
     pub fn all(&self) -> bool {
@@ -656,10 +673,11 @@ mod tests {
         let c: HostConfig = toml::from_str("idle_minutes = 15\n[allow]\nfiles = false\ninput = false\n").unwrap();
         assert_eq!(c.idle_minutes, 15);
         assert!(!c.allow.files && !c.allow.input && c.allow.terminal && c.allow.tunnel && c.allow.restart);
-        let ceiling = c.allow.ceiling();
+        let ceiling = c.allow.ceiling().access();
         assert_eq!(ceiling, rdesk_proto::Access { screen: true, input: false, files: false, terminal: true });
         assert_eq!(rdesk_proto::Access::FULL.intersect(ceiling), ceiling);
         assert_eq!(rdesk_proto::Access::FILES.intersect(ceiling), rdesk_proto::Access::NONE);
+        assert!(!c.allow.ceiling().has(rdesk_proto::Perm::Clipboard), "the clipboard goes with the keyboard");
         // Written back, it reads the same.
         let again: HostConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
         assert_eq!(again, c);

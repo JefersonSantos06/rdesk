@@ -16,8 +16,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rdesk_proto::Access;
 use rdesk_proto::api::{ShareRole, Visibility};
+use rdesk_proto::{Access, GroupPerm, GroupPerms, Perm, Perms};
 use serde::{Deserialize, Serialize};
 
 /// A language the app speaks.
@@ -163,6 +163,138 @@ pub fn role_label(r: ShareRole) -> &'static str {
         ShareRole::Files => t!("files only", "só arquivos"),
         ShareRole::Terminal => t!("terminal only", "só terminal"),
     }
+}
+
+/// One permission, as people read it.
+pub fn perm_label(p: Perm) -> &'static str {
+    match p {
+        Perm::Screen => t!("see the screen", "ver a tela"),
+        Perm::Input => t!("keyboard and mouse", "teclado e mouse"),
+        Perm::Clipboard => t!("clipboard", "área de transferência"),
+        Perm::Download => t!("copy files from it", "copiar arquivos dele"),
+        Perm::Upload => t!("send files to it", "enviar arquivos para ele"),
+        Perm::Terminal => t!("terminal", "terminal"),
+        Perm::AdminTerminal => t!("terminal as administrator", "terminal como administrador"),
+        Perm::Tunnel => t!("port tunnels", "túneis de portas"),
+        Perm::Audio => t!("sound", "som"),
+        Perm::Power => t!("restart it", "reiniciar"),
+        Perm::Lock => t!("lock it", "bloquear"),
+        Perm::Privacy => t!("black screen and blocking its keyboard", "tela preta e bloquear o teclado dele"),
+    }
+}
+
+/// What a session may do, in detail, as people read it: "full control", "view only"… or
+/// the list.
+pub fn perms_label(p: Perms) -> String {
+    for r in ShareRole::ALL {
+        if r.perms() == p {
+            return role_label(r).into();
+        }
+    }
+    if p.is_none() {
+        return t!("no access", "sem acesso").into();
+    }
+    p.iter().map(perm_label).collect::<Vec<_>>().join(", ")
+}
+
+/// The permissions themselves, listed ("everything" for all of them): for a profile shown
+/// under its name.
+pub fn perms_list(p: Perms) -> String {
+    match p {
+        Perms::ALL => t!("everything", "tudo").into(),
+        Perms::NONE => t!("nothing", "nada").into(),
+        p => p.iter().map(perm_label).collect::<Vec<_>>().join(", "),
+    }
+}
+
+/// An access profile's name: the built-in ones in the reader's language.
+pub fn profile_name(p: &rdesk_proto::api::Profile) -> String {
+    match p.builtin {
+        Some(r) => {
+            let l = role_label(r);
+            let mut c = l.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        }
+        None => p.name.clone(),
+    }
+}
+
+/// One thing a member may do in a group, as people read it.
+pub fn group_perm_label(p: GroupPerm) -> &'static str {
+    match p {
+        GroupPerm::AddMembers => t!("add people", "adicionar pessoas"),
+        GroupPerm::RemoveMembers => t!("remove people", "remover pessoas"),
+        GroupPerm::Roles => t!("change what members may do", "mudar o que os membros podem fazer"),
+        GroupPerm::AddMachines => t!("add computers", "adicionar computadores"),
+        GroupPerm::RemoveMachines => t!("remove computers", "remover computadores"),
+        GroupPerm::Rename => t!("rename the group", "renomear o grupo"),
+        GroupPerm::Delete => t!("delete the group", "excluir o grupo"),
+    }
+}
+
+/// A member's group permissions in a word or two: "admin", "member", "looks after people"…
+pub fn group_perms_label(p: GroupPerms) -> String {
+    match p {
+        GroupPerms::ALL => t!("admin", "administrador").into(),
+        GroupPerms::NONE => t!("member", "membro").into(),
+        GroupPerms::PEOPLE => t!("manages people", "gerencia pessoas").into(),
+        GroupPerms::COMPUTERS => t!("manages computers", "gerencia computadores").into(),
+        p => p.iter().map(group_perm_label).collect::<Vec<_>>().join(", "),
+    }
+}
+
+/// When a share ends, from `now`: "ends in 3 h", "ends in 5 days", "ended".
+pub fn ends_label(until: i64, now: i64) -> String {
+    let left = until - now;
+    if left <= 0 {
+        return t!("ended", "terminou").into();
+    }
+    let span = if left < 3600 {
+        format!("{} min", (left + 59) / 60)
+    } else if left < 48 * 3600 {
+        format!("{} h", (left + 3599) / 3600)
+    } else if is_pt() {
+        format!("{} dias", (left + 86_399) / 86_400)
+    } else {
+        format!("{} days", (left + 86_399) / 86_400)
+    };
+    tf!("ends in {span}", "termina em {span}")
+}
+
+/// The days of the week, Monday first (short).
+pub fn weekdays() -> [&'static str; 7] {
+    if is_pt() {
+        ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"]
+    } else {
+        ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    }
+}
+
+/// "Mon–Fri 08:00–18:00 (UTC-03:00)".
+pub fn hours_label(h: &rdesk_proto::api::Hours) -> String {
+    let names = weekdays();
+    let on: Vec<usize> = (0..7).filter(|d| h.days & (1 << d) != 0).collect();
+    // Runs of days: "seg–sex, dom".
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < on.len() {
+        let mut j = i;
+        while j + 1 < on.len() && on[j + 1] == on[j] + 1 {
+            j += 1;
+        }
+        parts.push(match j - i {
+            0 => names[on[i]].to_string(),
+            1 => format!("{}, {}", names[on[i]], names[on[j]]),
+            _ => format!("{}–{}", names[on[i]], names[on[j]]),
+        });
+        i = j + 1;
+    }
+    let hm = |m: u16| format!("{:02}:{:02}", m / 60, m % 60);
+    let times =
+        if h.from == h.to { t!("all day", "o dia todo").to_string() } else { format!("{}–{}", hm(h.from), hm(h.to)) };
+    let off = h.utc_offset;
+    let sign = if off < 0 { '-' } else { '+' };
+    format!("{} {times} (UTC{sign}{:02}:{:02})", parts.join(", "), off.unsigned_abs() / 60, off.unsigned_abs() % 60)
 }
 
 /// What a session may do, as people read it.

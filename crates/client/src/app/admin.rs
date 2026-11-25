@@ -1,5 +1,6 @@
-//! "Admin" (system admins only): who may sign in to the server, every computer, and which
-//! rdesk version the computers get (first the test computers, then everyone).
+//! "Admin" (system admins only): who may sign in to the server, every computer, the access
+//! profiles shares grant, and which rdesk version the computers get (first the test
+//! computers, then everyone).
 
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
@@ -7,8 +8,12 @@ use std::time::Instant;
 use egui::{RichText, Ui};
 use rdesk_common::account::Session;
 use rdesk_common::directory::ago;
+use rdesk_common::i18n::{hours_label, perm_label, perms_list, profile_name, weekdays};
 use rdesk_common::{t, tf};
-use rdesk_proto::api::{AdminUser, Machine, ReleaseInfo, Releases, Ring, UpdateUser, Visibility};
+use rdesk_proto::api::{
+    AdminUser, Hours, Machine, Profile, ReleaseInfo, Releases, Ring, SetProfile, ShareRole, UpdateUser, Visibility,
+};
+use rdesk_proto::{Perm, Perms};
 
 use super::account::{menu_item, menu_item_danger, more_menu, now, rows_card, spawn};
 use crate::ui::{self, Tone, icons, size, space};
@@ -22,15 +27,98 @@ enum Op {
     UpdateServer { version: String },
     Ring { id: i64, name: String, ring: Ring },
     Check,
+    SaveProfile { id: Option<i64>, profile: SetProfile },
+    DeleteProfile { id: i64, name: String },
 }
 
-type Loaded = Result<(Vec<AdminUser>, Vec<Machine>, Releases), String>;
+type Loaded = Result<(Vec<AdminUser>, Vec<Machine>, Releases, Vec<Profile>), String>;
+
+/// The permissions, grouped as the profile editor shows them.
+const PERM_GROUPS: [(&str, &str, &[Perm]); 4] = [
+    ("See and control", "Ver e controlar", &[Perm::Screen, Perm::Audio, Perm::Input, Perm::Clipboard, Perm::Lock]),
+    ("Files", "Arquivos", &[Perm::Download, Perm::Upload]),
+    ("Terminal and network", "Terminal e rede", &[Perm::Terminal, Perm::AdminTerminal, Perm::Tunnel]),
+    ("The computer itself", "O próprio computador", &[Perm::Power, Perm::Privacy]),
+];
+
+/// Creating or changing an access profile.
+#[derive(Clone, Debug)]
+struct ProfileEdit {
+    /// `None`: a new one.
+    id: Option<i64>,
+    name: String,
+    perms: Perms,
+    ask: bool,
+    /// Only at some hours.
+    timed: bool,
+    days: u8,
+    from: String,
+    to: String,
+    /// Minutes east of UTC.
+    utc_offset: i16,
+}
+
+impl ProfileEdit {
+    fn new() -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            perms: Perms::of(&[Perm::Screen, Perm::Audio, Perm::Input, Perm::Clipboard]),
+            ask: false,
+            timed: false,
+            // Monday to Friday.
+            days: 0x1f,
+            from: "08:00".into(),
+            to: "18:00".into(),
+            utc_offset: if rdesk_common::i18n::is_pt() { -180 } else { 0 },
+        }
+    }
+
+    fn of(p: &Profile) -> Self {
+        let hm = |m: u16| format!("{:02}:{:02}", m / 60, m % 60);
+        let mut e = Self { id: Some(p.id), name: p.name.clone(), perms: p.perms, ask: p.ask, ..Self::new() };
+        if let Some(h) = p.hours {
+            (e.timed, e.days, e.from, e.to, e.utc_offset) = (true, h.days, hm(h.from), hm(h.to), h.utc_offset);
+        }
+        e
+    }
+
+    /// What to send, or what is wrong.
+    fn request(&self) -> Result<SetProfile, &'static str> {
+        if self.name.trim().is_empty() {
+            return Err(t!("Give it a name.", "Dê um nome a ele."));
+        }
+        if self.perms.is_none() {
+            return Err(t!("Choose at least one permission.", "Escolha pelo menos uma permissão."));
+        }
+        let hours = if self.timed {
+            let (Some(from), Some(to)) = (parse_time(&self.from), parse_time(&self.to)) else {
+                return Err(t!("Write the times as 08:00.", "Escreva os horários como 08:00."));
+            };
+            if self.days == 0 {
+                return Err(t!("Choose at least one day.", "Escolha pelo menos um dia."));
+            }
+            Some(Hours { days: self.days, from, to, utc_offset: self.utc_offset })
+        } else {
+            None
+        };
+        Ok(SetProfile { name: self.name.trim().to_string(), perms: self.perms, ask: self.ask, hours })
+    }
+}
+
+/// "08:00" → minutes after midnight.
+fn parse_time(s: &str) -> Option<u16> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m): (u16, u16) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
 
 /// The tabs of the page.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Tab {
     Users,
     Computers,
+    Profiles,
     Versions,
 }
 
@@ -52,6 +140,9 @@ pub(super) struct AdminPage {
     confirm_remove: Option<AdminUser>,
     /// Asking before resetting someone's second factor.
     confirm_reset: Option<AdminUser>,
+    profiles: Vec<Profile>,
+    profile_edit: Option<ProfileEdit>,
+    confirm_profile_delete: Option<Profile>,
     pub(super) toast: Option<(String, bool, Instant)>,
 }
 
@@ -72,6 +163,9 @@ impl AdminPage {
             machine_search: String::new(),
             confirm_remove: None,
             confirm_reset: None,
+            profiles: Vec::new(),
+            profile_edit: None,
+            confirm_profile_delete: None,
             toast: None,
         }
     }
@@ -80,7 +174,14 @@ impl AdminPage {
         let Some(s) = session.cloned() else { return };
         self.load_job = Some(spawn(ctx, move || async move {
             let api = s.api().map_err(|e| format!("{e:#}"))?;
-            let f = async { anyhow::Ok((api.users().await?, api.admin_machines().await?, api.releases().await?)) };
+            let f = async {
+                anyhow::Ok((
+                    api.users().await?,
+                    api.admin_machines().await?,
+                    api.releases().await?,
+                    api.profiles().await?,
+                ))
+            };
             f.await.map_err(|e| format!("{e:#}"))
         }));
     }
@@ -138,6 +239,13 @@ impl AdminPage {
                         "O servidor está instalando a {version}; ele reinicia em instantes."
                     )
                 }),
+                Op::SaveProfile { id, profile } => match id {
+                    Some(id) => api.update_profile(id, &profile).await.map(|p| tf!("Saved {}.", "{} salvo.", p.name)),
+                    None => api.create_profile(&profile).await.map(|p| tf!("Created {}.", "{} criado.", p.name)),
+                },
+                Op::DeleteProfile { id, name } => {
+                    api.delete_profile(id).await.map(|_| tf!("Deleted {name}.", "{name} excluído."))
+                }
                 Op::Check => {
                     let r = api
                         .check_releases()
@@ -158,10 +266,11 @@ impl AdminPage {
         {
             self.load_job = None;
             match r {
-                Ok((users, machines, releases)) => {
+                Ok((users, machines, releases, profiles)) => {
                     self.users = Some(Ok(users));
                     self.machines = machines;
                     self.releases = Some(releases);
+                    self.profiles = profiles;
                 }
                 Err(e) => self.users = Some(Err(e)),
             }
@@ -175,6 +284,7 @@ impl AdminPage {
                     self.toast = Some((msg, false, Instant::now()));
                     self.new_email.clear();
                     self.new_admin = false;
+                    self.profile_edit = None;
                 }
                 Err(e) => self.toast = Some((e, true, Instant::now())),
             }
@@ -214,6 +324,7 @@ impl AdminPage {
             &[
                 (Tab::Users, t!("Users", "Usuários")),
                 (Tab::Computers, t!("Computers", "Computadores")),
+                (Tab::Profiles, t!("Access profiles", "Perfis de acesso")),
                 (Tab::Versions, t!("Versions", "Versões")),
             ],
         );
@@ -229,6 +340,7 @@ impl AdminPage {
             match self.tab {
                 Tab::Users => self.users_ui(ui, session),
                 Tab::Computers => self.machines_ui(ui, session),
+                Tab::Profiles => self.profiles_ui(ui),
                 Tab::Versions => self.versions_ui(ui, session),
             }
             ui.add_space(space::L);
@@ -395,6 +507,172 @@ impl AdminPage {
         });
         if let Some(op) = op {
             self.run(&ctx, session, op);
+        }
+    }
+
+    /// The access profiles: what shares grant. The built-in ones are fixed.
+    fn profiles_ui(&mut self, ui: &mut Ui) {
+        let p = ui::pal(ui);
+        ui::caption(
+            ui,
+            t!(
+                "What a share lets someone do. Whoever shares a computer picks one for each person or group. \
+                 Changing a profile changes it for everyone it was given to (sessions that lose something end).",
+                "O que um compartilhamento deixa a pessoa fazer. Quem compartilha um computador escolhe um para \
+                 cada pessoa ou grupo. Mudar um perfil muda para todos que o receberam (sessões que perdem algo \
+                 terminam)."
+            ),
+        );
+        ui.add_space(space::XS);
+        if ui::primary(ui, ui::with_icon(icons::PLUS, t!("New profile", "Novo perfil"))).clicked() {
+            self.profile_edit = Some(ProfileEdit::new());
+        }
+        ui.add_space(space::S);
+        let profiles = self.profiles.clone();
+        rows_card(ui, &profiles, |ui, pr| {
+            ui::row(
+                ui,
+                |ui| {
+                    ui.label(RichText::new(icons::SHIELD_CHECK).size(size::ICON + 2.0).color(p.accent));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui::truncate(ui, RichText::new(profile_name(pr)).strong());
+                        ui.add(
+                            egui::Label::new(RichText::new(perms_list(pr.perms)).size(size::SMALL).color(p.muted))
+                                .wrap(),
+                        );
+                        if pr.ask || pr.hours.is_some() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = space::XS;
+                                if pr.ask {
+                                    ui::badge(ui, t!("asks first", "pergunta antes"), Tone::Warning);
+                                }
+                                if let Some(h) = &pr.hours {
+                                    ui::badge(ui, &hours_label(h), Tone::Neutral);
+                                }
+                            });
+                        }
+                    });
+                },
+                |ui| {
+                    if pr.builtin.is_some() {
+                        ui::badge(ui, t!("built-in", "padrão"), Tone::Neutral);
+                    } else {
+                        more_menu(ui, t!("More", "Mais"), |ui| {
+                            if menu_item(ui, icons::PENCIL_SIMPLE, t!("Edit…", "Editar…")).clicked() {
+                                self.profile_edit = Some(ProfileEdit::of(pr));
+                            }
+                            if menu_item_danger(ui, icons::TRASH, t!("Delete…", "Excluir…")).clicked() {
+                                self.confirm_profile_delete = Some(pr.clone());
+                            }
+                        });
+                    }
+                },
+            );
+        });
+    }
+
+    /// The profile editor: name, permissions (or one of the built-in sets to start from),
+    /// asking first, hours.
+    fn profile_dialog(&mut self, ctx: &egui::Context, session: Option<&Session>) {
+        let Some(e) = &mut self.profile_edit else { return };
+        let busy = self.op_job.is_some();
+        let title = if e.id.is_some() { t!("Edit profile", "Editar perfil") } else { t!("New profile", "Novo perfil") };
+        let problem = e.request().err();
+        let d = ui::dialog_with_footer(
+            ctx,
+            "admin-profile",
+            title,
+            560.0,
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut e.name)
+                        .hint_text(t!("Name (Support, Accounting…)", "Nome (Suporte, Financeiro…)"))
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::Margin::symmetric(8, 6)),
+                );
+                ui.add_space(space::S);
+                ui.horizontal_wrapped(|ui| {
+                    ui::caption(ui, t!("Start from", "Começar de"));
+                    for r in ShareRole::ALL {
+                        if ui::chip(ui, e.perms == r.perms(), rdesk_common::i18n::role_label(r)).clicked() {
+                            e.perms = r.perms();
+                        }
+                    }
+                });
+                for (en, pt, perms) in PERM_GROUPS {
+                    ui.add_space(space::XS);
+                    ui::section(ui, rdesk_common::i18n::pick(en, pt));
+                    ui.horizontal_wrapped(|ui| {
+                        for perm in perms {
+                            let mut on = e.perms.has(*perm);
+                            if ui.checkbox(&mut on, perm_label(*perm)).changed() {
+                                e.perms.set(*perm, on);
+                            }
+                        }
+                    });
+                }
+                ui.add_space(space::S);
+                ui.checkbox(
+                    &mut e.ask,
+                    t!(
+                        "Ask the person at the computer before each session (nobody there: no session)",
+                        "Perguntar a quem está no computador antes de cada sessão (ninguém lá: sem sessão)"
+                    ),
+                );
+                ui.checkbox(&mut e.timed, t!("Only at some hours", "Só em alguns horários"));
+                if e.timed {
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, day) in weekdays().iter().enumerate() {
+                            let on = e.days & (1 << i) != 0;
+                            if ui::chip(ui, on, day).clicked() {
+                                e.days ^= 1 << i;
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(t!("from", "das"));
+                        ui.add(egui::TextEdit::singleline(&mut e.from).desired_width(72.0));
+                        ui.label(t!("to", "às"));
+                        ui.add(egui::TextEdit::singleline(&mut e.to).desired_width(72.0));
+                        let off = |m: i16| {
+                            let sign = if m < 0 { '-' } else { '+' };
+                            format!("UTC{sign}{:02}:{:02}", m.unsigned_abs() / 60, m.unsigned_abs() % 60)
+                        };
+                        egui::ComboBox::from_id_salt("admin-profile-utc").selected_text(off(e.utc_offset)).show_ui(
+                            ui,
+                            |ui| {
+                                for h in -12..=14i16 {
+                                    ui.selectable_value(&mut e.utc_offset, h * 60, off(h * 60));
+                                }
+                            },
+                        );
+                    });
+                    ui::caption(
+                        ui,
+                        t!(
+                            "Sessions end when the hours close. A later time than the first runs past midnight.",
+                            "As sessões terminam quando o horário acaba. Um fim menor que o início passa da meia-noite."
+                        ),
+                    );
+                }
+                if let Some(msg) = problem {
+                    ui.add_space(space::XS);
+                    ui::caption(ui, msg);
+                }
+            },
+            |ui| ui::dialog_buttons(ui, t!("Save", "Salvar"), false, &[t!("Cancel", "Cancelar")]),
+        );
+        match d.inner.1 {
+            Some(ui::DialogButton::Primary) if !busy => {
+                if let Ok(profile) = e.request() {
+                    let id = e.id;
+                    self.run(ctx, session, Op::SaveProfile { id, profile });
+                }
+            }
+            Some(ui::DialogButton::Other(_)) => self.profile_edit = None,
+            _ if d.closed => self.profile_edit = None,
+            _ => {}
         }
     }
 
@@ -648,8 +926,30 @@ impl AdminPage {
         }
     }
 
-    /// The questions asked before releasing to everyone, updating the server, removing.
+    /// The questions asked before releasing to everyone, updating the server, removing; the
+    /// profile editor.
     fn dialogs(&mut self, ctx: &egui::Context, session: Option<&Session>) {
+        self.profile_dialog(ctx, session);
+        if let Some(pr) = self.confirm_profile_delete.clone() {
+            match ui::confirm(
+                ctx,
+                "admin-profile-delete",
+                &tf!("Delete {}?", "Excluir {}?", pr.name),
+                t!(
+                    "Only a profile no share uses can be deleted: give those shares another one first.",
+                    "Só dá para excluir um perfil que nenhum compartilhamento usa: troque o deles antes."
+                ),
+                t!("Delete", "Excluir"),
+                true,
+            ) {
+                Some(true) => {
+                    self.confirm_profile_delete = None;
+                    self.run(ctx, session, Op::DeleteProfile { id: pr.id, name: pr.name.clone() });
+                }
+                Some(false) => self.confirm_profile_delete = None,
+                None => {}
+            }
+        }
         if let Some(version) = self.confirm_release.clone() {
             match ui::confirm(
                 ctx,
@@ -810,6 +1110,9 @@ impl AdminPage {
                 ring: if i % 3 == 1 { Ring::Test } else { Ring::All },
                 here: None,
                 can_wake: false,
+                perms: rdesk_proto::Perms::ALL,
+                narrowed: false,
+                everyone_profile: 1,
             })
             .collect();
         a.releases = Some(Releases {
@@ -839,6 +1142,7 @@ impl AdminPage {
             server_can_update: true,
             server_update: Some("instalando a 0.7.0 (backup do banco feito)".into()),
         });
+        a.profiles = super::access::sample_profiles();
         a
     }
 }
@@ -869,6 +1173,12 @@ pub(super) fn gallery() -> Vec<super::gallery::Screen> {
             page(a)
         }),
         screen("admin-computers", || page(AdminPage::sample(Tab::Computers))),
+        screen("admin-profiles", || page(AdminPage::sample(Tab::Profiles))),
+        screen("admin-profile-edit", || {
+            let mut a = AdminPage::sample(Tab::Profiles);
+            a.profile_edit = a.profiles.iter().find(|p| p.builtin.is_none()).map(ProfileEdit::of);
+            page(a)
+        }),
         screen("admin-versions", || page(AdminPage::sample(Tab::Versions))),
         screen("admin-versions-confirm", || {
             let mut a = AdminPage::sample(Tab::Versions);

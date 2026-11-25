@@ -991,7 +991,7 @@ impl Computers {
         }
         let scope = self.listed(id).as_ref().and_then(presence::manage_scope);
         self.run_here(ctx, scope, move |api| async move {
-            let m = api.update_machine(id, &UpdateMachine { name: Some(new), visibility: None }).await?;
+            let m = api.update_machine(id, &UpdateMachine { name: Some(new), ..Default::default() }).await?;
             Ok(tf!("Renamed to {}.", "Renomeado para {}.", m.name))
         });
     }
@@ -1771,12 +1771,11 @@ impl Computers {
                 ui::caption(ui, t!("Nobody else: only its owner.", "Ninguém mais: só o dono."));
             }
             Visibility::Everyone => {
-                line(
-                    ui,
-                    Ok(icons::GLOBE),
-                    t!("Everyone on the server", "Todos do servidor"),
-                    role_label(Default::default()),
-                );
+                let what = match rdesk_proto::api::builtin_role(m.everyone_profile) {
+                    Some(r) => role_label(r),
+                    None => t!("a custom profile", "um perfil personalizado"),
+                };
+                line(ui, Ok(icons::GLOBE), t!("Everyone on the server", "Todos do servidor"), what);
             }
             Visibility::Shared => match d.and_then(|d| d.shares.as_ref()) {
                 None => ui::busy(ui, t!("Loading…", "Carregando…")),
@@ -1788,14 +1787,42 @@ impl Computers {
                 }
                 Some(Ok(s)) => {
                     let total = s.groups.len() + s.users.len();
-                    for (g, r) in s.groups.iter().take(6) {
-                        line(ui, Ok(icons::USERS_THREE), &g.name, role_label(*r));
-                    }
-                    for (u, r) in s.users.iter().take(6usize.saturating_sub(s.groups.len())) {
-                        if managers.iter().any(|x| x.id == u.id) {
-                            continue;
+                    match &s.lines {
+                        // Profiles, with their names and ends (groups first).
+                        Some(lines) => {
+                            let mut lines: Vec<&rdesk_proto::api::ShareLine> = lines.iter().collect();
+                            lines.sort_by_key(|l| !matches!(l.to, rdesk_proto::api::ShareTo::Group(_)));
+                            let mut shown = 0;
+                            for l in lines {
+                                if shown == 6 {
+                                    break;
+                                }
+                                let what = access::line_label(l);
+                                match &l.to {
+                                    rdesk_proto::api::ShareTo::Group(g) => {
+                                        line(ui, Ok(icons::USERS_THREE), &g.name, &what)
+                                    }
+                                    rdesk_proto::api::ShareTo::User(u) => {
+                                        if managers.iter().any(|x| x.id == u.id) {
+                                            continue;
+                                        }
+                                        line(ui, Err(&u.email), access::person_label(u), &what)
+                                    }
+                                }
+                                shown += 1;
+                            }
                         }
-                        line(ui, Err(&u.email), access::person_label(u), role_label(*r));
+                        None => {
+                            for (g, r) in s.groups.iter().take(6) {
+                                line(ui, Ok(icons::USERS_THREE), &g.name, role_label(*r));
+                            }
+                            for (u, r) in s.users.iter().take(6usize.saturating_sub(s.groups.len())) {
+                                if managers.iter().any(|x| x.id == u.id) {
+                                    continue;
+                                }
+                                line(ui, Err(&u.email), access::person_label(u), role_label(*r));
+                            }
+                        }
                     }
                     if total > 6 {
                         ui::caption(ui, &tf!("and {} more", "e mais {}", total - 6));
@@ -2968,6 +2995,9 @@ pub(in crate::app) mod sample {
             ring: Default::default(),
             here: None,
             can_wake: !online,
+            perms: rdesk_proto::Perms::ALL,
+            narrowed: false,
+            everyone_profile: rdesk_proto::api::PROFILE_CONTROL,
         }
     }
 
@@ -3079,6 +3109,7 @@ pub(in crate::app) mod sample {
                 GroupRef { id: 10, name: "Suporte técnico do escritório de São Paulo".into() },
                 ShareRole::Control,
             )],
+            lines: None,
         }
     }
 

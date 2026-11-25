@@ -35,7 +35,8 @@ async fn reap(sp: &Spawned) {
 }
 
 /// [`rdesk_common::files::serve`], run by the helper; this side only relays the stream.
-pub async fn serve_as_user<R, W>(r: &mut R, w: &mut W, inbox: Option<&Path>) -> Result<()>
+/// `req` (already read here, to check it) goes to the helper ahead of the rest.
+pub async fn serve_as_user<R, W>(req: rdesk_proto::FileReq, r: &mut R, w: &mut W, inbox: Option<&Path>) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -45,7 +46,9 @@ where
     if let Some(dir) = &inbox {
         args.extend(["--inbox", dir]);
     }
-    relay_as_user(&args, Vec::new(), false, r, w).await
+    let mut head = Vec::new();
+    rdesk_proto::write_msg(&mut head, &req).await?;
+    relay_as_user(&args, head, false, r, w).await
 }
 
 /// A terminal ([`crate::terminal::serve`]) in a helper started as the signed-in user,

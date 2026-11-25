@@ -4,7 +4,7 @@
 //! Who it is shared with is also shown to everyone it is shared with.
 
 use rdesk_common::account::{Api, Session};
-use rdesk_proto::api::{Here, ShareRole, UpdateMachine, UserInfo, Visibility};
+use rdesk_proto::api::{Here, SetShares, ShareRole, UpdateMachine, UserInfo, Visibility};
 use rdesk_server::config::{ServerConfig, Tls};
 use rdesk_server::db::Db;
 
@@ -65,8 +65,14 @@ async fn at_the_computer_you_see_it_and_may_manage_it() {
     assert!(here.shares(id).await.unwrap().users.is_empty());
     assert!(here.managers(id).await.unwrap().users.is_empty());
     // Seeing is not managing.
-    assert!(err_text(here.set_shares(id, vec![(bia.id, ShareRole::Control)], vec![]).await).contains("managers"));
-    let rename = UpdateMachine { name: Some("Minha".into()), visibility: None };
+    assert!(
+        err_text(
+            here.set_shares(id, &SetShares { users: vec![(bia.id, ShareRole::Control)], groups: vec![], lines: None })
+                .await
+        )
+        .contains("managers")
+    );
+    let rename = UpdateMachine { name: Some("Minha".into()), visibility: None, ..Default::default() };
     assert!(err_text(here.update_machine(id, &rename).await).contains("managers"));
     assert!(err_text(here.history(id).await).contains("history"));
     assert!(err_text(here.remove_machine(id).await).contains("registered"));
@@ -74,15 +80,32 @@ async fn at_the_computer_you_see_it_and_may_manage_it() {
     // A proof is for one person: Ana's proof does nothing for Bia.
     let borrowed = bia_api().with_here(proof(ana.id, Here::Manage).await);
     assert!(borrowed.machines().await.unwrap().is_empty());
-    assert!(borrowed.set_shares(id, vec![(bia.id, ShareRole::Control)], vec![]).await.is_err());
+    assert!(
+        borrowed
+            .set_shares(id, &SetShares { users: vec![(bia.id, ShareRole::Control)], groups: vec![], lines: None })
+            .await
+            .is_err()
+    );
 
     // Managing at the computer: share it (with herself and Caio), rename it, see its history.
     let manage = bia_api().with_here(proof(bia.id, Here::Manage).await);
-    let shares =
-        manage.set_shares(id, vec![(bia.id, ShareRole::Control), (caio.id, ShareRole::View)], vec![]).await.unwrap();
+    let shares = manage
+        .set_shares(
+            id,
+            &SetShares {
+                users: vec![(bia.id, ShareRole::Control), (caio.id, ShareRole::View)],
+                groups: vec![],
+                lines: None,
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(shares.users.len(), 2);
     let m = manage
-        .update_machine(id, &UpdateMachine { name: Some("Minha".into()), visibility: Some(Visibility::Shared) })
+        .update_machine(
+            id,
+            &UpdateMachine { name: Some("Minha".into()), visibility: Some(Visibility::Shared), ..Default::default() },
+        )
         .await
         .unwrap();
     assert_eq!((m.name.as_str(), m.here, m.can_manage), ("Minha", Some(Here::Manage), false));
@@ -98,7 +121,12 @@ async fn at_the_computer_you_see_it_and_may_manage_it() {
     assert!(seen.users.iter().any(|(u, r)| u.email == "bia@example.com" && *r == ShareRole::Control));
     caio_api.managers(id).await.unwrap();
     // ...but only see it: changing it stays with its managers.
-    assert!(caio_api.set_shares(id, vec![(caio.id, ShareRole::Control)], vec![]).await.is_err());
+    assert!(
+        caio_api
+            .set_shares(id, &SetShares { users: vec![(caio.id, ShareRole::Control)], groups: vec![], lines: None })
+            .await
+            .is_err()
+    );
 
     // Removing it from the server, at the computer.
     manage.remove_machine(id).await.unwrap();

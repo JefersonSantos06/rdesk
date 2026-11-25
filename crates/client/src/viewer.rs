@@ -20,9 +20,9 @@ use egui::{
 use egui_wgpu::winit::Painter;
 use egui_winit::winit;
 use rdesk_common::config::{ClientConfig, QualityPref, SessionPrefs, ViewMode};
-use rdesk_common::i18n::access_label;
+use rdesk_common::i18n::{access_label, perms_label};
 use rdesk_common::{t, tf};
-use rdesk_proto::{DirEntry, Feature, HostInfo, InputEvent, Key, MonitorInfo, MouseButton, NavAction};
+use rdesk_proto::{DirEntry, Feature, HostInfo, InputEvent, Key, MonitorInfo, MouseButton, NavAction, Perm};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -299,6 +299,8 @@ struct App {
     stats: (u32, f32, f32, &'static str),
     /// What this session may do (from the host's answer).
     access: rdesk_proto::Access,
+    /// The same in detail, from hosts that say it (`None`: what `access` implies).
+    perms: Option<rdesk_proto::Perms>,
     /// The remote screen is wanted (a terminal opens without it until "Show screen").
     video: bool,
     /// Where the remote image is drawn, in egui points, and the part of the window that shows
@@ -415,6 +417,7 @@ impl App {
             active: 0,
             stats: (0, 0.0, 0.0, ""),
             access: rdesk_proto::Access::FULL,
+            perms: None,
             video: true,
             image_rect: None,
             picture_clip: None,
@@ -546,9 +549,14 @@ impl App {
         self.host.as_ref().is_some_and(|h| h.os == "windows")
     }
 
-    /// A terminal with administrator rights exists on Windows hosts, with full control.
+    /// A terminal with administrator rights exists on Windows hosts, for sessions allowed one.
     fn admin_terminal_possible(&self) -> bool {
-        self.access == rdesk_proto::Access::FULL && self.host_is_windows()
+        self.may(Perm::AdminTerminal) && self.may(Perm::Terminal) && self.host_is_windows()
+    }
+
+    /// The session may do `p`: as the host said, or as its coarse access implies (older hosts).
+    fn may(&self, p: Perm) -> bool {
+        self.perms.unwrap_or_else(|| rdesk_proto::Perms::from_access(self.access)).has(p)
     }
 
     fn live_shells(&self) -> usize {
@@ -1801,6 +1809,13 @@ impl App {
     fn files_bottom(&mut self, ui: &mut egui::Ui, transfers_height: f32) {
         let p = ui::pal(ui);
         ui.horizontal_wrapped(|ui| {
+            if !self.may(Perm::Upload) {
+                ui::caption(
+                    ui,
+                    t!("This session may not send files there.", "Esta sessão não pode enviar arquivos para lá."),
+                );
+                return;
+            }
             if ui::secondary(ui, ui::with_icon(icons::UPLOAD_SIMPLE, t!("Send files…", "Enviar arquivos…"))).clicked()
                 && let Some(paths) = rfd::FileDialog::new().pick_files()
             {
@@ -2003,7 +2018,7 @@ impl App {
         let dash = || "—".to_string();
         let mut items: Vec<(&str, String)> = vec![(t!("Computer", "Computador"), self.host_name())];
         items.push((t!("System", "Sistema"), self.host.as_ref().map_or_else(dash, |h| os_name(&h.os))));
-        items.push((t!("Access", "Acesso"), access_label(self.access)));
+        items.push((t!("Access", "Acesso"), self.perms.map_or_else(|| access_label(self.access), perms_label)));
         items.push((t!("Status", "Situação"), self.status.to_string()));
         let connected = self.connected && self.stats.0 > 0;
         let route = route_label(self.stats.3);
@@ -2194,7 +2209,7 @@ impl App {
 
     /// Files dragged over the window: say what dropping does.
     fn drop_hint(&self, ctx: &egui::Context) {
-        if !self.access.files || ctx.input(|i| i.raw.hovered_files.is_empty()) {
+        if !self.may(Perm::Upload) || ctx.input(|i| i.raw.hovered_files.is_empty()) {
             return;
         }
         let rect = ctx.content_rect();
@@ -2537,11 +2552,9 @@ impl ApplicationHandler<UiEvent> for App {
                 self.request_redraw();
             }
             WindowEvent::Occluded(false) => self.request_redraw(),
-            WindowEvent::DroppedFile(p) => {
+            WindowEvent::DroppedFile(p) if self.may(Perm::Upload) => {
                 self.send(Cmd::Push(p.clone()));
-                if self.access.files {
-                    self.open_panel(Tab::Files);
-                }
+                self.open_panel(Tab::Files);
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event: kev, is_synthetic, .. } => {
@@ -2705,8 +2718,16 @@ impl ApplicationHandler<UiEvent> for App {
                 tracing::warn!("host: {text}");
                 self.toasts.push_tone(text, Tone::Warning);
             }
+            UiEvent::Perms(p) => {
+                self.perms = Some(p);
+                // The coarse access said everything: say what is left out.
+                if p != rdesk_proto::Perms::ALL && self.access == rdesk_proto::Access::FULL {
+                    self.toasts.push_tone(tf!("This session: {}", "Esta sessão: {}", perms_label(p)), Tone::Neutral);
+                }
+            }
             UiEvent::Access(a) => {
                 self.access = a;
+                self.perms = None;
                 // Already on a terminal it opened with (or a reconnect): stay there.
                 let settled = self.panel && self.tab != Tab::Info && self.tabs().iter().any(|(t, _)| *t == self.tab);
                 if !self.screen() && !settled {

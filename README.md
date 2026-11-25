@@ -53,7 +53,7 @@ Rode `rdesk` sem argumentos (ou dê duplo clique no executável). O app fala **p
 - Quando computadores pedem para entrar com o seu e-mail (admins também veem os pedidos sem dono), um aviso no topo leva a **Revisar**: confira o código que cada computador mostra e **Aprove** (nome e quem pode ver) ou **Recuse**.
 - O painel do selecionado mostra **Conectar** (abre a sessão numa janela própria; com ela aberta, **Mostrar** a traz para a frente), **Arquivos** e **Terminal** (quando o seu acesso permite), o ID do host, **quem tem acesso**, as **sessões recentes** e o histórico completo, o aviso de acesso direto e, em *Avançado*, as **Opções de login** (como responder ao **cadeado extra** de um computador: chave do 1Password, referência `op://`, senha salva no cofre do sistema) e **Descadastrar** (só o dono). Nos seus (e nos que você co-gerencia), o lápis renomeia (F2). Na janela pequena, os detalhes abrem num diálogo.
 - O computador em que o app está aberto vem sempre no topo (**Este computador**), mesmo que outra conta o tenha cadastrado: mostra o dono e com quem está compartilhado, e pode ser gerenciado ali depois que o sistema confirma um administrador. Dele mesmo não se abre a tela nem os arquivos, só o terminal. Quem tem acesso a um computador vê com quem mais ele está compartilhado.
-- **Gerenciar acesso**: num só lugar, *Só eu*, *Pessoas e grupos* (cada um com *controle total*, *só visualizar*, *só arquivos* ou *só terminal*; o dono também escolhe quem *pode gerenciar*) ou *Todos do servidor*, com o que cada escolha significa.
+- **Gerenciar acesso**: num só lugar, *Só eu*, *Pessoas e grupos* (cada um com um **perfil de acesso**, sem prazo ou por 1 hora, 1, 7 ou 30 dias; o dono também escolhe quem *pode gerenciar*) ou *Todos do servidor* (com o perfil que todos recebem), com o que cada escolha significa. Perfis prontos: *controle total*, *só visualizar*, *só arquivos*, *só terminal*; os admins criam outros, permissão por permissão (tela, teclado e mouse, área de transferência, copiar arquivos dele, enviar arquivos, terminal, terminal como administrador, túneis, som, reiniciar, bloquear, tela preta), que podem **perguntar a quem está no computador** antes de cada sessão ou valer **só em alguns horários**. O host aplica cada permissão; um computador com uma versão anterior recebe só o que ele sabe aplicar sem dar a mais.
 - **＋ Adicionar**: um assistente com cada forma de incluir um computador (este, outro em que você vai entrar, outro aprovado pelo seu e-mail, vários com **chave de cadastro**, um da rede local sem servidor).
 
 **Este computador** — o host embutido (deixa este computador ser acessado), como um painel:
@@ -66,9 +66,9 @@ Rode `rdesk` sem argumentos (ou dê duplo clique no executável). O app fala **p
 
 **Configurações**: *Conta* (com quem você está logado, quantos dias faltam, *Sair*), *Geral* (**idioma**, iniciar com o sistema na bandeja — no Windows o host fica a cargo do serviço —, comportamento da bandeja), *Sessões remotas* (como uma janela de sessão começa: qualidade, tamanho, som, bloquear ao terminar; lembrar as escolhas de cada computador; teclas de Mac), *Chaves SSH* (copiar a sua chave pública para autorizar em outra máquina), *Chaves de cadastro* e *Avançado* (a pasta de configuração e logs).
 
-**Grupos**: grupos de pessoas para compartilhar computadores. Quem cria vira admin do grupo; admins adicionam e removem membros e promovem outros admins.
+**Grupos**: grupos de pessoas para compartilhar computadores. Quem cria vira administrador do grupo. Cada membro pode ter permissões para cuidar do grupo: adicionar e remover pessoas, mudar o que os outros podem fazer, adicionar (os que gerencia) e remover computadores, renomear, excluir. Ninguém dá mais do que tem. A aba *Computadores* do grupo mostra o perfil e o prazo de cada um, e quem pode adiciona e tira computadores dali.
 
-**Admin** (só admins do sistema): *Usuários* (quais e-mails podem entrar, tornar admin, desativar, remover), *Computadores* (todos, só para ver — admins acessam apenas o que foi compartilhado com eles — e quais são **de teste**) e *Versões* (liberar uma versão para os de teste ou para todos, atualizar o servidor).
+**Admin** (só admins do sistema): *Usuários* (quais e-mails podem entrar, tornar admin, desativar, remover), *Computadores* (todos, só para ver — admins acessam apenas o que foi compartilhado com eles — e quais são **de teste**), *Perfis de acesso* (criar, editar e excluir perfis: permissões, perguntar antes, horários) e *Versões* (liberar uma versão para os de teste ou para todos, atualizar o servidor).
 
 Bandeja: *Abrir o rdesk*, estado do host, *Ligar/Desligar o host*, *Copiar o ID do host*, *Sair do rdesk*.
 
@@ -93,11 +93,14 @@ Logado, a lista de computadores e o relay vêm do servidor. A sessão vale 10 di
 ```sh
 rdesk machines register --name "PC da sala" --visibility shared   # neste computador
 rdesk machines list
-rdesk machines share "PC da sala" --user maria@gmail.com:view --group Família   # :control (padrão), :view, :files
+rdesk machines share "PC da sala" --user maria@gmail.com:view --group Família   # :control (padrão), :view, :files, :terminal ou o nome de um perfil
+rdesk machines profiles                                                         # os perfis de acesso
 rdesk machines managers "PC da sala" --set joao@gmail.com
 rdesk machines history "PC da sala"
 rdesk machines visibility "PC da sala" private|shared|everyone
 rdesk groups create Família && rdesk groups add Família joao@gmail.com [--admin]
+rdesk groups role Família joao@gmail.com add-members,add-machines   # ou admin, member
+rdesk groups add-computer Família "PC da sala" --profile view        # um computador que você gerencia
 rdesk machines requests                      # computadores esperando a sua aprovação
 rdesk machines approve 3F2A-91C0 --name "Pi da sala" --visibility shared
 rdesk machines refuse 3F2A-91C0
@@ -232,7 +235,7 @@ rdesk connect casa --headless --frames 300     # teste de link: imprime RTT/fps/
 - Transporte: QUIC/TLS 1.3 do iroh, com a chave Ed25519 do host **como endereço** (host ID): a conexão só se completa com quem tem a chave privada daquele ID. Relay e rede veem apenas tráfego cifrado de ponta a ponta.
 - Autenticação **amarrada ao canal TLS** (exporter): assinatura SSHSIG (namespace `rdesk-auth-v1@rdesk`) sobre `{exporter, nonce, host ID, chave, cliente}`; não serve para outra conexão nem para outro protocolo.
 - Senha via **OPAQUE** (`opaque-ke`, Ristretto255 + Argon2id 64 MiB).
-- **Tíquetes**: para conectar a um computador cadastrado, o servidor emite um tíquete assinado (Ed25519) dizendo *usuário U pode controlar a máquina M a partir do endpoint E até T* (no máximo 12 h). O host confere sozinho, com a chave do servidor guardada no cadastro: assinatura, máquina, endpoint do outro lado da conexão, validade e revogações. Tirar o acesso de alguém (descompartilhar, mudar a visibilidade, tirar de um grupo, desativar o usuário) revoga na hora: o host recebe pelo sync e derruba a sessão. Com o servidor fora do ar, tíquetes já emitidos valem até expirar.
+- **Tíquetes**: para conectar a um computador cadastrado, o servidor emite um tíquete assinado (Ed25519) dizendo *usuário U pode fazer P na máquina M a partir do endpoint E até T* (no máximo 12 h, e nunca além do fim do compartilhamento ou do horário do perfil). P são as permissões do perfil (e se é preciso perguntar a quem está lá); o host aplica cada uma, cortadas pelo `[allow]` dele. O host confere sozinho, com a chave do servidor guardada no cadastro: assinatura, máquina, endpoint do outro lado da conexão, validade e revogações. Tirar o acesso de alguém (descompartilhar, mudar a visibilidade, tirar de um grupo, desativar o usuário) revoga na hora: o host recebe pelo sync e derruba a sessão. Com o servidor fora do ar, tíquetes já emitidos valem até expirar.
 - **Cadastro com prova de posse**: o pedido de cadastro é assinado com a chave do host, então ninguém cadastra o ID de outra máquina como seu.
 - Um computador cadastrado só aceita quem traz tíquete (a senha/chave dele viram cadeado extra opcional), a não ser que o acesso direto esteja ligado nele: aí a senha/chave dele também abrem, só da rede local ou do Tailscale. Sem servidor, conexões de fora da rede local e do Tailscale são recusadas antes do login. No máximo 4 handshakes simultâneos, backoff exponencial após falhas (por IP; conexões via relay compartilham um contador), nenhum stream extra antes do login.
 - Uma sessão por vez: uma nova sessão da mesma pessoa derruba a anterior (o link antigo provavelmente morreu); a de outra pessoa é recusada com "em uso por …" até a primeira terminar. Logins sem servidor (senha ou chave do próprio computador) contam como a mesma pessoa. Ao desconectar, o host solta todas as teclas/botões, desliga a tela preta e desbloqueia o teclado/mouse local.

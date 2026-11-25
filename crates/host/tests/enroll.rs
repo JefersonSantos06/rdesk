@@ -107,7 +107,7 @@ async fn hosts_join_by_approval_or_key() {
             reusable: false,
             expires_in_days: 7,
             visibility: Visibility::Shared,
-            shares: SetShares { users: vec![(ana.id, ShareRole::View)], groups: vec![] },
+            shares: SetShares { users: vec![(ana.id, ShareRole::View)], groups: vec![], lines: None },
         })
         .await
         .unwrap();

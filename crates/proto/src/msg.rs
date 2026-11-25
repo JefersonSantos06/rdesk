@@ -511,6 +511,8 @@ pub enum ExtHost {
     ClipImage(Vec<u8>),
     /// Something to tell the user (an action that failed or happened).
     Notice(String),
+    /// What this session may do, in detail (sent after `Hello` to clients of rev 6 on).
+    Perms(crate::Perms),
 }
 
 /// A pointer image: tightly packed RGBA (straight alpha), at most [`CursorShape::MAX`]
@@ -580,8 +582,8 @@ pub enum PowerAction {
 
 /// Revision of the extensions protocol (1: picture size limit and pointer position;
 /// 2: second frame format, automatic quality, pointer image; 3: phones' system buttons and
-/// typing as text; 4: lock keys; 5: locking the computer).
-pub const EXT_REV: u16 = 5;
+/// typing as text; 4: lock keys; 5: locking the computer; 6: the session's permissions).
+pub const EXT_REV: u16 = 6;
 
 /// The client's side of a terminal stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

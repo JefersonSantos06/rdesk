@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, bail};
-use rdesk_proto::Access;
 use rdesk_proto::ticket::{CLOCK_SKEW_SECS, SignedTicket, TICKET_MAX_SECS, TicketClaims};
+use rdesk_proto::{Access, Perms};
 
 /// Who a ticket let in (kept with the session for revocations and display).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,8 +16,11 @@ pub struct TicketUser {
     pub name: String,
     pub issued_at: i64,
     pub expires_at: i64,
-    /// What the ticket allows.
+    /// What the ticket allows (the coarse view of `perms`).
     pub access: Access,
+    pub perms: Perms,
+    /// Ask the person at the computer first, whatever this computer's own setting.
+    pub ask: bool,
 }
 
 impl TicketUser {
@@ -74,15 +77,18 @@ impl TicketPolicy {
         if c.expires_at - c.issued_at > TICKET_MAX_SECS {
             bail!("the ticket lasts too long");
         }
+        let (perms, ask) = Perms::from_ticket(&c.role);
         let user = TicketUser {
             user_id: c.user_id,
             email: c.user_email,
             name: c.user_name,
             issued_at: c.issued_at,
             expires_at: c.expires_at,
-            access: Access::from_text(&c.role),
+            access: perms.access(),
+            perms,
+            ask,
         };
-        if user.access.is_none() {
+        if user.perms.is_none() {
             bail!("the ticket allows nothing");
         }
         if self.is_revoked(&user) {

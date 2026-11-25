@@ -36,6 +36,7 @@ pub(crate) async fn run(reg: Registration, ep: Endpoint, server: Arc<Server>, re
         let addrs: Vec<String> = ep.addr().ip_addrs().map(|a| a.to_string()).collect();
         let sessions: Vec<_> = std::mem::take(&mut *server.records.lock().unwrap());
         let req = AgentSync {
+            perms_rev: rdesk_proto::api::PERMS_REV,
             cursor,
             addrs,
             os: std::env::consts::OS.to_string(),

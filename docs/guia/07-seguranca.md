@@ -103,11 +103,15 @@ Em *Este computador → Segurança*:
 ## Boas práticas, em resumo
 
 1. Segundo fator guardado num lugar seguro (1Password).
-2. Compartilhe com **grupos** e com o **menor nível** que resolve (só visualizar, só
-   arquivos).
-3. Deixe o **acesso direto desligado** nos computadores cadastrados, a não ser que precise.
-4. Para computadores sensíveis, ligue o **cadeado extra**, o **bloqueio ao fim da sessão** e
+2. Compartilhe com **grupos** e com o **menor perfil** que resolve (só visualizar, só
+   arquivos, ou um perfil sob medida). Para quem só precisa por um tempo, use um prazo
+   (*por 1 dia*, *por 7 dias*). Para suporte, um perfil que **pergunta antes** a quem está
+   no computador.
+3. Nos grupos, dê a cada membro só as permissões de que precisa para cuidar do grupo
+   (por exemplo, *gerencia computadores* em vez de *administrador*).
+4. Deixe o **acesso direto desligado** nos computadores cadastrados, a não ser que precise.
+5. Para computadores sensíveis, ligue o **cadeado extra**, o **bloqueio ao fim da sessão** e
    o **encerramento de sessões paradas**.
-5. Revogue **chaves de cadastro** quando terminar de usá-las.
-6. Confira de vez em quando o **histórico** dos seus computadores e a aba **Atividade** de
+6. Revogue **chaves de cadastro** quando terminar de usá-las.
+7. Confira de vez em quando o **histórico** dos seus computadores e a aba **Atividade** de
    *Este computador* (logins que falharam).

@@ -8,8 +8,8 @@ use rdesk_common::account::{Api, Session};
 use rdesk_common::auth::{self, ClientAuth};
 use rdesk_common::config::{self, NetworkConfig, TransportTuning};
 use rdesk_common::transport::{self, ConnectionError, Role, close};
-use rdesk_proto::Access;
-use rdesk_proto::api::{ShareRole, UpdateMachine, UserInfo, Visibility};
+use rdesk_proto::api::{SetProfile, SetShares, ShareRole, ShareSpec, UpdateMachine, UserInfo, Visibility};
+use rdesk_proto::{Access, Perm, Perms};
 use rdesk_server::config::{ServerConfig, Tls};
 use rdesk_server::db::Db;
 
@@ -99,9 +99,18 @@ async fn sharing_controls_access_and_unsharing_kicks() {
     c.conn.close(close::NORMAL, b"");
 
     // Ana shares it with Bia.
-    ana_api.set_shares(reg.machine_id, vec![(bia.id, ShareRole::Control)], vec![]).await.unwrap();
     ana_api
-        .update_machine(reg.machine_id, &UpdateMachine { name: None, visibility: Some(Visibility::Shared) })
+        .set_shares(
+            reg.machine_id,
+            &SetShares { users: vec![(bia.id, ShareRole::Control)], groups: vec![], lines: None },
+        )
+        .await
+        .unwrap();
+    ana_api
+        .update_machine(
+            reg.machine_id,
+            &UpdateMachine { name: None, visibility: Some(Visibility::Shared), ..Default::default() },
+        )
         .await
         .unwrap();
     let seen = bia_api.machines().await.unwrap();
@@ -121,7 +130,7 @@ async fn sharing_controls_access_and_unsharing_kicks() {
     .await;
 
     // Ana unshares: the host hears it right away and ends Bia's session.
-    ana_api.set_shares(reg.machine_id, vec![], vec![]).await.unwrap();
+    ana_api.set_shares(reg.machine_id, &SetShares { users: vec![], groups: vec![], lines: None }).await.unwrap();
     let reason = tokio::time::timeout(Duration::from_secs(15), c.conn.closed()).await.expect("session not ended");
     match reason {
         ConnectionError::ApplicationClosed(a) => assert_eq!(a.error_code, close::KICKED),
@@ -154,7 +163,10 @@ async fn sharing_controls_access_and_unsharing_kicks() {
     assert!(bia_api.history(reg.machine_id).await.is_err(), "only managers see the history");
 
     // View only: the host is told, and says so in its answer.
-    ana_api.set_shares(reg.machine_id, vec![(bia.id, ShareRole::View)], vec![]).await.unwrap();
+    ana_api
+        .set_shares(reg.machine_id, &SetShares { users: vec![(bia.id, ShareRole::View)], groups: vec![], lines: None })
+        .await
+        .unwrap();
     let login = async |api: &Api| -> anyhow::Result<rdesk_proto::AuthOk> {
         let (ticket, _) = api.ticket(reg.machine_id, ep.id().as_bytes()).await?;
         let c = transport::connect(&ep, id, None, &net, Duration::from_secs(10)).await?;
@@ -173,17 +185,45 @@ async fn sharing_controls_access_and_unsharing_kicks() {
     };
     assert_eq!(rdesk_proto::Access::from(login(&bia_api).await.unwrap().access), Access::VIEW);
 
+    // A profile made to measure (seeing, typing, copying files from it; nothing else), for
+    // one hour. The host reports by its sync that it applies detailed permissions, so the
+    // server grants them whole; the ticket ends with the share.
+    let support = ana_api
+        .create_profile(&SetProfile {
+            name: "Suporte".into(),
+            perms: Perms::of(&[Perm::Screen, Perm::Input, Perm::Download]),
+            ask: false,
+            hours: None,
+        })
+        .await
+        .unwrap();
+    let ends = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 3600;
+    let line = ShareSpec { id: bia.id, group: false, profile: support.id, until: Some(ends) };
+    ana_api.set_shares(reg.machine_id, &SetShares::from_specs(vec![line], |_| ShareRole::View)).await.unwrap();
+    let as_bia = &bia_api.machines().await.unwrap()[0];
+    assert_eq!((as_bia.perms, as_bia.narrowed), (support.perms, false));
+    let (_, t) = bia_api.ticket(reg.machine_id, ep.id().as_bytes()).await.unwrap();
+    assert!(t.expires_at <= ends, "the ticket outlives the share");
+    let ok = login(&bia_api).await.unwrap();
+    assert!(ok.access.screen && ok.access.input && ok.access.files);
+
     // A co-manager may share it too (but not choose managers).
     ana_api.set_managers(reg.machine_id, vec![bia.id]).await.unwrap();
     let as_bia = &bia_api.machines().await.unwrap()[0];
     assert!(as_bia.can_manage && !as_bia.is_owner && as_bia.access == Access::FULL);
-    bia_api.set_shares(reg.machine_id, vec![], vec![]).await.unwrap();
+    bia_api.set_shares(reg.machine_id, &SetShares { users: vec![], groups: vec![], lines: None }).await.unwrap();
     assert!(bia_api.set_managers(reg.machine_id, vec![]).await.is_err());
     ana_api.set_managers(reg.machine_id, vec![]).await.unwrap();
 
     // Key rotation: the server restarts with a new key; the host learns it by its sync and
     // accepts the new tickets without being registered again.
-    ana_api.set_shares(reg.machine_id, vec![(bia.id, ShareRole::Control)], vec![]).await.unwrap();
+    ana_api
+        .set_shares(
+            reg.machine_id,
+            &SetShares { users: vec![(bia.id, ShareRole::Control)], groups: vec![], lines: None },
+        )
+        .await
+        .unwrap();
     server.stop().await.unwrap();
     let new_key = iroh_base::SecretKey::generate();
     let server = rdesk_server::start_full(cfg, db, new_key.clone(), Some(old_key.public()), dir.path()).await.unwrap();

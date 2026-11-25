@@ -103,6 +103,10 @@ pub enum UiEvent {
     Connected(HostInfo),
     /// What this session may do (view only, files only…); sent right after `Connected`.
     Access(rdesk_proto::Access),
+    /// What this session may do, in detail (hosts that say so, on the extensions stream,
+    /// after `Access`): sending or copying files, the clipboard, a terminal as
+    /// administrator…
+    Perms(rdesk_proto::Perms),
     Monitors {
         monitors: Vec<MonitorInfo>,
         active: u32,
@@ -1453,6 +1457,7 @@ async fn extensions(
                         }
                     }
                     ExtHost::Notice(text) => notify(UiEvent::Notice(text)),
+                    ExtHost::Perms(p) => notify(UiEvent::Perms(p)),
                     ExtHost::Hello { .. } => {}
                 }
             }

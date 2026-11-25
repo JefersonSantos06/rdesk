@@ -66,12 +66,19 @@ dos dados**; este é **quem autoriza** a entrada (o próprio computador, sem ser
 
 - Só entram no servidor os e-mails que um **admin** liberou.
 - Cada computador cadastrado tem um **dono**. O dono escolhe quem acessa:
-  **só eu**, **pessoas e grupos** (cada um com um nível) ou **todos do servidor**.
-- Níveis de acesso:
-  - **controle total**: tela, teclado e mouse, área de transferência, arquivos e terminal;
-  - **só visualizar**: só a tela;
+  **só eu**, **pessoas e grupos** (cada um com um perfil de acesso, sem prazo ou por um
+  tempo) ou **todos do servidor**.
+- Perfis de acesso prontos:
+  - **controle total**: tela, teclado e mouse, área de transferência, arquivos, terminal,
+    túneis, reiniciar e o resto;
+  - **só visualizar**: a tela e o som;
   - **só arquivos**: enviar, baixar e navegar nas pastas, sem a tela;
   - **só terminal**: um terminal, sem a tela (bom para placas sem monitor).
+- Os admins do servidor criam outros perfis, permissão por permissão, que também podem
+  perguntar a quem está no computador antes de cada sessão ou valer só em alguns horários
+  (veja [Compartilhar](06-compartilhar.md#perfis-de-acesso)).
+- Nos **grupos**, cada membro pode ter permissões para cuidar do grupo: adicionar ou remover
+  pessoas e computadores, mudar o que os outros podem fazer, renomear, excluir.
 - O dono pode ter **gestores**: pessoas com controle total que também compartilham,
   renomeiam e veem o histórico.
 - Tirar o acesso de alguém derruba na hora uma sessão que esteja aberta.

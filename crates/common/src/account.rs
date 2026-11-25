@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
+use rdesk_proto::GroupPerms;
 use rdesk_proto::api::{
     self, API_VERSION, AddMember, AddUser, AdminUser, AgentSync, AgentSyncReply, ApiError, ApproveMachine,
-    CreatedEnrollKey, EnrollKey, EnrollReply, EnrollRequest, Group, GroupRef, GroupRole, HistoryEntry, Machine,
-    MachineRequest, Managers, NewEnrollKey, NewGroup, RegisterMachine, Registered, ServerInfo, SetManagers, SetRole,
-    SetShares, ShareRole, Shares, TicketRequest, TicketResponse, TokenRequest, TokenResponse, UpdateMachine,
-    UpdateUser, UserInfo, UserRef, Visibility,
+    CreatedEnrollKey, EnrollKey, EnrollReply, EnrollRequest, Group, GroupRef, HistoryEntry, Machine, MachineRequest,
+    Managers, NewEnrollKey, NewGroup, RegisterMachine, Registered, ServerInfo, SetManagers, SetRole, SetShares, Shares,
+    TicketRequest, TicketResponse, TokenRequest, TokenResponse, UpdateMachine, UpdateUser, UserInfo, UserRef,
+    Visibility,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -503,14 +504,35 @@ impl Api {
         self.get(&format!("{}/{id}/shares", api::PATH_MACHINES)).await
     }
 
-    pub async fn set_shares(
-        &self,
-        id: i64,
-        users: Vec<(i64, ShareRole)>,
-        groups: Vec<(i64, ShareRole)>,
-    ) -> Result<Shares> {
-        self.send(reqwest::Method::PUT, &format!("{}/{id}/shares", api::PATH_MACHINES), &SetShares { users, groups })
+    pub async fn set_shares(&self, id: i64, shares: &SetShares) -> Result<Shares> {
+        self.send(reqwest::Method::PUT, &format!("{}/{id}/shares", api::PATH_MACHINES), shares).await
+    }
+
+    /// The access profiles shares can grant. Servers before profiles have the four built-in
+    /// ones only.
+    pub async fn profiles(&self) -> Result<Vec<api::Profile>> {
+        let r = self
+            .auth(self.http.get(self.url(api::PATH_PROFILES)))
+            .send()
             .await
+            .with_context(|| format!("contacting {}", self.base))?;
+        if r.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(api::Profile::builtins());
+        }
+        Ok(Self::check(r).await?.json().await?)
+    }
+
+    pub async fn create_profile(&self, p: &api::SetProfile) -> Result<api::Profile> {
+        self.send(reqwest::Method::POST, api::PATH_PROFILES, p).await
+    }
+
+    pub async fn update_profile(&self, id: i64, p: &api::SetProfile) -> Result<api::Profile> {
+        self.send(reqwest::Method::PUT, &format!("{}/{id}", api::PATH_PROFILES), p).await
+    }
+
+    pub async fn delete_profile(&self, id: i64) -> Result<()> {
+        let r = self.auth(self.http.delete(self.url(&format!("{}/{id}", api::PATH_PROFILES)))).send().await?;
+        Self::check(r).await.map(|_| ())
     }
 
     pub async fn managers(&self, id: i64) -> Result<Managers> {
@@ -697,18 +719,36 @@ impl Api {
         Self::check(r).await.map(|_| ())
     }
 
-    pub async fn add_member(&self, group: i64, email: &str, role: GroupRole) -> Result<Group> {
+    pub async fn add_member(&self, group: i64, email: &str, perms: GroupPerms) -> Result<Group> {
         self.send(
             reqwest::Method::POST,
             &format!("{}/{group}/members", api::PATH_GROUPS),
-            &AddMember { email: email.into(), role },
+            &AddMember::new(email.into(), perms),
         )
         .await
     }
 
-    pub async fn set_member_role(&self, group: i64, user: i64, role: GroupRole) -> Result<Group> {
-        self.send(reqwest::Method::PATCH, &format!("{}/{group}/members/{user}", api::PATH_GROUPS), &SetRole { role })
+    pub async fn set_member_perms(&self, group: i64, user: i64, perms: GroupPerms) -> Result<Group> {
+        self.send(reqwest::Method::PATCH, &format!("{}/{group}/members/{user}", api::PATH_GROUPS), &SetRole::new(perms))
             .await
+    }
+
+    /// Share a computer one manages with a group (or change how).
+    pub async fn set_group_machine(&self, group: i64, machine: i64, share: api::GroupShare) -> Result<()> {
+        let r = self
+            .auth(self.http.put(self.url(&format!("{}/{group}/machines/{machine}", api::PATH_GROUPS))).json(&share))
+            .send()
+            .await?;
+        Self::check(r).await.map(|_| ())
+    }
+
+    /// Take a computer out of a group.
+    pub async fn remove_group_machine(&self, group: i64, machine: i64) -> Result<()> {
+        let r = self
+            .auth(self.http.delete(self.url(&format!("{}/{group}/machines/{machine}", api::PATH_GROUPS))))
+            .send()
+            .await?;
+        Self::check(r).await.map(|_| ())
     }
 
     pub async fn remove_member(&self, group: i64, user: i64) -> Result<()> {

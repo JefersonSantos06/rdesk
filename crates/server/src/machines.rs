@@ -10,12 +10,12 @@ use axum::http::{StatusCode, header};
 use base64::Engine as _;
 use rdesk_proto::api::{
     AgentSync, AgentSyncReply, GroupRef, HEADER_HERE, HERE_MAX_AGE, Here, HereProof, HistoryEntry, Machine, Managers,
-    RegisterMachine, Registered, Revocation, SetManagers, SetShares, ShareRole, Shares, TicketRequest, TicketResponse,
-    UpdateMachine, UserRef, Visibility, register_message,
+    RegisterMachine, Registered, Revocation, SetManagers, SetShares, ShareLine, ShareRole, ShareSpec, ShareTo, Shares,
+    TicketRequest, TicketResponse, UpdateMachine, UserRef, Visibility, register_message,
 };
 use rdesk_proto::ticket::{SignedTicket, TICKET_MAX_SECS, TicketClaims};
 
-use crate::access::MachineRow;
+use crate::access::{Grant, MachineRow};
 use crate::api::{Admin, Authed, Error};
 use crate::db::{User, now};
 use crate::state::Shared;
@@ -44,10 +44,12 @@ pub fn view(st: &Shared, m: &MachineRow, viewer: Option<i64>) -> Result<Machine,
         .ok()
         .and_then(|b| iroh_base::EndpointId::from_bytes(&b).ok())
         .is_some_and(|id| st.online.contains(&id));
-    let (access, can_manage) = match viewer {
+    let (grant, can_manage) = match viewer {
         Some(u) => (st.db.access_of(u, m)?, st.db.can_manage(u, m)?),
-        None => (rdesk_proto::Access::NONE, false),
+        None => (Grant::NONE, false),
     };
+    // What its host applies: older ones get less.
+    let (perms, narrowed) = grant.on_host(m.perms_rev);
     Ok(Machine {
         id: m.id,
         endpoint_id: m.endpoint_id.clone(),
@@ -59,8 +61,8 @@ pub fn view(st: &Shared, m: &MachineRow, viewer: Option<i64>) -> Result<Machine,
         in_session: online && m.in_session,
         last_seen: m.last_seen,
         addrs: m.addrs.clone(),
-        can_access: !access.is_none(),
-        access,
+        can_access: !perms.is_none(),
+        access: perms.access(),
         is_owner: viewer == Some(m.owner_id),
         can_manage,
         direct: m.direct,
@@ -68,6 +70,9 @@ pub fn view(st: &Shared, m: &MachineRow, viewer: Option<i64>) -> Result<Machine,
         ring: m.ring,
         here: None,
         can_wake: !m.macs.is_empty(),
+        perms,
+        narrowed,
+        everyone_profile: m.everyone_profile,
     })
 }
 
@@ -293,6 +298,12 @@ pub async fn update(
             st.db.audit(Some(s.user.id), "machine-renamed", &format!("{} → {n} (at the computer)", m.name));
         }
     }
+    if let Some(p) = req.everyone_profile {
+        let before = st.db.snapshot(Some(&[id]))?;
+        st.db.set_everyone_profile(id, p).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let touched = st.db.revoke_lost(before)?;
+        st.wake(&touched);
+    }
     if let Some(v) = req.visibility {
         let before = st.db.snapshot(Some(&[id]))?;
         st.db.set_visibility(id, v)?;
@@ -330,18 +341,73 @@ pub async fn get_shares(
     Path(id): Path<i64>,
 ) -> Result<Json<Shares>, Error> {
     seen(&st, id, &s.user, &here)?;
-    let (users, groups) = st.db.shares(id)?;
-    Ok(Json(shares_view(&st, &users, &groups)))
+    Ok(Json(shares_view(&st, &st.db.shares(id)?)?))
 }
 
-/// Ids and roles as names and roles (users and groups that no longer exist are left out).
-pub(crate) fn shares_view(st: &Shared, users: &[(i64, ShareRole)], groups: &[(i64, ShareRole)]) -> Shares {
-    let users = users.iter().filter_map(|&(u, r)| st.db.user(u).ok().flatten().map(|u| (user_ref(&u), r))).collect();
-    let groups = groups
-        .iter()
-        .filter_map(|&(g, r)| st.db.group(g).ok().flatten().map(|g| (GroupRef { id: g.id, name: g.name }, r)))
-        .collect();
-    Shares { users, groups }
+/// Ids as names, with each line's closest role for apps that only know roles (users,
+/// groups and profiles that no longer exist are left out).
+pub(crate) fn shares_view(st: &Shared, specs: &[ShareSpec]) -> Result<Shares, Error> {
+    let profiles: std::collections::HashMap<i64, rdesk_proto::api::Profile> =
+        st.db.profiles()?.into_iter().map(|p| (p.id, p)).collect();
+    let mut out = Shares { lines: Some(Vec::new()), ..Default::default() };
+    for l in specs {
+        let Some(profile) = profiles.get(&l.profile) else { continue };
+        let role = ShareRole::closest(profile.perms);
+        let to = if l.group {
+            let Some(g) = st.db.group(l.id)? else { continue };
+            let g = GroupRef { id: g.id, name: g.name };
+            out.groups.push((g.clone(), role));
+            ShareTo::Group(g)
+        } else {
+            let Some(u) = st.db.user(l.id)? else { continue };
+            out.users.push((user_ref(&u), role));
+            ShareTo::User(user_ref(&u))
+        };
+        out.lines.get_or_insert_default().push(ShareLine {
+            to,
+            profile: l.profile,
+            until: l.until,
+            profile_name: profile.name.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// The new list from a request. Apps that only know roles send roles: a line whose role is
+/// what this server showed them for it keeps its profile and end.
+pub(crate) fn requested_lines(st: &Shared, req: &SetShares, current: &[ShareSpec]) -> Result<Vec<ShareSpec>, Error> {
+    let lines = match &req.lines {
+        Some(l) => l.clone(),
+        None => {
+            let profiles: std::collections::HashMap<i64, rdesk_proto::Perms> =
+                st.db.profiles()?.into_iter().map(|p| (p.id, p.perms)).collect();
+            req.specs()
+                .into_iter()
+                .map(|new| {
+                    let kept = current.iter().find(|c| {
+                        c.id == new.id
+                            && c.group == new.group
+                            && profiles.get(&c.profile).map(|p| ShareRole::closest(*p).profile()) == Some(new.profile)
+                    });
+                    kept.copied().unwrap_or(new)
+                })
+                .collect()
+        }
+    };
+    for l in &lines {
+        if l.group {
+            st.db.group(l.id)?.ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("no group {}", l.id)))?;
+        } else {
+            st.db.user(l.id)?.ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("no user {}", l.id)))?;
+        }
+        st.db
+            .profile(l.profile)?
+            .ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("no access profile {}", l.profile)))?;
+        if l.until.is_some_and(|u| u <= now()) {
+            return Err(err(StatusCode::BAD_REQUEST, "a share cannot end in the past"));
+        }
+    }
+    Ok(lines)
 }
 
 /// `PUT /api/machines/{id}/shares`: replace the list.
@@ -353,29 +419,18 @@ pub async fn set_shares(
     Json(req): Json<SetShares>,
 ) -> Result<Json<Shares>, Error> {
     let (m, by_presence) = managed(&st, id, &s.user, &here)?;
-    for (u, _) in &req.users {
-        st.db.user(*u)?.ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("no user {u}")))?;
-    }
-    for (g, _) in &req.groups {
-        st.db.group(*g)?.ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("no group {g}")))?;
-    }
+    let lines = requested_lines(&st, &req, &st.db.shares(id)?)?;
     let before = st.db.snapshot(Some(&[id]))?;
-    st.db.set_shares(id, &req.users, &req.groups)?;
+    st.db.set_shares(id, &lines)?;
     let touched = st.db.revoke_lost(before)?;
     st.wake(&touched);
+    let groups = lines.iter().filter(|l| l.group).count();
     st.db.audit(
         Some(s.user.id),
         "machine-shared",
-        &format!(
-            "{}: {} user(s), {} group(s){}",
-            m.name,
-            req.users.len(),
-            req.groups.len(),
-            at_the_computer(by_presence)
-        ),
+        &format!("{}: {} user(s), {} group(s){}", m.name, lines.len() - groups, groups, at_the_computer(by_presence)),
     );
-    let (users, groups) = st.db.shares(id)?;
-    Ok(Json(shares_view(&st, &users, &groups)))
+    Ok(Json(shares_view(&st, &st.db.shares(id)?)?))
 }
 
 fn managers_view(st: &Shared, id: i64) -> Result<Managers, Error> {
@@ -438,9 +493,21 @@ pub async fn ticket(
     Json(req): Json<TicketRequest>,
 ) -> Result<Json<TicketResponse>, Error> {
     let m = st.db.machine(id)?.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such computer"))?;
-    let access = st.db.access_of(s.user.id, &m)?;
-    if access.is_none() {
+    let grant = st.db.access_of(s.user.id, &m)?;
+    if grant.is_none() {
         return Err(err(StatusCode::FORBIDDEN, "you do not have access to this computer"));
+    }
+    let (perms, _) = grant.on_host(m.perms_rev);
+    if perms.is_none() {
+        return Err(err(
+            StatusCode::CONFLICT,
+            if grant.ask {
+                "your access asks the person at this computer first, and the rdesk it runs cannot ask: \
+                 it must be updated"
+            } else {
+                "the rdesk this computer runs cannot apply your access: it must be updated"
+            },
+        ));
     }
     let client = parse_endpoint(&req.client)?;
     let machine = parse_endpoint(&m.endpoint_id)?;
@@ -459,13 +526,14 @@ pub async fn ticket(
         user_id: s.user.id,
         user_email: s.user.email.clone(),
         user_name: s.user.name.clone(),
-        role: access.to_text(),
+        role: grant.ticket_text(m.perms_rev),
         issued_at: t,
-        expires_at: t + TICKET_MAX_SECS,
+        // Not past the moment the access may change (a share ends, hours close).
+        expires_at: grant.until.map_or(t + TICKET_MAX_SECS, |u| u.min(t + TICKET_MAX_SECS)),
     };
     let bytes = claims.to_bytes();
     let sig = st.key.sign(&SignedTicket::signed_message(&bytes));
-    st.db.audit(Some(s.user.id), "ticket", &format!("{} ({})", m.name, access.label()));
+    st.db.audit(Some(s.user.id), "ticket", &format!("{} ({})", m.name, perms.label()));
     let signed = SignedTicket { claims: bytes, signature: sig.to_bytes() };
     Ok(Json(TicketResponse {
         ticket: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signed.to_bytes()),

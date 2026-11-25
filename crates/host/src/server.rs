@@ -150,7 +150,7 @@ pub fn load_auth_config(
         direct: false,
         // Set per connection, by the running host.
         screenless: false,
-        ceiling: rdesk_proto::Access::FULL,
+        ceiling: rdesk_proto::Perms::ALL,
     })
 }
 
@@ -663,10 +663,17 @@ impl Server {
                 bail!("{peer}: busy ({reason})");
             }
         }
-        // Asking the person at the computer: not for a reconnect.
+        // Asking the person at the computer: not for a reconnect. The server's ticket may
+        // require it whatever this computer's setting: then nobody there, or no answer in
+        // time, is a no.
         if !matches!(authed.kind, AuthKind::Resume) {
-            let what = authed.access.label();
-            if !crate::consent::ask(&self.shared.cfg.consent, &who, &what).await {
+            let what = rdesk_common::i18n::perms_label(authed.perms);
+            let mut consent = self.shared.cfg.consent.clone();
+            if authed.user.as_ref().is_some_and(|u| u.ask) {
+                consent.ask = true;
+                consent.allow_on_timeout = false;
+            }
+            if !crate::consent::ask(&consent, &who, &what).await {
                 conn.close(close::DENIED, b"declined at the computer");
                 self.reporter.event(
                     tf!("Access by {who} declined at the computer", "Acesso de {who} recusado no computador"),
