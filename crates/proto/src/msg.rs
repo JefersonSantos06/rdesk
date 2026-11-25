@@ -129,6 +129,16 @@ impl Access {
         self == Access::NONE
     }
 
+    /// Only what both allow.
+    pub fn intersect(self, o: Access) -> Access {
+        Access {
+            screen: self.screen && o.screen,
+            input: self.input && o.input,
+            files: self.files && o.files,
+            terminal: self.terminal && o.terminal,
+        }
+    }
+
     /// `"screen,input,files"` (the ticket's form).
     pub fn to_text(self) -> String {
         let mut v = Vec::new();
@@ -448,6 +458,14 @@ pub enum ExtClient {
     /// `num: None`: this keyboard has no Num Lock state (a Mac's keypad always types digits),
     /// so the host's stays as it is.
     Locks { caps: bool, num: Option<bool> },
+    /// Lock the computer now ([`Feature::Lock`]; keyboard and mouse): its sign-in screen
+    /// comes up, and the session goes on showing it.
+    Lock,
+    /// Lock the computer when this session ends ([`Feature::Lock`]): at once when the client
+    /// leaves or the host ends it for inactivity, and after a short wait for a reconnect
+    /// when the link drops. Not when a newer session replaces it, nor when someone at the
+    /// computer ends it. Sent again by each connection that wants it.
+    LockOnEnd { on: bool },
 }
 
 /// One finger in [`ExtClient::Touch`]: the same `id` from when it touches until it lifts.
@@ -546,6 +564,9 @@ pub enum Feature {
     MultiTouch,
     /// The host knows its Caps Lock and Num Lock and matches the client's ([`ExtClient::Locks`]).
     LockKeys,
+    /// The computer can be locked now or when the session ends ([`ExtClient::Lock`],
+    /// [`ExtClient::LockOnEnd`]).
+    Lock,
 }
 
 /// What [`ExtClient::Power`] asks for.
@@ -559,8 +580,8 @@ pub enum PowerAction {
 
 /// Revision of the extensions protocol (1: picture size limit and pointer position;
 /// 2: second frame format, automatic quality, pointer image; 3: phones' system buttons and
-/// typing as text; 4: lock keys).
-pub const EXT_REV: u16 = 4;
+/// typing as text; 4: lock keys; 5: locking the computer).
+pub const EXT_REV: u16 = 5;
 
 /// The client's side of a terminal stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -327,7 +327,8 @@ mod imp {
         if code != 0 {
             bail!(tf!(
                 "the elevated helper failed (exit code {code}); `rdesk service status` in a terminal says more",
-                "o auxiliar como administrador falhou (código de saída {code}); `rdesk service status` num \n                 terminal dá mais detalhes"
+                "o auxiliar como administrador falhou (código de saída {code}); `rdesk service status` num \
+                 terminal dá mais detalhes"
             ));
         }
         Ok(if install {

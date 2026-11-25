@@ -181,6 +181,52 @@ pub struct HostConfig {
     pub admin_terminal: bool,
     /// Ask the person at the computer before a session starts.
     pub consent: ConsentConfig,
+    /// What sessions may do here, whatever the server lets each person do.
+    pub allow: AllowConfig,
+    /// Lock the computer when a session ends (as if every session asked for it).
+    pub lock_on_end: bool,
+    /// End a session after this many minutes without anything from it (keys, mouse, files,
+    /// terminal); 0: never.
+    pub idle_minutes: u32,
+    /// Windows: no wallpaper while someone is connected (less to send); it comes back when
+    /// the session ends.
+    pub hide_wallpaper: bool,
+}
+
+/// `[allow]` in host.toml: a ceiling on every session here. Someone the server gives full
+/// control still cannot do what is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AllowConfig {
+    /// Keyboard and mouse (off: sessions only see the screen).
+    pub input: bool,
+    pub files: bool,
+    pub terminal: bool,
+    /// Port tunnels.
+    pub tunnel: bool,
+    /// The computer's sound.
+    pub audio: bool,
+    /// Restarting the computer.
+    pub restart: bool,
+    /// The black screen and blocking the keyboard and mouse here.
+    pub privacy: bool,
+}
+
+impl Default for AllowConfig {
+    fn default() -> Self {
+        Self { input: true, files: true, terminal: true, tunnel: true, audio: true, restart: true, privacy: true }
+    }
+}
+
+impl AllowConfig {
+    /// The most a session here may get.
+    pub fn ceiling(&self) -> rdesk_proto::Access {
+        rdesk_proto::Access { screen: true, input: self.input, files: self.files, terminal: self.terminal }
+    }
+
+    pub fn all(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 /// `[consent]` in host.toml: ask the person at the computer before each session (not for a
@@ -300,6 +346,10 @@ impl Default for HostConfig {
             direct: DirectConfig::default(),
             admin_terminal: true,
             consent: ConsentConfig::default(),
+            allow: AllowConfig::default(),
+            lock_on_end: false,
+            idle_minutes: 0,
+            hide_wallpaper: true,
         }
     }
 }
@@ -355,7 +405,7 @@ pub struct HostEntry {
     pub identity: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientConfig {
     pub hosts: BTreeMap<String, HostEntry>,
@@ -366,6 +416,103 @@ pub struct ClientConfig {
     pub app: AppSettings,
     /// The rdesk server last signed in to (pre-filled on the sign-in page).
     pub server: Option<String>,
+    /// How a session window starts.
+    pub session: SessionPrefs,
+    /// Each computer's session window starts as it was left (`remembered`), not as
+    /// `session` says.
+    pub remember_sessions: bool,
+    /// By host ID: how each computer's session window was left.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub remembered: BTreeMap<String, SessionPrefs>,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            hosts: BTreeMap::new(),
+            transport: TransportTuning::default(),
+            swap_cmd_ctrl: false,
+            app: AppSettings::default(),
+            server: None,
+            session: SessionPrefs::default(),
+            remember_sessions: true,
+            remembered: BTreeMap::new(),
+        }
+    }
+}
+
+impl ClientConfig {
+    /// How the session window for the computer with this host ID starts.
+    pub fn session_for(&self, host_id: &str) -> SessionPrefs {
+        match self.remembered.get(host_id) {
+            Some(p) if self.remember_sessions => *p,
+            _ => self.session,
+        }
+    }
+
+    /// Keep how this computer's window was left (only what the window changes is written,
+    /// so settings saved meanwhile elsewhere stay).
+    pub fn remember_session(host_id: &str, prefs: SessionPrefs) -> Result<()> {
+        let mut cfg: ClientConfig = load_toml(CLIENT_CONFIG)?;
+        if !cfg.remember_sessions || cfg.remembered.get(host_id) == Some(&prefs) {
+            return Ok(());
+        }
+        cfg.remembered.insert(host_id.to_string(), prefs);
+        ensure_config_dir()?;
+        save_toml(CLIENT_CONFIG, &cfg)
+    }
+}
+
+/// How the picture's quality starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum QualityPref {
+    /// Adapts to the link.
+    #[default]
+    Auto,
+    Speed,
+    Quality,
+    /// `fps` and `jpeg_quality` of [`SessionPrefs`].
+    Custom,
+}
+
+/// How the picture fits the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewMode {
+    /// The whole screen in the window, scaled.
+    #[default]
+    Fit,
+    /// One pixel there is one pixel here; the window shows part of it and follows the mouse.
+    Original,
+}
+
+/// `[session]` in client.toml: how a session window starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionPrefs {
+    pub quality: QualityPref,
+    /// With [`QualityPref::Custom`].
+    pub fps: u8,
+    pub jpeg_quality: u8,
+    /// Hear the computer.
+    pub sound: bool,
+    pub view: ViewMode,
+    /// Lock the computer when the session ends.
+    pub lock_on_end: bool,
+}
+
+impl Default for SessionPrefs {
+    fn default() -> Self {
+        Self {
+            quality: QualityPref::Auto,
+            fps: 30,
+            jpeg_quality: 80,
+            sound: true,
+            view: ViewMode::Fit,
+            lock_on_end: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -500,5 +647,43 @@ mod tests {
         // Settings of older versions are ignored, not an error.
         let old: HostConfig = toml::from_str("listen = [\"tailscale\"]\nallow_non_tailnet = true\n").unwrap();
         assert_eq!(old.port, rdesk_proto::DEFAULT_PORT);
+        // A host.toml from before the limits allows everything, as before.
+        assert!(old.allow.all() && !old.lock_on_end && old.idle_minutes == 0 && old.hide_wallpaper);
+    }
+
+    #[test]
+    fn host_limits() {
+        let c: HostConfig = toml::from_str("idle_minutes = 15\n[allow]\nfiles = false\ninput = false\n").unwrap();
+        assert_eq!(c.idle_minutes, 15);
+        assert!(!c.allow.files && !c.allow.input && c.allow.terminal && c.allow.tunnel && c.allow.restart);
+        let ceiling = c.allow.ceiling();
+        assert_eq!(ceiling, rdesk_proto::Access { screen: true, input: false, files: false, terminal: true });
+        assert_eq!(rdesk_proto::Access::FULL.intersect(ceiling), ceiling);
+        assert_eq!(rdesk_proto::Access::FILES.intersect(ceiling), rdesk_proto::Access::NONE);
+        // Written back, it reads the same.
+        let again: HostConfig = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(again, c);
+    }
+
+    #[test]
+    fn session_window_preferences() {
+        // A client.toml from before: defaults, and each computer remembered from now on.
+        let old: ClientConfig = toml::from_str("swap_cmd_ctrl = true\n").unwrap();
+        assert!(old.remember_sessions && old.remembered.is_empty());
+        assert_eq!(old.session, SessionPrefs::default());
+        let mut c: ClientConfig = toml::from_str(
+            "[session]\nquality = \"speed\"\nview = \"original\"\n[remembered.abc]\nquality = \"custom\"\nfps = 20\n\
+             jpeg_quality = 60\nsound = false\nlock_on_end = true\n",
+        )
+        .unwrap();
+        assert_eq!(c.session.quality, QualityPref::Speed);
+        assert_eq!(c.session.view, ViewMode::Original);
+        let abc = c.session_for("abc");
+        assert_eq!((abc.quality, abc.fps, abc.jpeg_quality, abc.sound), (QualityPref::Custom, 20, 60, false));
+        assert!(abc.lock_on_end && abc.view == ViewMode::Fit);
+        // Other computers start as Settings says; with remembering off, all of them do.
+        assert_eq!(c.session_for("other"), c.session);
+        c.remember_sessions = false;
+        assert_eq!(c.session_for("abc"), c.session);
     }
 }

@@ -150,6 +150,7 @@ pub fn load_auth_config(
         direct: false,
         // Set per connection, by the running host.
         screenless: false,
+        ceiling: rdesk_proto::Access::FULL,
     })
 }
 
@@ -321,8 +322,10 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
     }
     if ticket.is_none() && !local {
         bail!(t!(
-            "no way to log in yet: add this computer to your rdesk server (`rdesk host enroll`, or register it              in the app), or set a password",
-            "ainda não há como entrar: adicione este computador ao seu servidor rdesk (`rdesk host enroll`, ou              cadastre-o no app), ou defina uma senha"
+            "no way to log in yet: add this computer to your rdesk server (`rdesk host enroll`, or register it \
+             in the app), or set a password",
+            "ainda não há como entrar: adicione este computador ao seu servidor rdesk (`rdesk host enroll`, ou \
+             cadastre-o no app), ou defina uma senha"
         ));
     }
     if ticket.is_some() && cfg.require_local && !local {
@@ -332,10 +335,15 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
         ));
     }
 
+    // The test picture is not this computer's screen: leave its desktop alone.
+    let mut session_cfg = cfg.clone();
+    if opts.fake_capture {
+        session_cfg.hide_wallpaper = false;
+    }
     let shared = Arc::new(Shared {
         capturer: Capturer::spawn(opts.fake_capture),
         injector: Injector::spawn(opts.fake_input),
-        cfg: cfg.clone(),
+        cfg: session_cfg,
         files_as_user: files_as_user(),
         reporter: reporter.clone(),
     });
@@ -475,7 +483,47 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
     Ok(())
 }
 
+/// After a dropped link, how long a session that wants the computer locked waits for the
+/// client to come back before locking it.
+const LOCK_GRACE: Duration = Duration::from_secs(30);
+
 impl Server {
+    /// Lock the computer after a session that asked for it: at once when it was left, after
+    /// [`LOCK_GRACE`] when its link dropped (not if a session is going by then).
+    fn lock_after(self: &Arc<Self>, how: session::End) {
+        let delay = match how {
+            session::End::Left => Duration::ZERO,
+            session::End::Lost => LOCK_GRACE,
+            session::End::Here => return,
+        };
+        let me = self.clone();
+        tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+                if me.in_session().await {
+                    return;
+                }
+            }
+            match tokio::task::spawn_blocking(crate::lock::lock).await {
+                Ok(Ok(())) => me.reporter.event(
+                    t!(
+                        "This computer was locked as the session ended",
+                        "Este computador foi bloqueado ao fim da sessão"
+                    ),
+                    false,
+                ),
+                Ok(Err(e)) => me.reporter.event(
+                    tf!(
+                        "Could not lock this computer as the session ended: {e:#}",
+                        "Não foi possível bloquear este computador ao fim da sessão: {e:#}"
+                    ),
+                    true,
+                ),
+                Err(_) => {}
+            }
+        });
+    }
+
     /// The monitors to offer a session. None now (no monitor connected, the display server
     /// gone or not answering) means no screen for that session: the terminal, files and
     /// tunnels still work, and the next session looks again.
@@ -539,6 +587,7 @@ impl Server {
 
         let mut auth_cfg = load_auth_config(self.host_fp, self.ticket.clone(), self.require_local)?;
         auth_cfg.direct = direct;
+        auth_cfg.ceiling = self.shared.cfg.allow.ceiling();
         let monitors = self.screens().await;
         // No screen now: this session gets the terminal, files and tunnels, not a refusal.
         auth_cfg.screenless = monitors.is_empty();
@@ -685,8 +734,10 @@ impl Server {
             let _ = write_msg(&mut w, &HostMsg::Notice { text: text.into() }).await;
         }
         let task = tokio::spawn(async move {
-            if let Err(e) = session::run(c2, w, r, authed, shared, monitors).await {
-                tracing::warn!("session error: {e:#}");
+            match session::run(c2, w, r, authed, shared, monitors).await {
+                Ok(ended) if ended.lock => me.lock_after(ended.how),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("session error: {e:#}"),
             }
             reporter.session_ended(&info.peer, info.since);
             SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);

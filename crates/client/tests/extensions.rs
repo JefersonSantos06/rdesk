@@ -82,6 +82,8 @@ async fn picture_is_scaled_and_the_pointer_reported() {
     let features = features.expect("no answer on the extensions stream");
     assert!(features.contains(&Feature::MaxSize) && features.contains(&Feature::Cursor), "{features:?}");
     assert!(features.contains(&Feature::Video2) && features.contains(&Feature::AutoQuality), "{features:?}");
+    // Locking the computer (offered, never asked for here: it would lock this one).
+    assert_eq!(features.contains(&Feature::Lock), rdesk_host::lock::supported(), "{features:?}");
     // Only where there are speakers to listen to (not on a build machine).
     if std::env::var("RDESK_TEST_AUDIO").is_ok() {
         assert!(features.contains(&Feature::Audio), "{features:?}");

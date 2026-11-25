@@ -256,6 +256,8 @@ pub struct Extensions {
     pub audio: bool,
     /// Port tunnels to open in every connection.
     pub tunnels: Vec<crate::tunnel::TunnelSpec>,
+    /// Lock the computer when the session ends (asked again by every connection).
+    pub lock_on_end: bool,
 }
 
 impl Default for Extensions {
@@ -271,6 +273,7 @@ impl Default for Extensions {
             cursor_shape: false,
             audio: true,
             tunnels: Vec::new(),
+            lock_on_end: false,
         }
     }
 }
@@ -962,6 +965,17 @@ async fn once(
                 )
                 .into(),
             ),
+            Some(ConnectionError::ApplicationClosed(a))
+                if a.error_code == close::KICKED && &a.reason[..] == b"idle" =>
+            {
+                End::Fatal(
+                    t!(
+                        "The session ended after a while with no activity (a setting of that computer).",
+                        "A sessão terminou depois de um tempo sem atividade (um ajuste daquele computador)."
+                    )
+                    .into(),
+                )
+            }
             Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::KICKED => End::Fatal(
                 t!("The session was ended from the host computer.", "A sessão foi encerrada no computador host.")
                     .into(),
@@ -1293,6 +1307,9 @@ async fn run_session(
                         let _ = audio_on_tx.send(on);
                     }
                     Cmd::Ext(m) => {
+                        if let ExtClient::LockOnEnd { on } = m {
+                            ext.lock_on_end = on;
+                        }
                         let _ = ext_tx.send(m);
                     }
                     Cmd::Tunnel(t) => {
@@ -1415,6 +1432,9 @@ async fn extensions(
             write_msg(&mut w, &ExtClient::ClipboardImages { on: true }).await?;
             c.set_images(true);
         }
+        if can(Feature::Lock) && want.lock_on_end {
+            write_msg(&mut w, &ExtClient::LockOnEnd { on: true }).await?;
+        }
         if let Some(r) = ready.take() {
             let _ = r.send(());
         }
@@ -1454,6 +1474,7 @@ async fn extensions(
                     ExtClient::Nav(_) => can(Feature::Nav),
                     ExtClient::Touch(_) => can(Feature::MultiTouch),
                     ExtClient::Locks { .. } => can(Feature::LockKeys),
+                    ExtClient::Lock | ExtClient::LockOnEnd { .. } => can(Feature::Lock),
                     ExtClient::Hello { .. } => false,
                 };
                 if allowed {

@@ -5,12 +5,15 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use rdesk_common::transport::{RecvStream, SendStream};
 use rdesk_proto::{MAX_SMALL_MSG, TunnelReq, TunnelResp, expect_msg, write_msg};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-pub async fn serve(r: &mut RecvStream, w: &mut SendStream, allowed: bool, report: impl FnOnce(&str)) -> Result<()> {
+pub async fn serve<R, W>(r: &mut R, w: &mut W, allowed: bool, report: impl FnOnce(&str)) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let req: TunnelReq = expect_msg(r, MAX_SMALL_MSG).await?;
     if !allowed {
         let why = rdesk_common::t!("a tunnel needs full control", "um túnel precisa de controle total");

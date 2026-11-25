@@ -242,8 +242,8 @@ pub fn install() -> Result<String> {
     } else {
         start_menu_shortcut(&exe);
     }
-    service.start::<&str>(&[])?;
-    wait_for(&service, ServiceState::Running, Duration::from_secs(20))?;
+    drop(service);
+    start_with_retries()?;
 
     let mut msg = tf!(
         "The rdesk service is installed and running ({}).",
@@ -486,13 +486,39 @@ fn start_stop(start: bool) -> Result<()> {
     let service =
         manager.open_service(NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::START | ServiceAccess::STOP)?;
     if start {
-        service.start::<&str>(&[])?;
+        if service.query_status()?.current_state == ServiceState::Stopped {
+            match service.start::<&str>(&[]) {
+                Ok(()) => {}
+                // ERROR_SERVICE_ALREADY_RUNNING: started meanwhile (by Windows, say).
+                Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1056) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         wait_for(&service, ServiceState::Running, Duration::from_secs(30))
     } else {
         if service.query_status()?.current_state != ServiceState::Stopped {
             let _ = service.stop();
         }
         wait_for(&service, ServiceState::Stopped, Duration::from_secs(30))
+    }
+}
+
+/// Start the service, trying again for a while. A program just copied in may be refused for a
+/// moment ("Access is denied" while an antivirus scans it); giving up then left the computer
+/// unreachable until the next boot.
+fn start_with_retries() -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut wait = Duration::from_secs(1);
+    loop {
+        match start_stop(true) {
+            Ok(()) => return Ok(()),
+            Err(e) if Instant::now() < deadline => {
+                tracing::warn!("starting the service: {e:#}; trying again in {} s", wait.as_secs());
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(Duration::from_secs(10));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -519,14 +545,20 @@ pub fn apply_update(version: &str) -> Result<()> {
         let aside = program_dir().join(format!("rdesk.old-{}.exe", std::process::id()));
         let _ = std::fs::rename(&old, aside);
     }
-    std::fs::rename(&target, &old).context("setting the current program aside")?;
+    if let Err(e) = std::fs::rename(&target, &old) {
+        let _ = start_with_retries();
+        return Err(anyhow::Error::from(e).context("setting the current program aside"));
+    }
     if let Err(e) = std::fs::copy(&me, &target) {
         let _ = std::fs::rename(&old, &target);
-        let _ = start_stop(true);
+        let _ = start_with_retries();
         return Err(anyhow::Error::from(e).context("copying the new program"));
     }
-    start_stop(true)?;
-    if rt.block_on(wait_healthy(Duration::from_secs(120))) {
+    let started = start_with_retries();
+    if let Err(e) = &started {
+        tracing::warn!("rdesk {version} would not start: {e:#}");
+    }
+    if started.is_ok() && rt.block_on(wait_healthy(Duration::from_secs(120))) {
         std::fs::write(staging.join(super::update::INSTALLED), b"")?;
         tracing::info!("rdesk {version} is running");
         // Earlier downloads are not needed any more.
@@ -541,11 +573,17 @@ pub fn apply_update(version: &str) -> Result<()> {
     }
 
     tracing::warn!("rdesk {version} did not come up: going back to the previous program");
-    std::fs::write(staging.join(super::update::FAILED), b"")?;
-    start_stop(false)?;
-    std::fs::remove_file(&target).context("removing the new program")?;
-    std::fs::rename(&old, &target).context("putting the previous program back")?;
-    start_stop(true)?;
+    let _ = std::fs::write(staging.join(super::update::FAILED), b"");
+    let _ = start_stop(false);
+    // Whatever happens, try to leave the service running: an unreachable computer is worse.
+    let back = std::fs::remove_file(&target)
+        .context("removing the new program")
+        .and_then(|()| std::fs::rename(&old, &target).context("putting the previous program back"));
+    if let Err(e) = &back {
+        tracing::error!("{e:#}");
+    }
+    start_with_retries()?;
+    back?;
     bail!("rdesk {version} did not start correctly; the previous version is back")
 }
 

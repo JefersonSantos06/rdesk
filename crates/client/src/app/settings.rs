@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use egui::{RichText, Ui};
 use rdesk_common::agent::{self, Agent};
-use rdesk_common::config::{self, ClientConfig};
+use rdesk_common::config::{self, ClientConfig, QualityPref, ViewMode};
 use rdesk_common::i18n::{self, LanguagePref};
 use rdesk_common::{t, tf};
 
@@ -75,12 +75,21 @@ impl SettingsPage {
     }
 
     fn save(&mut self) {
-        // Merge into the file so hosts edited elsewhere are kept.
+        self.save_with(|_| {});
+    }
+
+    /// Save this page's settings, and `also` what else changes in the file.
+    fn save_with(&mut self, also: impl FnOnce(&mut ClientConfig)) {
+        // Merge into the file so hosts edited elsewhere (and what session windows
+        // remembered) are kept.
         let mut on_disk: ClientConfig = config::load_toml(config::CLIENT_CONFIG).unwrap_or_default();
         on_disk.app.close_to_tray = self.cfg.app.close_to_tray;
         on_disk.app.start_minimized = self.cfg.app.start_minimized;
         on_disk.app.language = self.cfg.app.language;
         on_disk.swap_cmd_ctrl = self.cfg.swap_cmd_ctrl;
+        on_disk.session = self.cfg.session;
+        on_disk.remember_sessions = self.cfg.remember_sessions;
+        also(&mut on_disk);
         if let Err(e) = config::ensure_config_dir().and_then(|_| config::save_toml(config::CLIENT_CONFIG, &on_disk)) {
             self.toast =
                 Some((tf!("Saving settings: {e:#}", "Salvando as configurações: {e:#}"), true, Instant::now()));
@@ -249,8 +258,105 @@ impl SettingsPage {
 
     fn sessions_ui(&mut self, ui: &mut Ui) {
         let mut changed = false;
+        ui::section(ui, t!("How a session window starts", "Como a janela de sessão começa"));
+        ui.add_space(space::XS);
+        let session = &mut self.cfg.session;
         ui::card(ui, |ui| {
-            changed = toggle_row(
+            let quality_name = |q: QualityPref, fps: u8, jq: u8| match q {
+                QualityPref::Auto => t!("Auto (adapts to the connection)", "Auto (se adapta à conexão)").to_string(),
+                QualityPref::Speed => t!("Speed", "Velocidade").to_string(),
+                QualityPref::Quality => t!("Quality", "Qualidade").to_string(),
+                QualityPref::Custom => tf!("Your own ({fps} fps, quality {jq})", "Própria ({fps} qps, qualidade {jq})"),
+            };
+            let mut options = vec![QualityPref::Auto, QualityPref::Speed, QualityPref::Quality];
+            if session.quality == QualityPref::Custom {
+                options.push(QualityPref::Custom);
+            }
+            let names: Vec<String> =
+                options.iter().map(|q| quality_name(*q, session.fps, session.jpeg_quality)).collect();
+            let mut i = options.iter().position(|q| *q == session.quality).unwrap_or(0);
+            if combo_row(ui, "session-quality", t!("Picture quality", "Qualidade da imagem"), &names, &mut i) {
+                session.quality = options[i];
+                changed = true;
+            }
+            ui.separator();
+            let view_name = |v: ViewMode| match v {
+                ViewMode::Fit => t!("Fit the window", "Caber na janela"),
+                ViewMode::Original => t!("Original size (scroll at the edges)", "Tamanho original (rola nas bordas)"),
+            };
+            let views = [ViewMode::Fit, ViewMode::Original];
+            let names = views.map(|v| view_name(v).to_string());
+            let mut i = views.iter().position(|v| *v == session.view).unwrap_or(0);
+            if combo_row(ui, "session-view", t!("Size of the picture", "Tamanho da imagem"), &names, &mut i) {
+                session.view = views[i];
+                changed = true;
+            }
+            ui.separator();
+            changed |= toggle_row(
+                ui,
+                t!("Hear the computer", "Ouvir o computador"),
+                t!("Its sound plays here (Windows computers).", "O som dele toca aqui (computadores Windows)."),
+                &mut session.sound,
+            );
+            ui.separator();
+            changed |= toggle_row(
+                ui,
+                t!("Lock it when the session ends", "Bloqueá-lo quando a sessão terminar"),
+                t!(
+                    "When you disconnect or close the window, the computer goes to its sign-in screen (also if the \
+                     connection drops and does not come back within 30 s).",
+                    "Ao desconectar ou fechar a janela, o computador vai para a tela de entrada (também se a conexão \
+                     cair e não voltar em 30 s)."
+                ),
+                &mut session.lock_on_end,
+            );
+        });
+        ui.add_space(space::M);
+        let remembered = self.cfg.remembered.len();
+        let mut forget = false;
+        ui::card(ui, |ui| {
+            changed |= toggle_row(
+                ui,
+                t!("Remember each computer's choices", "Lembrar as escolhas de cada computador"),
+                t!(
+                    "A computer's window starts as you left it (quality, size, sound, locking); the ones above are \
+                     for the others.",
+                    "A janela de um computador começa como você a deixou (qualidade, tamanho, som, bloqueio); as \
+                     escolhas acima valem para os outros."
+                ),
+                &mut self.cfg.remember_sessions,
+            );
+            if remembered > 0 {
+                ui.separator();
+                ui::row(
+                    ui,
+                    |ui| {
+                        ui::caption(
+                            ui,
+                            &if remembered == 1 {
+                                t!("1 computer remembered.", "1 computador lembrado.").to_string()
+                            } else {
+                                tf!("{remembered} computers remembered.", "{remembered} computadores lembrados.")
+                            },
+                        );
+                    },
+                    |ui| {
+                        if ui::secondary(ui, t!("Forget them", "Esquecer")).clicked() {
+                            forget = true;
+                        }
+                    },
+                );
+            }
+        });
+        if forget {
+            self.save_with(|c| c.remembered.clear());
+            self.toast = Some((t!("Forgotten.", "Esquecido.").into(), false, Instant::now()));
+        }
+        ui.add_space(space::L);
+        ui::section(ui, t!("Keyboard", "Teclado"));
+        ui.add_space(space::XS);
+        ui::card(ui, |ui| {
+            changed |= toggle_row(
                 ui,
                 t!(
                     "Mac keys (for a Mac controlling Windows/Linux)",
@@ -421,6 +527,28 @@ fn local_account(ui: &mut Ui) -> bool {
         }
     });
     sign_in
+}
+
+/// A setting with a title and a list to choose from on the right. Returns `true` when the
+/// choice (an index into `names`) changed.
+fn combo_row(ui: &mut Ui, id: &str, title: &str, names: &[String], chosen: &mut usize) -> bool {
+    let before = *chosen;
+    ui::row(
+        ui,
+        |ui| {
+            ui.add(egui::Label::new(title).wrap());
+        },
+        |ui| {
+            let w = super::account::combo_width(ui, names.iter().map(String::as_str));
+            let current = names.get(*chosen).cloned().unwrap_or_default();
+            egui::ComboBox::from_id_salt(id).selected_text(current).width(w).show_ui(ui, |ui| {
+                for (i, name) in names.iter().enumerate() {
+                    ui.selectable_value(chosen, i, name);
+                }
+            });
+        },
+    );
+    *chosen != before
 }
 
 /// A setting with a title, a line about it and a switch on the right. Returns `true` when

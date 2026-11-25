@@ -77,7 +77,10 @@ pub async fn page_handler(State(st): State<Shared>) -> Html<String> {
     }
     if let Some(l) = link(FileKind::App, rdesk_proto::release::IOS, "rdesk.ipa") {
         body.push_str(&format!(
-            "<h2>iPhone</h2><p>{l}: not on the App Store. Install it from a computer with              <a href=\"https://sideloadly.io\">Sideloadly</a> or <a href=\"https://altstore.io\">AltStore</a>,              which sign it with your Apple ID (a free one must reinstall every 7 days; a paid developer              account lasts a year). Then sign in to <b>{server}</b>.</p>"
+            "<h2>iPhone</h2><p>{l}: not on the App Store. Install it from a computer with \
+             <a href=\"https://sideloadly.io\">Sideloadly</a> or <a href=\"https://altstore.io\">AltStore</a>, \
+             which sign it with your Apple ID (a free one must reinstall every 7 days; a paid developer \
+             account lasts a year). Then sign in to <b>{server}</b>.</p>"
         ));
     }
     if let Some(l) = link(FileKind::App, "macos-aarch64", "rdesk.app (Apple Silicon)") {

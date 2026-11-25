@@ -1,7 +1,11 @@
 //! One authenticated client session: wires the QUIC streams to capture,
 //! input, clipboard and files.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use rdesk_common::auth::Authenticated;
@@ -14,6 +18,7 @@ use rdesk_proto::{
     ClientMsg, EXT_REV, ExtClient, ExtHost, Feature, FrameAck, HostMsg, InputEvent, MAX_CONTROL_MSG, MAX_SMALL_MSG,
     MonitorInfo, StreamOpen, TermClient, expect_msg, read_msg, write_msg,
 };
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
@@ -33,6 +38,67 @@ pub struct Shared {
     pub reporter: crate::control::Reporter,
 }
 
+/// How a session ended: whether (and when) to lock the computer afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// The client left (Disconnect, its window closed), or the host ended it for inactivity.
+    Left,
+    /// The link dropped: the client may be back in a moment.
+    Lost,
+    /// Ended here: replaced by a newer session, from the computer, the host stopping.
+    Here,
+}
+
+/// What [`run`] tells the server when the session is over.
+#[derive(Debug, Clone, Copy)]
+pub struct Ended {
+    pub how: End,
+    /// Lock the computer (the session asked for it, or host.toml's `lock_on_end`).
+    pub lock: bool,
+}
+
+/// When something last came from the client (keys, mouse, files, terminal, tunnels…), for
+/// ending sessions left idle.
+#[derive(Clone)]
+struct Activity {
+    start: Instant,
+    last_ms: Arc<AtomicU64>,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self { start: Instant::now(), last_ms: Arc::new(AtomicU64::new(0)) }
+    }
+
+    fn touch(&self) {
+        self.last_ms.store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn idle(&self) -> Duration {
+        self.start.elapsed().saturating_sub(Duration::from_millis(self.last_ms.load(Ordering::Relaxed)))
+    }
+}
+
+/// A stream from the client whose data counts as activity.
+struct Touching<R> {
+    inner: R,
+    activity: Activity,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Touching<R> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.activity.touch();
+        }
+        r
+    }
+}
+
+/// How long before ending an idle session it is told.
+const IDLE_WARNING: Duration = Duration::from_secs(60);
+
 pub fn pick_initial(monitors: &[MonitorDesc]) -> Option<&MonitorDesc> {
     monitors.iter().find(|m| m.info.primary).or_else(|| monitors.first())
 }
@@ -48,13 +114,22 @@ pub async fn run(
     auth: Authenticated,
     shared: Arc<Shared>,
     monitors: Vec<MonitorDesc>,
-) -> Result<()> {
+) -> Result<Ended> {
     let peer = transport::describe_peer(&conn);
     let access = auth.access;
-    // Port tunnels need full control: everything the login was given, which on a computer
-    // with no screen now is all but the screen, keyboard and mouse (a terminal reaches as far).
+    let allow = shared.cfg.allow;
+    // What the login was given (the session's access is that, less what this computer
+    // allows and, on a computer with no screen now, the screen, keyboard and mouse).
     let granted = auth.user.as_ref().map_or(rdesk_proto::Access::FULL, |u| u.access);
-    let tunnels = granted == rdesk_proto::Access::FULL && access.files && access.terminal;
+    // Full control of the computer: restarting it, the black screen, a phone's buttons.
+    let control = granted == rdesk_proto::Access::FULL && access.input;
+    // Port tunnels need full control too (they reach no further than a terminal), with or
+    // without a screen.
+    let tunnels = granted == rdesk_proto::Access::FULL && allow.tunnel;
+    let activity = Activity::new();
+    // Lock the computer when it ends: this computer's setting, or the client's wish.
+    let lock_on_end = Arc::new(AtomicBool::new(shared.cfg.lock_on_end && access.screen && crate::lock::supported()));
+    let ended_idle = Arc::new(AtomicBool::new(false));
     let files_as_user = shared.files_as_user;
     let reporter = shared.reporter.clone();
     let who = match &auth.user {
@@ -142,11 +217,15 @@ pub async fn run(
         let capturer = shared.capturer.clone();
         let settings_tx = settings_tx.clone();
         let clipboard = clipboard.clone();
+        let activity = activity.clone();
         tasks.spawn(async move {
             loop {
                 let Some(msg) = read_msg::<_, ClientMsg>(&mut ctrl_r, MAX_CONTROL_MSG).await? else {
                     return Ok("control closed");
                 };
+                if !matches!(msg, ClientMsg::Ping { .. }) {
+                    activity.touch();
+                }
                 match msg {
                     ClientMsg::Ping { t_us } => {
                         let _ = out.send(HostMsg::Pong { t_us });
@@ -228,6 +307,7 @@ pub async fn run(
         let injector = injector.clone();
         let acks_opened = acks_opened.clone();
         let video_caps = video_caps.clone();
+        let activity = activity.clone();
         tasks.spawn(async move {
             loop {
                 let mut s = match conn.accept_uni().await {
@@ -238,11 +318,13 @@ pub async fn run(
                 let ack_tx = ack_tx.clone();
                 let acks_opened = acks_opened.clone();
                 let video_caps = video_caps.clone();
+                let activity = activity.clone();
                 tokio::spawn(async move {
                     let r: Result<()> = async {
                         match expect_msg::<_, StreamOpen>(&mut s, MAX_SMALL_MSG).await? {
                             StreamOpen::Input => {
                                 while let Some(ev) = read_msg::<_, InputEvent>(&mut s, MAX_SMALL_MSG).await? {
+                                    activity.touch();
                                     // View-only sessions: everything is read and dropped.
                                     if access.input {
                                         injector.event(ev);
@@ -288,7 +370,7 @@ pub async fn run(
                 "this computer does not allow a terminal as administrator",
                 "este computador não permite um terminal como administrador"
             ))
-        } else if access != rdesk_proto::Access::FULL {
+        } else if granted != rdesk_proto::Access::FULL || !access.terminal || !access.input {
             Some(t!(
                 "a terminal as administrator needs full control",
                 "um terminal como administrador precisa de controle total"
@@ -296,12 +378,17 @@ pub async fn run(
         } else {
             None
         };
+        let (activity, lock_on_end) = (activity.clone(), lock_on_end.clone());
         tasks.spawn(async move {
             loop {
-                let (mut w, mut r) = match conn.accept_bi().await {
+                let (mut w, r) = match conn.accept_bi().await {
                     Ok(s) => s,
                     Err(_) => return Ok("bi acceptor"),
                 };
+                // Files, terminals and tunnels going through count as activity.
+                activity.touch();
+                let mut r = Touching { inner: r, activity: activity.clone() };
+                let lock_on_end = lock_on_end.clone();
                 let (inbox, chosen_inbox) = (inbox.clone(), chosen_inbox.clone());
                 let (reporter, who) = (reporter.clone(), who.clone());
                 let (injector, settings_tx) = (injector.clone(), settings_tx.clone());
@@ -346,7 +433,7 @@ pub async fn run(
                                 reporter.terminal(-1, admin);
                                 r2
                             }
-                            StreamOpen::Audio => serve_audio(&mut r, &mut w, access.screen).await,
+                            StreamOpen::Audio => serve_audio(&mut r, &mut w, access.screen && allow.audio).await,
                             StreamOpen::Tunnel => {
                                 crate::tunnel::serve(&mut r, &mut w, tunnels, |to| {
                                     reporter.event(
@@ -366,9 +453,11 @@ pub async fn run(
                                     capturer,
                                     clipboard,
                                     clip_images,
-                                    full: access == rdesk_proto::Access::FULL,
+                                    control,
+                                    allow,
                                     tunnels,
                                     who: who.clone(),
+                                    lock_on_end,
                                 };
                                 serve_extensions(&mut r, &mut w, ext).await
                             }
@@ -392,8 +481,11 @@ pub async fn run(
         let conn = conn.clone();
         let capturer = shared.capturer.clone();
         let stats = stats.clone();
+        let hide_wallpaper = shared.cfg.hide_wallpaper;
         tasks.spawn(async move {
             acks_opened.notified().await;
+            // No wallpaper while the picture goes (back when this task ends with the session).
+            let _wallpaper = hide_wallpaper.then(crate::wallpaper::Hidden::start);
             let caps = *video_caps.lock().unwrap();
             let opts = video::VideoOpts { caps, report: Some(report_tx) };
             video::run(conn, capturer, settings_rx, ack_rx, stats, opts).await?;
@@ -425,6 +517,38 @@ pub async fn run(
         });
     }
 
+    // Ending the session after a while with nothing from it (a minute's warning first).
+    if shared.cfg.idle_minutes > 0 {
+        let limit = Duration::from_secs(u64::from(shared.cfg.idle_minutes) * 60);
+        let (conn, out, activity, ended_idle) = (conn.clone(), out_tx.clone(), activity.clone(), ended_idle.clone());
+        let minutes = shared.cfg.idle_minutes;
+        tasks.spawn(async move {
+            let mut warned = false;
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let idle = activity.idle();
+                if idle >= limit {
+                    tracing::info!("no activity for {minutes} min: ending the session");
+                    ended_idle.store(true, Ordering::Release);
+                    conn.close(transport::close::KICKED, IDLE_REASON);
+                    return Ok("idle");
+                }
+                if idle + IDLE_WARNING >= limit {
+                    if !warned {
+                        warned = true;
+                        let text = t!(
+                            "Nothing has come from you for a while: this session ends in a minute unless you use it.",
+                            "Nada veio de você há um tempo: esta sessão termina em um minuto se você não usá-la."
+                        );
+                        let _ = out.send(HostMsg::Notice { text: text.into() });
+                    }
+                } else {
+                    warned = false;
+                }
+            }
+        });
+    }
+
     // Tell the client what it can choose from.
     if access.screen {
         let list = monitors.lock().await;
@@ -444,16 +568,38 @@ pub async fn run(
     tasks.abort_all();
     injector.event(InputEvent::ReleaseAll);
     tracing::info!("session {} ended ({reason})", hex(&auth.session_id));
-    Ok(())
+    // The client's own close may come just after its streams end.
+    let close = match conn.close_reason() {
+        Some(r) => Some(r),
+        None => tokio::time::timeout(Duration::from_secs(2), conn.closed()).await.ok(),
+    };
+    let how = if ended_idle.load(Ordering::Acquire) {
+        End::Left
+    } else {
+        match close {
+            Some(transport::ConnectionError::ApplicationClosed(_)) => End::Left,
+            Some(transport::ConnectionError::LocallyClosed) => End::Here,
+            _ => End::Lost,
+        }
+    };
+    Ok(Ended { how, lock: lock_on_end.load(Ordering::Acquire) })
 }
+
+/// The close reason of a session ended for inactivity (with [`transport::close::KICKED`]: the
+/// client does not reconnect, and says why).
+pub const IDLE_REASON: &[u8] = b"idle";
 
 /// How often the pointer is looked at while the client follows it.
 const POINTER_EVERY: std::time::Duration = std::time::Duration::from_millis(33);
 
 /// The computer's sound ([`StreamOpen::Audio`]), for sessions that see the screen, until the
 /// client closes the stream.
-async fn serve_audio(r: &mut transport::RecvStream, w: &mut transport::SendStream, screen: bool) -> Result<()> {
+async fn serve_audio<R>(r: &mut R, w: &mut transport::SendStream, screen: bool) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+{
     use rdesk_proto::AudioHost;
+    use tokio::io::AsyncReadExt as _;
     if !screen {
         let why = t!("this session may not hear the computer", "esta sessão não pode ouvir o computador");
         write_msg(w, &AudioHost::Error(why.into())).await?;
@@ -476,7 +622,7 @@ async fn serve_audio(r: &mut transport::RecvStream, w: &mut transport::SendStrea
                 None => return Ok(()),
             },
             // The client closed its side: no more sound.
-            n = r.read(&mut buf) => if !matches!(n, Ok(Some(_))) { return Ok(()) },
+            n = r.read(&mut buf) => if !matches!(n, Ok(n) if n > 0) { return Ok(()) },
         }
     }
 }
@@ -502,21 +648,42 @@ struct ExtCtx<'a> {
     /// takes them.
     clipboard: Option<Arc<ClipboardSync>>,
     clip_images: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>>,
-    /// Full control (restart, black screen, blocking the local keyboard).
-    full: bool,
+    /// Full control (restart, black screen, blocking the local keyboard, a phone's buttons).
+    control: bool,
+    /// What this computer allows sessions at all (host.toml's `[allow]`).
+    allow: rdesk_common::config::AllowConfig,
     /// Port tunnels (full control, with or without a screen).
     tunnels: bool,
     /// Who is connected (for the restart's reason).
     who: String,
+    /// Lock the computer when the session ends ([`ExtClient::LockOnEnd`] sets it).
+    lock_on_end: Arc<AtomicBool>,
 }
 
 /// The extensions stream ([`StreamOpen::Extensions`]): the picture size limit, the pointer
 /// (its position for clients that draw their own, its image for those that show it), the
 /// second frame format and automatic quality.
-async fn serve_extensions(r: &mut transport::RecvStream, w: &mut transport::SendStream, ctx: ExtCtx<'_>) -> Result<()> {
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-    let ExtCtx { settings, injector, screen, input, mut report, capturer, clipboard, clip_images, full, tunnels, who } =
-        ctx;
+async fn serve_extensions<R>(r: &mut R, w: &mut transport::SendStream, ctx: ExtCtx<'_>) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    use std::sync::atomic::AtomicU8;
+    let ExtCtx {
+        settings,
+        injector,
+        screen,
+        input,
+        mut report,
+        capturer,
+        clipboard,
+        clip_images,
+        control,
+        allow,
+        tunnels,
+        who,
+        lock_on_end,
+    } = ctx;
+    let can_lock = input && screen && crate::lock::supported();
     let (mut privacy_on, mut blocked) = (false, false);
     let ExtClient::Hello { rev } = expect_msg::<_, ExtClient>(r, MAX_SMALL_MSG).await? else {
         return Err(anyhow!("extensions stream must start with Hello"));
@@ -530,7 +697,7 @@ async fn serve_extensions(r: &mut transport::RecvStream, w: &mut transport::Send
         if crate::cursor::supported() {
             features.push(Feature::CursorShape);
         }
-        if crate::audio::supported() {
+        if allow.audio && crate::audio::supported() {
             features.push(Feature::Audio);
         }
     }
@@ -540,13 +707,14 @@ async fn serve_extensions(r: &mut transport::RecvStream, w: &mut transport::Send
     if rev >= 2 && tunnels {
         features.push(Feature::Tunnel);
     }
-    // Restarting, the black screen, blocking the local keyboard: full control only.
-    if rev >= 2 && full {
-        if crate::restart::supported() {
+    // Restarting, the black screen, blocking the local keyboard: full control only, and
+    // what this computer allows.
+    if rev >= 2 && control {
+        if allow.restart && crate::restart::supported() {
             features.push(Feature::Power);
         }
         #[cfg(windows)]
-        if crate::elevation::is_elevated() {
+        if allow.privacy && crate::elevation::is_elevated() {
             features.push(Feature::BlockInput);
             if crate::win::privacy::supported() {
                 features.push(Feature::Privacy);
@@ -554,7 +722,7 @@ async fn serve_extensions(r: &mut transport::RecvStream, w: &mut transport::Send
         }
     }
     // A phone's system buttons, and typing as text where the host has no keyboard layout.
-    if rev >= 3 && full && screen {
+    if rev >= 3 && control && screen {
         let caps = crate::input::caps();
         if caps.nav {
             features.push(Feature::Nav);
@@ -569,6 +737,10 @@ async fn serve_extensions(r: &mut transport::RecvStream, w: &mut transport::Send
     // Caps Lock and Num Lock as the client's keyboard has them.
     if rev >= 4 && input && crate::input::locks_supported() {
         features.push(Feature::LockKeys);
+    }
+    // Locking the computer, now or when the session ends.
+    if rev >= 5 && can_lock {
+        features.push(Feature::Lock);
     }
     write_msg(w, &ExtHost::Hello { rev: rev.min(EXT_REV), features }).await?;
 
@@ -672,7 +844,7 @@ async fn serve_extensions(r: &mut transport::RecvStream, w: &mut transport::Send
                         c.set_image(png);
                     }
                 }
-                ExtClient::Power(action) if full => {
+                ExtClient::Power(action) if control && allow.restart => {
                     let safe = action == rdesk_proto::PowerAction::RestartSafeMode;
                     let who = who.clone();
                     let r = tokio::task::spawn_blocking(move || crate::restart::restart(safe, &who)).await?;
@@ -690,7 +862,7 @@ async fn serve_extensions(r: &mut transport::RecvStream, w: &mut transport::Send
                     };
                     let _ = notices.send(ExtHost::Notice(text)).await;
                 }
-                ExtClient::Privacy { on } if full => {
+                ExtClient::Privacy { on } if control && allow.privacy => {
                     #[cfg(windows)]
                     let r = tokio::task::spawn_blocking(move || crate::win::privacy::set(on)).await?;
                     #[cfg(not(windows))]
@@ -703,10 +875,17 @@ async fn serve_extensions(r: &mut transport::RecvStream, w: &mut transport::Send
                         }
                     }
                 }
-                ExtClient::Nav(action) if full => injector_local.send(InputCmd::Nav(action)),
-                ExtClient::Touch(points) if full => injector_local.send(InputCmd::Touch(points)),
+                ExtClient::Nav(action) if control => injector_local.send(InputCmd::Nav(action)),
+                ExtClient::Touch(points) if control => injector_local.send(InputCmd::Touch(points)),
                 ExtClient::Locks { caps, num } if input => injector_local.send(InputCmd::Locks { caps, num }),
-                ExtClient::BlockInput { on } if full => {
+                ExtClient::Lock if can_lock => {
+                    if let Err(e) = tokio::task::spawn_blocking(crate::lock::lock).await? {
+                        let text = tf!("Could not lock it: {e:#}", "Não foi possível bloqueá-lo: {e:#}");
+                        let _ = notices.send(ExtHost::Notice(text)).await;
+                    }
+                }
+                ExtClient::LockOnEnd { on } if can_lock => lock_on_end.store(on, Ordering::Release),
+                ExtClient::BlockInput { on } if control && allow.privacy => {
                     let (rtx, rrx) = tokio::sync::oneshot::channel();
                     injector_local.send(InputCmd::BlockLocal(on, rtx));
                     match rrx.await.unwrap_or_else(|_| Err(anyhow!("input thread gone"))) {

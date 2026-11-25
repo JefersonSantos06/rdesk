@@ -257,6 +257,30 @@ pub async fn diagnose() -> Vec<CheckLine> {
         Ok(d) => out.push(line(t!("Host folder", "Pasta do host"), d.display().to_string(), true)),
         Err(e) => out.push(line(t!("Host folder", "Pasta do host"), format!("{e:#}"), false)),
     }
+    // The Windows service's folder opens only to administrators: without that, everything
+    // below would look missing.
+    let locked = config::host_dir()
+        .is_ok_and(|d| std::fs::read_dir(d).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied));
+    if locked {
+        out.push(line(
+            t!("Host files", "Arquivos do host"),
+            t!(
+                "only administrators can read them (the Windows service keeps them): run this as administrator, \
+                 or `rdesk service status` for the running host",
+                "só administradores podem lê-los (o serviço do Windows os guarda): rode isto como administrador, \
+                 ou `rdesk service status` para o host em execução"
+            ),
+            true,
+        ));
+    } else {
+        host_files(&mut out).await;
+    }
+    screens(&mut out).await;
+    out
+}
+
+/// The identity, logins, registration and relay.
+async fn host_files(out: &mut Vec<CheckLine>) {
     match HostIdentity::load() {
         Ok(id) => out.push(line(t!("Host ID", "ID do host"), config::format_host_id(&id.fingerprint()), true)),
         Err(_) => out.push(line(
@@ -307,6 +331,10 @@ pub async fn diagnose() -> Vec<CheckLine> {
         }
         Err(e) => out.push(line("Relay", format!("{e:#}"), false)),
     }
+}
+
+/// The screens, and whether input reaches administrator windows.
+async fn screens(out: &mut Vec<CheckLine>) {
     let cap = crate::capture::Capturer::spawn(false);
     match cap.monitors().await {
         // A server without a screen says so below, as it should be.
@@ -390,7 +418,8 @@ pub async fn diagnose() -> Vec<CheckLine> {
             true,
         ));
     }
-    if cfg!(windows) {
+    // The service's host runs as SYSTEM: this process's rights say nothing about it.
+    if cfg!(windows) && !config::service_mode() {
         let admin = crate::elevation::is_elevated();
         out.push(line(
             t!("Administrator", "Administrador"),
@@ -405,7 +434,6 @@ pub async fn diagnose() -> Vec<CheckLine> {
             admin,
         ));
     }
-    out
 }
 
 #[cfg(test)]

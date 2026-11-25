@@ -19,6 +19,7 @@ use egui::{
 };
 use egui_wgpu::winit::Painter;
 use egui_winit::winit;
+use rdesk_common::config::{ClientConfig, QualityPref, SessionPrefs, ViewMode};
 use rdesk_common::i18n::access_label;
 use rdesk_common::{t, tf};
 use rdesk_proto::{DirEntry, Feature, HostInfo, InputEvent, Key, MonitorInfo, MouseButton, NavAction};
@@ -37,6 +38,10 @@ use crate::ui::{self, Tone, icons, size, space};
 const OFFLINE_GRACE: Duration = Duration::from_millis(1500);
 /// After this long, say the computer may be off.
 const OFFLINE_LONG: Duration = Duration::from_secs(20);
+/// In original size, how close to the picture's edge the mouse scrolls it.
+const PAN_EDGE: f32 = 48.0;
+/// … and how fast, at the very edge (points per second).
+const PAN_SPEED: f32 = 1400.0;
 /// How often the lock keys here are looked at while the window has the keyboard.
 const LOCKS_EVERY: Duration = Duration::from_millis(150);
 /// The side panel's width: what it starts with and how narrow it can be dragged. It can be
@@ -88,6 +93,14 @@ pub fn run(opts: ViewerOpts) -> Result<()> {
     let name = opts.connect.name.clone();
     let video = opts.connect.video;
     let mut connect = opts.connect;
+    // How this computer's window was left (or the defaults from Settings).
+    let host_id = rdesk_common::config::format_host_id(&connect.id);
+    let prefs = rdesk_common::config::load_toml::<ClientConfig>(rdesk_common::config::CLIENT_CONFIG)
+        .unwrap_or_default()
+        .session_for(&host_id);
+    connect.extensions.auto_quality = prefs.quality == QualityPref::Auto;
+    connect.extensions.audio = prefs.sound;
+    connect.extensions.lock_on_end = prefs.lock_on_end;
     // The window plays the computer's sound.
     let player = Arc::new(crate::audio::Player::default());
     connect.audio = Some(player.sink());
@@ -99,6 +112,8 @@ pub fn run(opts: ViewerOpts) -> Result<()> {
     app.video = video;
     app.terminal_on_connect = opts.open_terminal;
     app.account = opts.account;
+    app.host_id = host_id;
+    app.start_with(prefs);
     if opts.open_files {
         app.open_panel(Tab::Files);
         app.list(app.remote_path.clone());
@@ -286,8 +301,19 @@ struct App {
     access: rdesk_proto::Access,
     /// The remote screen is wanted (a terminal opens without it until "Show screen").
     video: bool,
-    /// Where the remote image is drawn, in egui points.
+    /// Where the remote image is drawn, in egui points, and the part of the window that shows
+    /// it (in original size the picture may be larger than that).
     image_rect: Option<egui::Rect>,
+    picture_clip: Option<egui::Rect>,
+    /// The picture scaled to the window, or at its own size.
+    view: ViewMode,
+    /// In original size: how far the picture is scrolled (points from its top-left corner).
+    pan: Vec2,
+    pan_at: Option<Instant>,
+    /// Lock the computer when the session ends.
+    lock_on_end: bool,
+    /// The host ID, under which this window's choices are remembered.
+    host_id: String,
     pending_move: Option<(u16, u16)>,
     pointer_inside: bool,
     /// Mouse buttons pressed on the picture. A button's release goes where its press went,
@@ -391,6 +417,12 @@ impl App {
             access: rdesk_proto::Access::FULL,
             video: true,
             image_rect: None,
+            picture_clip: None,
+            view: ViewMode::Fit,
+            pan: Vec2::ZERO,
+            pan_at: None,
+            lock_on_end: false,
+            host_id: String::new(),
             pending_move: None,
             pointer_inside: false,
             remote_buttons: Vec::new(),
@@ -680,7 +712,7 @@ impl App {
         let r = self.image_rect?;
         let ppp = g.window.scale_factor() as f32;
         let (x, y) = (px as f32 / ppp, py as f32 / ppp);
-        if !r.contains(egui::pos2(x, y)) {
+        if !r.contains(egui::pos2(x, y)) || self.picture_clip.is_some_and(|c| !c.contains(egui::pos2(x, y))) {
             return None;
         }
         let nx = ((x - r.min.x) / r.width()).clamp(0.0, 1.0);
@@ -845,28 +877,142 @@ impl App {
         self.toasts.show(&ctx);
     }
 
-    /// The remote screen, aspect-fit in `area` (dimmed while the connection is down).
+    /// The remote screen in `area`: aspect-fit, or at its own size and scrolled by bringing
+    /// the mouse to an edge (dimmed while the connection is down).
     fn draw_picture(&mut self, ui: &egui::Ui, area: egui::Rect) {
         self.image_rect = None;
+        self.picture_clip = None;
         let Some(t) = &self.tex else { return };
-        let [tw, th] = t.size();
-        let scale = (area.width() / tw as f32).min(area.height() / th as f32);
-        if scale <= 0.0 {
-            return;
-        }
-        let rect = egui::Rect::from_center_size(area.center(), egui::vec2(tw as f32 * scale, th as f32 * scale));
-        let painter = ui.painter();
-        painter.image(
-            t.id(),
-            rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        let ([tw, th], tex) = (t.size(), t.id());
+        let rect = match self.view {
+            ViewMode::Fit => {
+                let scale = (area.width() / tw as f32).min(area.height() / th as f32);
+                if scale <= 0.0 {
+                    return;
+                }
+                self.pan_at = None;
+                egui::Rect::from_center_size(area.center(), egui::vec2(tw as f32 * scale, th as f32 * scale))
+            }
+            ViewMode::Original => {
+                // The monitor's own pixels (the picture may come smaller, scaled for the link).
+                let (pw, ph) = self
+                    .monitors
+                    .iter()
+                    .find(|m| m.id == self.active)
+                    .map_or((tw as f32, th as f32), |m| (m.width as f32, m.height as f32));
+                let size = egui::vec2(pw, ph) / ui.ctx().pixels_per_point();
+                self.pan_step(ui, area, size);
+                let min = egui::pos2(
+                    if size.x <= area.width() { area.center().x - size.x / 2.0 } else { area.min.x - self.pan.x },
+                    if size.y <= area.height() { area.center().y - size.y / 2.0 } else { area.min.y - self.pan.y },
+                );
+                egui::Rect::from_min_size(min, size)
+            }
+        };
+        let painter = ui.painter_at(area);
+        painter.image(tex, rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         // The picture is stale while the connection is down: dim it.
         if self.offline_shown() || self.fatal.is_some() {
             painter.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
         }
+        if self.view == ViewMode::Original {
+            draw_scroll_marks(&painter, area, rect);
+        }
         self.image_rect = Some(rect);
+        self.picture_clip = Some(area);
+    }
+
+    /// In original size: scroll toward an edge the mouse is near (faster the nearer), and
+    /// keep the scroll within the picture. The pointer over there moves with the picture.
+    fn pan_step(&mut self, ui: &egui::Ui, area: egui::Rect, size: Vec2) {
+        let max = (size - area.size()).max(Vec2::ZERO);
+        let now = Instant::now();
+        let dt = self.pan_at.map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.05));
+        self.pan_at = Some(now);
+        let hover = ui.ctx().input(|i| i.pointer.hover_pos()).filter(|p| area.contains(*p));
+        let mut moved = false;
+        if let Some(p) = hover
+            && self.pointer_inside
+            && dt > 0.0
+        {
+            let push = |near_min: f32, near_max: f32| -> f32 {
+                if near_min < PAN_EDGE {
+                    -(1.0 - near_min / PAN_EDGE)
+                } else if near_max < PAN_EDGE {
+                    1.0 - near_max / PAN_EDGE
+                } else {
+                    0.0
+                }
+            };
+            let dir = egui::vec2(push(p.x - area.min.x, area.max.x - p.x), push(p.y - area.min.y, area.max.y - p.y));
+            let before = self.pan;
+            self.pan += dir * PAN_SPEED * dt;
+            self.pan = self.pan.clamp(Vec2::ZERO, max);
+            moved = self.pan != before;
+        }
+        self.pan = self.pan.clamp(Vec2::ZERO, max);
+        if hover.is_some() && max != Vec2::ZERO && self.pointer_inside {
+            // Keep looking at the edges while the mouse is over the picture.
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+        if moved && let Some(p) = hover {
+            let min = area.min - self.pan;
+            let n = ((p - min) / size).clamp(Vec2::ZERO, Vec2::splat(1.0));
+            self.pending_move = Some(((n.x * 65535.0).round() as u16, (n.y * 65535.0).round() as u16));
+        }
+    }
+
+    /// This window starts as `prefs` says (how it was left for this computer, or the
+    /// defaults from Settings).
+    fn start_with(&mut self, prefs: SessionPrefs) {
+        let (fps, quality) = match prefs.quality {
+            QualityPref::Auto => Preset::Auto.values(),
+            QualityPref::Speed => Preset::Speed.values(),
+            QualityPref::Quality => Preset::Quality.values(),
+            QualityPref::Custom => (prefs.fps.clamp(5, 60), prefs.jpeg_quality.clamp(30, 95)),
+        };
+        (self.fps, self.quality) = (fps, quality);
+        self.auto = prefs.quality == QualityPref::Auto;
+        if !self.auto {
+            self.apply_quality();
+        }
+        self.sound = prefs.sound;
+        self.view = prefs.view;
+        self.lock_on_end = prefs.lock_on_end;
+    }
+
+    /// How this window is now, to start the same way next time.
+    fn prefs(&self) -> SessionPrefs {
+        let quality = if self.auto {
+            QualityPref::Auto
+        } else if Preset::Speed.values() == (self.fps, self.quality) {
+            QualityPref::Speed
+        } else if Preset::Quality.values() == (self.fps, self.quality) {
+            QualityPref::Quality
+        } else {
+            QualityPref::Custom
+        };
+        SessionPrefs {
+            quality,
+            fps: self.fps,
+            jpeg_quality: self.quality,
+            sound: self.sound,
+            view: self.view,
+            lock_on_end: self.lock_on_end,
+        }
+    }
+
+    /// Remember this computer's choices (quality, sound, size, locking) for its next window.
+    fn remember(&self) {
+        if self.host_id.is_empty() {
+            return;
+        }
+        let (id, prefs) = (self.host_id.clone(), self.prefs());
+        std::thread::spawn(move || {
+            if let Err(e) = ClientConfig::remember_session(&id, prefs) {
+                tracing::warn!("remembering this window's settings: {e:#}");
+            }
+        });
     }
 
     /// The word next to the host name: latency when connected, else where it stands.
@@ -1133,6 +1279,32 @@ impl App {
     fn quality_menu(&mut self, ui: &mut egui::Ui) {
         ui.set_min_width(300.0);
         ui.set_max_width(340.0);
+        ui.label(t!("Size", "Tamanho"));
+        ui.horizontal_wrapped(|ui| {
+            for (mode, label, hint) in [
+                (
+                    ViewMode::Fit,
+                    t!("Fit the window", "Caber na janela"),
+                    t!("The whole screen, scaled to the window.", "A tela inteira, ajustada à janela."),
+                ),
+                (
+                    ViewMode::Original,
+                    t!("Original size", "Tamanho original"),
+                    t!(
+                        "One pixel there is one here: bring the mouse to an edge to scroll.",
+                        "Um pixel de lá é um daqui: leve o mouse a uma borda para rolar."
+                    ),
+                ),
+            ] {
+                if ui::chip(ui, self.view == mode, label).on_hover_text(hint).clicked() && self.view != mode {
+                    self.view = mode;
+                    self.pan = Vec2::ZERO;
+                    self.remember();
+                }
+            }
+        });
+        ui.separator();
+        ui.label(t!("Quality", "Qualidade"));
         let current = if self.auto {
             Some(Preset::Auto)
         } else {
@@ -1146,6 +1318,7 @@ impl App {
                     (self.fps, self.quality) = preset.values();
                     self.set_auto(preset == Preset::Auto);
                     self.apply_quality();
+                    self.remember();
                 }
             }
         });
@@ -1171,12 +1344,14 @@ impl App {
         if r.drag_stopped() || (r.changed() && !r.dragged()) {
             self.set_auto(false);
             self.apply_quality();
+            self.remember();
         }
         ui.label(t!("Picture quality", "Qualidade da imagem"));
         let r = ui.add(egui::Slider::new(&mut self.quality, 30..=95));
         if r.drag_stopped() || (r.changed() && !r.dragged()) {
             self.set_auto(false);
             self.apply_quality();
+            self.remember();
         }
         ui::caption(ui, t!("Changes apply right away.", "As mudanças valem na hora."));
     }
@@ -1199,6 +1374,7 @@ impl App {
             if ui.checkbox(&mut on, label).changed() {
                 self.sound = on;
                 self.send(Cmd::Audio(on));
+                self.remember();
             }
         } else if self.host_is_windows() {
             ui::caption(
@@ -1231,6 +1407,29 @@ impl App {
                     self.send(Cmd::Ext(rdesk_proto::ExtClient::Nav(action)));
                     ui.close();
                 }
+            }
+        }
+        if has(Feature::Lock) {
+            ui.separator();
+            if ui
+                .button(ui::with_icon(icons::LOCK, t!("Lock the computer now", "Bloquear o computador agora")))
+                .clicked()
+            {
+                self.send(Cmd::Ext(rdesk_proto::ExtClient::Lock));
+                ui.close();
+            }
+            let mut on = self.lock_on_end;
+            let r = ui.checkbox(&mut on, t!("Lock it when the session ends", "Bloqueá-lo quando a sessão terminar"));
+            let r = r.on_hover_text(t!(
+                "When you disconnect or close this window (and if the connection drops and does not come back \
+                 within 30 s). Remembered for this computer.",
+                "Quando você desconectar ou fechar esta janela (e se a conexão cair e não voltar em 30 s). \
+                 Lembrado para este computador."
+            ));
+            if r.changed() {
+                self.lock_on_end = on;
+                self.send(Cmd::Ext(rdesk_proto::ExtClient::LockOnEnd { on }));
+                self.remember();
             }
         }
         // Each part when the host offers it: a Linux or Mac computer has the tunnel alone.
@@ -2671,6 +2870,30 @@ fn route_button(held: &mut Vec<MouseButton>, b: MouseButton, down: bool, on_pict
     }
 }
 
+/// Thin bars along the bottom and right of `area` showing which part of `picture` is in view
+/// (original size, when it is larger than the window).
+fn draw_scroll_marks(painter: &egui::Painter, area: egui::Rect, picture: egui::Rect) {
+    // Gray shows on light and dark pictures alike.
+    let color = Color32::from_rgba_unmultiplied(128, 128, 128, 210);
+    const THICK: f32 = 4.0;
+    if picture.width() > area.width() + 0.5 {
+        let from = (area.min.x - picture.min.x) / picture.width();
+        let len = area.width() / picture.width();
+        let x0 = area.min.x + from * area.width();
+        let r =
+            egui::Rect::from_min_size(egui::pos2(x0, area.max.y - THICK - 2.0), egui::vec2(len * area.width(), THICK));
+        painter.rect_filled(r, CornerRadius::same(2), color);
+    }
+    if picture.height() > area.height() + 0.5 {
+        let from = (area.min.y - picture.min.y) / picture.height();
+        let len = area.height() / picture.height();
+        let y0 = area.min.y + from * area.height();
+        let r =
+            egui::Rect::from_min_size(egui::pos2(area.max.x - THICK - 2.0, y0), egui::vec2(THICK, len * area.height()));
+        painter.rect_filled(r, CornerRadius::same(2), color);
+    }
+}
+
 fn route_label(route: &str) -> String {
     match route {
         "" => String::new(),
@@ -3129,6 +3352,26 @@ pub(crate) fn gallery() -> Vec<crate::app::gallery::Screen> {
         s("session-menu-keys", || {
             let mut a = App::sample();
             a.sample.menu = Some(Tool::Keys);
+            a
+        }),
+        s("session-menu-session", || {
+            let mut a = App::sample();
+            a.features = vec![
+                Feature::Audio,
+                Feature::Lock,
+                Feature::Privacy,
+                Feature::BlockInput,
+                Feature::Tunnel,
+                Feature::Power,
+            ];
+            a.lock_on_end = true;
+            a.sample.menu = Some(Tool::Session);
+            a
+        }),
+        s("session-original-size", || {
+            let mut a = App::sample();
+            a.view = ViewMode::Original;
+            a.pan = Vec2::new(400.0, 300.0);
             a
         }),
         s("session-files", || App::sample().with_files()),

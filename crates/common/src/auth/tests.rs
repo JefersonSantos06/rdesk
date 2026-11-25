@@ -30,6 +30,7 @@ fn host_cfg(keys: &[&PrivateKey], password: Option<&str>) -> HostAuthConfig {
         require_local: false,
         direct: false,
         screenless: false,
+        ceiling: rdesk_proto::Access::FULL,
     }
 }
 

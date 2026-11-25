@@ -1654,8 +1654,10 @@ impl HostPage {
                         ui,
                         t!("Ask before each session", "Pedir permissão antes de cada sessão"),
                         Some(t!(
-                            "Whoever is at this computer allows or denies each connection. Not asked when it is                              locked or nobody is signed in, nor for a reconnect.",
-                            "Quem estiver neste computador permite ou recusa cada conexão. Não pergunta com ele                              bloqueado ou sem ninguém conectado, nem numa reconexão."
+                            "Whoever is at this computer allows or denies each connection. Not asked when it is \
+                             locked or nobody is signed in, nor for a reconnect.",
+                            "Quem estiver neste computador permite ou recusa cada conexão. Não pergunta com ele \
+                             bloqueado ou sem ninguém conectado, nem numa reconexão."
                         )),
                     );
                 },
@@ -1687,6 +1689,99 @@ impl HostPage {
                     },
                 );
             }
+        });
+        ui.add_space(space::M);
+
+        // What sessions may do here, whoever they are.
+        ui::card(ui, |ui| {
+            title_detail(
+                ui,
+                t!("What sessions may do here", "O que as sessões podem fazer aqui"),
+                Some(t!(
+                    "For everyone, whatever the server lets each person do. Seeing the screen is always allowed.",
+                    "Para todos, seja o que for que o servidor permita a cada pessoa. Ver a tela é sempre permitido."
+                )),
+            );
+            ui.add_space(space::XS);
+            let a = &mut cfg.allow;
+            let mut items: Vec<(&mut bool, &str)> = vec![
+                (&mut a.input, t!("Use the keyboard and mouse", "Usar o teclado e o mouse")),
+                (&mut a.files, t!("Send and download files", "Enviar e baixar arquivos")),
+                (&mut a.terminal, t!("Open a terminal", "Abrir um terminal")),
+                (&mut a.tunnel, t!("Open port tunnels", "Abrir túneis de porta")),
+                (&mut a.audio, t!("Hear the computer", "Ouvir o computador")),
+                (&mut a.restart, t!("Restart the computer", "Reiniciar o computador")),
+            ];
+            if cfg!(windows) {
+                items.push((
+                    &mut a.privacy,
+                    t!(
+                        "Black screen here and blocking this keyboard and mouse",
+                        "Tela preta aqui e bloquear este teclado e mouse"
+                    ),
+                ));
+            }
+            for (on, label) in items {
+                ui.checkbox(on, label);
+            }
+        });
+        ui.add_space(space::M);
+
+        // Locking it and ending idle sessions.
+        ui::card(ui, |ui| {
+            tall_row(
+                ui,
+                |ui| {
+                    ui.label(RichText::new(icons::LOCK).size(ui::size::ICON + 4.0).color(p.muted));
+                    title_detail(
+                        ui,
+                        t!("Lock it when a session ends", "Bloqueá-lo quando uma sessão terminar"),
+                        Some(t!(
+                            "After every session that saw the screen, as if each asked for it (also when the \
+                             connection drops and does not come back within 30 s).",
+                            "Depois de toda sessão que viu a tela, como se cada uma pedisse (também quando a conexão \
+                             cai e não volta em 30 s)."
+                        )),
+                    );
+                },
+                |ui| {
+                    ui::toggle(ui, &mut cfg.lock_on_end);
+                },
+            );
+            ui.separator();
+            let choices = [0u32, 5, 10, 15, 30, 60, 120];
+            let name = |m: u32| {
+                if m == 0 { t!("Never", "Nunca").to_string() } else { tf!("After {m} min", "Depois de {m} min") }
+            };
+            tall_row(
+                ui,
+                |ui| {
+                    ui.label(RichText::new(icons::CLOCK_COUNTER_CLOCKWISE).size(ui::size::ICON + 4.0).color(p.muted));
+                    title_detail(
+                        ui,
+                        t!("End idle sessions", "Encerrar sessões paradas"),
+                        Some(t!(
+                            "With nothing from them (keys, mouse, files, terminal, tunnels) for this long; they are \
+                             warned a minute before.",
+                            "Sem nada vindo delas (teclas, mouse, arquivos, terminal, túneis) por esse tempo; elas \
+                             são avisadas um minuto antes."
+                        )),
+                    );
+                },
+                |ui| {
+                    let mut m = cfg.idle_minutes;
+                    egui::ComboBox::from_id_salt("idle-minutes").selected_text(name(m)).show_ui(ui, |ui| {
+                        for c in choices {
+                            ui.selectable_value(&mut m, c, name(c));
+                        }
+                        if !choices.contains(&cfg.idle_minutes) {
+                            let own = cfg.idle_minutes;
+                            ui.selectable_value(&mut m, own, name(own));
+                        }
+                    });
+                    cfg.idle_minutes = m;
+                },
+            );
         });
         ui.add_space(space::M);
 
@@ -1798,6 +1893,28 @@ impl HostPage {
                     ui::toggle(ui, &mut cfg.clipboard);
                 },
             );
+            // The wallpaper goes away during sessions (Windows).
+            if cfg!(windows) {
+                ui.separator();
+                tall_row(
+                    ui,
+                    |ui| {
+                        title_detail(
+                            ui,
+                            t!("Hide the wallpaper during sessions", "Esconder o papel de parede nas sessões"),
+                            Some(t!(
+                                "A plain color is much lighter to send than a photo; it comes back when the session \
+                                 ends.",
+                                "Uma cor lisa é bem mais leve de enviar que uma foto; ele volta quando a sessão \
+                                 termina."
+                            )),
+                        );
+                    },
+                    |ui| {
+                        ui::toggle(ui, &mut cfg.hide_wallpaper);
+                    },
+                );
+            }
             // Administrator rights in a terminal exist only on Windows.
             if cfg!(windows) {
                 ui.separator();

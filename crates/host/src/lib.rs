@@ -14,6 +14,7 @@ pub mod input;
 pub mod ipc;
 pub mod keymap;
 pub mod localnet;
+pub mod lock;
 #[cfg(target_os = "macos")]
 pub mod mac_permissions;
 #[cfg(any(target_os = "macos", test))]
@@ -32,6 +33,7 @@ pub mod tunnel;
 pub mod update;
 pub mod video;
 pub mod wake;
+pub mod wallpaper;
 #[cfg(all(desktop, target_os = "linux"))]
 pub mod wayland;
 #[cfg(windows)]

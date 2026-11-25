@@ -259,6 +259,8 @@ pub struct HostAuthConfig {
     /// A computer without a screen (rdesk-host on a server): sessions get no picture, keyboard
     /// or mouse, and `AuthOk` says so, so the client opens the terminal and files instead.
     pub screenless: bool,
+    /// The most any session here may do (`[allow]` in host.toml), whatever the login gives.
+    pub ceiling: rdesk_proto::Access,
 }
 
 /// Parse an OpenSSH `authorized_keys` file (options are not supported and rejected).
@@ -459,6 +461,11 @@ where
             if access.is_none() {
                 return Err(fail(w, "this computer has no screen, and this access is only to see or control it").await);
             }
+        }
+        // What this computer allows at all.
+        access = access.intersect(cfg.ceiling);
+        if access.is_none() {
+            return Err(fail(w, "this computer does not allow what this access is for").await);
         }
         write_msg(
             w,

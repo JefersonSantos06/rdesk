@@ -213,6 +213,12 @@ enum FileHelperCmd {
     List { path: String },
     /// A terminal on standard input and output.
     Terminal,
+    /// Lock this computer (as the signed-in person: Windows locks only their own session).
+    #[cfg(windows)]
+    Lock,
+    /// No wallpaper until standard input closes.
+    #[cfg(windows)]
+    Wallpaper,
 }
 
 #[cfg(all(windows, feature = "host"))]
@@ -642,6 +648,10 @@ fn file_helper(cmd: FileHelperCmd) -> Result<()> {
             out.flush()?;
             Ok(())
         }
+        #[cfg(windows)]
+        FileHelperCmd::Lock => rdesk_host::lock::lock_here(),
+        #[cfg(windows)]
+        FileHelperCmd::Wallpaper => rdesk_host::wallpaper::hold(),
     }
 }
 
