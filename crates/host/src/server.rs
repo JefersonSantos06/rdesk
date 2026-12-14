@@ -94,6 +94,19 @@ impl Server {
             && let Some(u) = &c.user
             && policy.is_revoked(u)
         {
+            if policy.removed() {
+                self.reporter.event(
+                    tf!(
+                        "{}: this computer was removed from the server, session ended",
+                        "{}: este computador foi removido do servidor, sessão encerrada",
+                        u.email
+                    ),
+                    true,
+                );
+                c.conn.close(close::KICKED, b"this computer was removed from its rdesk server");
+                *cur = None;
+                return;
+            }
             self.reporter.event(
                 tf!(
                     "{}: access removed on the server, session ended",

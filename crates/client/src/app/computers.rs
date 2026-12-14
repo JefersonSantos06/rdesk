@@ -1231,7 +1231,7 @@ impl Computers {
         }
         if del && free {
             match &it {
-                Item::Server(m) if m.is_owner || m.here.is_some() => self.ask_unregister(m),
+                Item::Server(m) if presence::can_remove(m) => self.ask_unregister(m),
                 Item::Local(e) => self.dialog = Some(Dialog::RemoveLocal(e.clone())),
                 _ => {}
             }
@@ -1497,7 +1497,7 @@ impl Computers {
                         ui.close();
                     }
                 }
-                if m.is_owner || m.here.is_some() {
+                if presence::can_remove(m) {
                     ui.separator();
                     let p = ui::pal(ui);
                     let text =
@@ -1797,7 +1797,7 @@ impl Computers {
                 {
                     self.dialog = Some(Dialog::Login(Box::new(LoginOptions::load(m))));
                 }
-                if m.is_owner || m.here.is_some() {
+                if presence::can_remove(m) {
                     ui.add_space(space::S);
                     ui::caption(
                         ui,
@@ -2361,13 +2361,19 @@ impl Computers {
             }
             Dialog::Unregister(machine) => {
                 let title = tf!("Unregister {}?", "Descadastrar {}?", machine.name);
-                let body = t!(
-                    "It leaves the server: nobody can reach it through the server any more, and its \
-                     sharing is lost. Register it again from that computer's This computer page.",
-                    "Ele sai do servidor: ninguém mais consegue acessá-lo pelo servidor, e o compartilhamento \
-                     dele se perde. Cadastre-o de novo na página Este computador daquele computador.",
-                );
-                match ui::confirm(ctx, "computers-unregister", &title, body, t!("Unregister", "Descadastrar"), true) {
+                let mut body = t!(
+                    "It leaves the server: nobody can reach it through the server any more, the sessions \
+                     open through it end, and its sharing is lost. It does not come back by itself: register \
+                     it again from that computer's This computer page, or approve it again.",
+                    "Ele sai do servidor: ninguém mais consegue acessá-lo pelo servidor, as sessões abertas \
+                     por ele terminam e o compartilhamento dele se perde. Ele não volta sozinho: cadastre-o \
+                     de novo na página Este computador daquele computador, ou aprove-o de novo.",
+                )
+                .to_string();
+                if !machine.is_owner {
+                    body = tf!("It is {}'s computer. {body}", "É o computador de {}. {body}", machine.owner.email);
+                }
+                match ui::confirm(ctx, "computers-unregister", &title, &body, t!("Unregister", "Descadastrar"), true) {
                     Some(true) => {
                         let (id, name) = (machine.id, machine.name.clone());
                         self.run_here(ctx, presence::remove_scope(machine), move |api| async move {

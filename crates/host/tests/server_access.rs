@@ -1,6 +1,7 @@
 //! Phase 3 end to end: a real rdesk-server, a registered host, and clients holding tickets.
 //! The owner registers the computer; someone else gets in only once it is shared with
-//! them, through the relay with only the host ID; unsharing ends their session at once.
+//! them, through the relay with only the host ID; unsharing ends their session at once, and
+//! so does removing the computer from the server.
 
 use std::time::Duration;
 
@@ -252,9 +253,35 @@ async fn sharing_controls_access_and_unsharing_kicks() {
     let saved = rdesk_common::account::Registration::load().unwrap();
     assert_eq!(saved.server_key, hex::encode(new_key.public().as_bytes()), "the new key is remembered");
 
-    // Unregistering: the host's sync notices and forgets the registration.
-    rdesk_host::admin::unregister(&ana_session).await.unwrap();
-    assert!(rdesk_common::account::Registration::load().is_none());
+    // Removed from the server elsewhere (here by its owner, from her laptop) while Bia is
+    // in a session: the host hears it at once, ends her session, forgets the registration
+    // and refuses her ticket, which has hours left.
+    let (ticket, _) = bia_api.ticket(reg.machine_id, ep.id().as_bytes()).await.unwrap();
+    let c = transport::connect(&ep, id, None, &net, Duration::from_secs(10)).await.unwrap();
+    let (mut w, mut r) = c.conn.open_bi().await.unwrap();
+    let mut held = ClientAuth {
+        client_name: "bia".into(),
+        resume: None,
+        ticket: Some(ticket.clone()),
+        keys: None,
+        key_filter: None,
+        password: None,
+    };
+    auth::client_handshake(&mut r, &mut w, c.ek, c.host_fingerprint, &mut held).await.unwrap();
+    ana_api.remove_machine(reg.machine_id).await.unwrap();
+    let reason = tokio::time::timeout(Duration::from_secs(15), c.conn.closed()).await.expect("session not ended");
+    match reason {
+        ConnectionError::ApplicationClosed(a) => assert_eq!(a.error_code, close::KICKED),
+        other => panic!("unexpected close: {other:?}"),
+    }
+    wait_for("the host to forget the registration", || async { rdesk_common::account::Registration::load().is_none() })
+        .await;
+    if let Ok(c) = transport::connect(&ep, id, None, &net, Duration::from_secs(10)).await {
+        let (mut w, mut r) = c.conn.open_bi().await.unwrap();
+        let mut old = ClientAuth { ticket: Some(ticket), ..held };
+        let e = auth::client_handshake(&mut r, &mut w, c.ek, c.host_fingerprint, &mut old).await.unwrap_err();
+        assert!(format!("{e:#}").contains("removed"), "{e:#}");
+    }
 
     host.abort();
     ep.close().await;

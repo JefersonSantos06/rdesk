@@ -124,16 +124,24 @@ pub(crate) async fn run(reg: Registration, ep: Endpoint, server: Arc<Server>, re
                 backoff = Duration::from_secs(2);
             }
             Err(e) if e.downcast_ref::<NotSignedIn>().is_some() => {
-                // Unregistered (or registered again elsewhere): stop using this registration.
+                // Removed from the server: its tickets stop counting (also those issued
+                // before, which last up to 12 h), and whoever it let in is let go.
+                policy.server_keys.write().unwrap().clear();
+                server.enforce_revocations().await;
                 reporter.event(
                     tf!(
-                        "The server no longer knows this computer ({e:#})",
-                        "O servidor não conhece mais este computador ({e:#})"
+                        "{} removed this computer ({e:#}): it must be registered or approved again",
+                        "{} removeu este computador ({e:#}): ele precisa ser cadastrado ou aprovado de novo",
+                        reg.server_name
                     ),
                     true,
                 );
-                reporter.registration(Some(Err(t!("unregistered on the server", "descadastrado no servidor").into())));
-                let _ = Registration::clear();
+                reporter.registration(None);
+                reporter.removed(Some(reg.server_name.clone()));
+                // Unless it was registered again meanwhile (a new token on disk).
+                if Registration::load().is_some_and(|r| r.token == reg.token) {
+                    let _ = Registration::clear();
+                }
                 return;
             }
             Err(e) => {

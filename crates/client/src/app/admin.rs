@@ -29,6 +29,7 @@ enum Op {
     Check,
     SaveProfile { id: Option<i64>, profile: SetProfile },
     DeleteProfile { id: i64, name: String },
+    RemoveMachine { id: i64, name: String },
 }
 
 type Loaded = Result<(Vec<AdminUser>, Vec<Machine>, Releases, Vec<Profile>), String>;
@@ -143,6 +144,8 @@ pub(super) struct AdminPage {
     profiles: Vec<Profile>,
     profile_edit: Option<ProfileEdit>,
     confirm_profile_delete: Option<Profile>,
+    /// Asking before removing a computer from the server.
+    confirm_machine: Option<Machine>,
     pub(super) toast: Option<(String, bool, Instant)>,
 }
 
@@ -166,6 +169,7 @@ impl AdminPage {
             profiles: Vec::new(),
             profile_edit: None,
             confirm_profile_delete: None,
+            confirm_machine: None,
             toast: None,
         }
     }
@@ -246,6 +250,10 @@ impl AdminPage {
                 Op::DeleteProfile { id, name } => {
                     api.delete_profile(id).await.map(|_| tf!("Deleted {name}.", "{name} excluído."))
                 }
+                Op::RemoveMachine { id, name } => api
+                    .remove_machine(id)
+                    .await
+                    .map(|_| tf!("{name} was removed from the server.", "{name} foi removido do servidor.")),
                 Op::Check => {
                     let r = api
                         .check_releases()
@@ -742,6 +750,7 @@ impl AdminPage {
         }
         let busy = self.op_job.is_some();
         let mut ring_op = None;
+        let mut confirm = None;
         rows_card(ui, &shown, |ui, m| {
             ui::row(
                 ui,
@@ -781,6 +790,19 @@ impl AdminPage {
                     });
                 },
                 |ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        more_menu(ui, t!("More", "Mais"), |ui| {
+                            if menu_item_danger(ui, icons::TRASH, t!("Delete…", "Excluir…"))
+                                .on_hover_text(t!(
+                                    "Remove it from the server, whoever registered it, also when it is off",
+                                    "Remove-o do servidor, seja de quem for, também quando está desligado"
+                                ))
+                                .clicked()
+                            {
+                                confirm = Some((*m).clone());
+                            }
+                        });
+                    });
                     let mut test = m.ring == Ring::Test;
                     let hover =
                         t!("Gets new versions first, before everyone", "Recebe as versões novas antes de todos");
@@ -800,6 +822,9 @@ impl AdminPage {
         });
         if let Some(op) = ring_op {
             self.run(&ctx, session, op);
+        }
+        if confirm.is_some() {
+            self.confirm_machine = confirm;
         }
     }
 
@@ -956,6 +981,35 @@ impl AdminPage {
     /// profile editor.
     fn dialogs(&mut self, ctx: &egui::Context, session: Option<&Session>) {
         self.profile_dialog(ctx, session);
+        if let Some(m) = self.confirm_machine.clone() {
+            let body = tf!(
+                "{name} is {owner}'s computer. It leaves the server for everyone: nobody reaches it through \
+                 the server any more, the sessions open through it end and its sharing is lost. When it is \
+                 on (now or later) it forgets its registration, and comes back only once it is registered or \
+                 approved again.",
+                "{name} é o computador de {owner}. Ele sai do servidor para todos: ninguém mais o acessa \
+                 pelo servidor, as sessões abertas por ele terminam e o compartilhamento dele se perde. \
+                 Quando estiver ligado (agora ou depois) ele esquece o cadastro, e só volta quando for \
+                 cadastrado ou aprovado de novo.",
+                name = m.name,
+                owner = m.owner.email
+            );
+            match ui::confirm(
+                ctx,
+                "admin-machine-delete",
+                &tf!("Delete {} from the server?", "Excluir {} do servidor?", m.name),
+                &body,
+                t!("Delete", "Excluir"),
+                true,
+            ) {
+                Some(true) => {
+                    self.confirm_machine = None;
+                    self.run(ctx, session, Op::RemoveMachine { id: m.id, name: m.name.clone() });
+                }
+                Some(false) => self.confirm_machine = None,
+                None => {}
+            }
+        }
         if let Some(pr) = self.confirm_profile_delete.clone() {
             match ui::confirm(
                 ctx,
@@ -1201,6 +1255,11 @@ pub(super) fn gallery() -> Vec<super::gallery::Screen> {
             page(a)
         }),
         screen("admin-computers", || page(AdminPage::sample(Tab::Computers))),
+        screen("admin-computers-delete", || {
+            let mut a = AdminPage::sample(Tab::Computers);
+            a.confirm_machine = a.machines.get(2).cloned();
+            page(a)
+        }),
         screen("admin-profiles", || page(AdminPage::sample(Tab::Profiles))),
         screen("admin-profile-edit", || {
             let mut a = AdminPage::sample(Tab::Profiles);

@@ -199,6 +199,8 @@ pub struct Computer {
     pub can_files: bool,
     pub can_terminal: bool,
     pub is_mine: bool,
+    /// May unregister it: who registered it, its managers, and the server's admins.
+    pub can_remove: bool,
     /// Addresses it reported (tried before the relay).
     pub addrs: Vec<String>,
     /// It also takes its own password or key on the local network.
@@ -208,6 +210,7 @@ pub struct Computer {
 /// The computers on the server (signed in only).
 pub async fn computers() -> Result<Vec<Computer>> {
     let s = Session::load().ok_or_else(|| anyhow!(rdesk_common::t!("Not signed in.", "Você não entrou.")))?;
+    let admin = s.user.is_admin;
     let list = run(async move {
         let api = s.api()?;
         let (list, me) = tokio::join!(api.machines(), api.me());
@@ -235,6 +238,7 @@ pub async fn computers() -> Result<Vec<Computer>> {
             can_files: m.access.files,
             can_terminal: m.access.terminal,
             is_mine: m.is_owner,
+            can_remove: m.is_owner || m.can_manage || admin,
             addrs: m.addrs,
             direct: m.direct,
         })
@@ -250,6 +254,13 @@ pub fn connect_limit() -> Option<String> {
         .and_then(|s| account::account_limit(&s.user))
         .or_else(account::this_computer_limit)
         .map(str::to_string)
+}
+
+/// Unregister a computer: it leaves the server, its sessions through it end, and it comes
+/// back only once it is registered or approved again.
+pub async fn remove_computer(machine_id: i64) -> Result<()> {
+    let s = Session::load().ok_or_else(|| anyhow!(rdesk_common::t!("Not signed in.", "Você não entrou.")))?;
+    run(async move { s.api()?.remove_machine(machine_id).await }).await
 }
 
 /// A computer saved on this phone, reached without the server (local network, Tailscale).

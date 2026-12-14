@@ -137,9 +137,55 @@ class _ComputersPageState extends State<ComputersPage> {
               Navigator.pop(ctx);
             },
           ),
+          if (c.canRemove)
+            ListTile(
+              leading: Icon(Icons.delete_outline, color: Theme.of(ctx).colorScheme.error),
+              title: Text(t('Unregister…', 'Descadastrar…'),
+                  style: TextStyle(color: Theme.of(ctx).colorScheme.error)),
+              onTap: () {
+                Navigator.pop(ctx);
+                _remove(c);
+              },
+            ),
         ]),
       ),
     );
+  }
+
+  /// Unregister a computer from the server, after asking.
+  Future<void> _remove(api.Computer c) async {
+    final whose = c.isMine ? '' : t("It is ${c.owner}'s computer. ", 'É o computador de ${c.owner}. ');
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(t('Unregister ${c.name}?', 'Descadastrar ${c.name}?')),
+        content: Text(whose +
+            t(
+                'It leaves the server: nobody can reach it through the server any more, the sessions open '
+                    'through it end, and its sharing is lost. It does not come back by itself: it must be '
+                    'registered or approved again.',
+                'Ele sai do servidor: ninguém mais consegue acessá-lo pelo servidor, as sessões abertas por '
+                    'ele terminam e o compartilhamento dele se perde. Ele não volta sozinho: precisa ser '
+                    'cadastrado ou aprovado de novo.')),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(t('Cancel', 'Cancelar'))),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Theme.of(ctx).colorScheme.error),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(t('Unregister', 'Descadastrar')),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await api.removeComputer(machineId: c.machineId);
+      messenger.showSnackBar(SnackBar(content: Text(t('${c.name} was unregistered.', '${c.name} foi descadastrado.'))));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text(e.toString())));
+    }
+    _refresh();
   }
 
   void _savedActions(api.SavedComputer c) {

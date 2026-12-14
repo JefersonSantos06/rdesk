@@ -60,6 +60,9 @@ impl TicketPolicy {
             .unwrap()
             .iter()
             .any(|k| iroh::PublicKey::from_bytes(k).is_ok_and(|key| key.verify(&msg, &sig).is_ok()));
+        if self.removed() {
+            bail!("this computer was removed from its rdesk server");
+        }
         if !signed {
             bail!("the ticket was not signed by this computer's rdesk server");
         }
@@ -97,10 +100,17 @@ impl TicketPolicy {
         Ok(user)
     }
 
-    /// Revoked, or expired since (a reconnect must not outlive the ticket).
+    /// The server removed this computer: it trusts no key of it any more, so no ticket
+    /// counts (also those issued before).
+    pub fn removed(&self) -> bool {
+        self.server_keys.read().unwrap().is_empty()
+    }
+
+    /// Revoked, or expired since (a reconnect must not outlive the ticket), or the computer
+    /// was removed from the server.
     pub fn is_revoked(&self, u: &TicketUser) -> bool {
         let revoked = self.revoked.read().unwrap().get(&u.user_id).is_some_and(|before| u.issued_at <= *before);
-        revoked || u.expires_at < now() - CLOCK_SKEW_SECS
+        revoked || u.expires_at < now() - CLOCK_SKEW_SECS || self.removed()
     }
 }
 
@@ -156,6 +166,12 @@ mod tests {
         // After the grace period only the new key remains.
         p.server_keys.write().unwrap().truncate(1);
         assert!(p.verify(&issue(&old, machine, client, t, 1), &client).is_err());
+        // Removed from the server: no ticket counts, also one a session already holds.
+        let held = p.verify(&issue(&new, machine, client, t, 1), &client).unwrap();
+        p.server_keys.write().unwrap().clear();
+        assert!(p.removed() && p.is_revoked(&held));
+        let e = p.verify(&issue(&new, machine, client, t, 1), &client).unwrap_err();
+        assert!(e.to_string().contains("removed"), "{e}");
     }
 
     #[test]

@@ -50,9 +50,15 @@ pub(super) fn manage_scope(m: &Machine) -> Option<Here> {
     (m.here.is_some() && !m.can_manage).then_some(Here::Manage)
 }
 
-/// Likewise for unregistering (owners only, or whoever manages it at the computer).
+/// Likewise for unregistering (owners and managers need none).
 pub(super) fn remove_scope(m: &Machine) -> Option<Here> {
-    (m.here.is_some() && !m.is_owner).then_some(Here::Manage)
+    (m.here.is_some() && !m.can_manage).then_some(Here::Manage)
+}
+
+/// May unregister `m`: who registered it, its managers, or whoever manages it at the
+/// computer itself (system admins do it from Admin → Computers).
+pub(super) fn can_remove(m: &Machine) -> bool {
+    m.is_owner || m.can_manage || m.here.is_some()
 }
 
 /// The proof to look at `m` (who it is shared with) from here.

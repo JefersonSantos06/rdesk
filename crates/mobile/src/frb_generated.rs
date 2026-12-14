@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -2057356426;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -780226221;
 
 // Section: executor
 
@@ -1948,6 +1948,37 @@ fn wire__crate__api__app__remove_account_impl(
         },
     )
 }
+fn wire__crate__api__app__remove_computer_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "remove_computer",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_)
+            };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_machine_id = <i64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let output_ok = crate::api::app::remove_computer(api_machine_id).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__app__save_computer_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2498,6 +2529,7 @@ impl SseDecode for crate::api::app::Computer {
         let mut var_canFiles = <bool>::sse_decode(deserializer);
         let mut var_canTerminal = <bool>::sse_decode(deserializer);
         let mut var_isMine = <bool>::sse_decode(deserializer);
+        let mut var_canRemove = <bool>::sse_decode(deserializer);
         let mut var_addrs = <Vec<String>>::sse_decode(deserializer);
         let mut var_direct = <bool>::sse_decode(deserializer);
         return crate::api::app::Computer {
@@ -2515,6 +2547,7 @@ impl SseDecode for crate::api::app::Computer {
             can_files: var_canFiles,
             can_terminal: var_canTerminal,
             is_mine: var_isMine,
+            can_remove: var_canRemove,
             addrs: var_addrs,
             direct: var_direct,
         };
@@ -3040,19 +3073,20 @@ fn pde_ffi_dispatcher_primary_impl(
         52 => wire__crate__api__app__local_only_impl(port, ptr, rust_vec_len, data_len),
         53 => wire__crate__api__host__register_this_phone_impl(port, ptr, rust_vec_len, data_len),
         54 => wire__crate__api__app__remove_account_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__app__save_computer_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__app__saved_computers_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__session__session_event_default_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__host__set_ask_first_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__host__set_host_password_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__app__set_local_only_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__app__sign_out_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__app__start_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__host__start_host_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__host__stop_host_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__host__unregister_this_phone_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__app__use_account_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__host__watch_host_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__app__remove_computer_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__app__save_computer_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__app__saved_computers_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__session__session_event_default_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__host__set_ask_first_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__host__set_host_password_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__app__set_local_only_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__app__sign_out_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__app__start_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__host__start_host_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__host__stop_host_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__host__unregister_this_phone_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__app__use_account_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__host__watch_host_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3187,6 +3221,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::app::Computer {
             self.can_files.into_into_dart().into_dart(),
             self.can_terminal.into_into_dart().into_dart(),
             self.is_mine.into_into_dart().into_dart(),
+            self.can_remove.into_into_dart().into_dart(),
             self.addrs.into_into_dart().into_dart(),
             self.direct.into_into_dart().into_dart(),
         ]
@@ -3597,6 +3632,7 @@ impl SseEncode for crate::api::app::Computer {
         <bool>::sse_encode(self.can_files, serializer);
         <bool>::sse_encode(self.can_terminal, serializer);
         <bool>::sse_encode(self.is_mine, serializer);
+        <bool>::sse_encode(self.can_remove, serializer);
         <Vec<String>>::sse_encode(self.addrs, serializer);
         <bool>::sse_encode(self.direct, serializer);
     }

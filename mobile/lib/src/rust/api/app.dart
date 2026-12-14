@@ -73,6 +73,11 @@ Future<List<Computer>> computers() =>
 Future<String?> connectLimit() =>
     RustLib.instance.api.crateApiAppConnectLimit();
 
+/// Unregister a computer: it leaves the server, its sessions through it end, and it comes
+/// back only once it is registered or approved again.
+Future<void> removeComputer({required PlatformInt64 machineId}) =>
+    RustLib.instance.api.crateApiAppRemoveComputer(machineId: machineId);
+
 Future<List<SavedComputer>> savedComputers() =>
     RustLib.instance.api.crateApiAppSavedComputers();
 
@@ -177,6 +182,9 @@ class Computer {
   final bool canTerminal;
   final bool isMine;
 
+  /// May unregister it: who registered it, its managers, and the server's admins.
+  final bool canRemove;
+
   /// Addresses it reported (tried before the relay).
   final List<String> addrs;
 
@@ -198,6 +206,7 @@ class Computer {
     required this.canFiles,
     required this.canTerminal,
     required this.isMine,
+    required this.canRemove,
     required this.addrs,
     required this.direct,
   });
@@ -218,6 +227,7 @@ class Computer {
       canFiles.hashCode ^
       canTerminal.hashCode ^
       isMine.hashCode ^
+      canRemove.hashCode ^
       addrs.hashCode ^
       direct.hashCode;
 
@@ -240,6 +250,7 @@ class Computer {
           canFiles == other.canFiles &&
           canTerminal == other.canTerminal &&
           isMine == other.isMine &&
+          canRemove == other.canRemove &&
           addrs == other.addrs &&
           direct == other.direct;
 }

@@ -207,17 +207,24 @@ fn owned(st: &Shared, id: i64, user: &User) -> Result<MachineRow, Error> {
     Ok(m)
 }
 
-/// Who registered it, or whoever manages it at the computer itself (unregister). Also
-/// says whether only the presence proof allowed it.
-fn owned_or_here(st: &Shared, id: i64, user: &User, here: &Presence) -> Result<(MachineRow, bool), Error> {
+/// Who may unregister it: who registered it, its co-managers, whoever manages it at the
+/// computer itself, and system admins (any computer, also one that is off). Also says
+/// how, for the audit line.
+fn removable(st: &Shared, id: i64, user: &User, here: &Presence) -> Result<(MachineRow, &'static str), Error> {
     let m = st.db.machine(id)?.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such computer"))?;
     if m.owner_id == user.id {
-        return Ok((m, false));
+        return Ok((m, ""));
+    }
+    if st.db.can_manage(user.id, &m)? {
+        return Ok((m, " (as a manager)"));
     }
     if here.on(user, &m) == Some(Here::Manage) {
-        return Ok((m, true));
+        return Ok((m, at_the_computer(true)));
     }
-    Err(here.refuse("only who registered this computer can do this"))
+    if user.is_admin {
+        return Ok((m, " (as a system admin)"));
+    }
+    Err(here.refuse("only who registered this computer, its managers and the server's admins can remove it"))
 }
 
 /// The owner, a co-manager, or whoever manages it at the computer itself (rename,
@@ -343,17 +350,25 @@ pub async fn update(
     Ok(Json(view_here(&st, &m, &s.user, &here)?))
 }
 
-/// `DELETE /api/machines/{id}`: unregister (the host stops being reachable through the server).
+/// `DELETE /api/machines/{id}`: unregister. The host stops being reachable through the
+/// server; woken now (or on its next sync, when it is off) it hears that it is no longer
+/// registered, ends the sessions the server let in and refuses their tickets. Its ID is
+/// remembered: it comes back only once someone signs in on it, or approves it again.
 pub async fn remove(
     State(st): State<Shared>,
     Authed(s): Authed,
     here: Presence,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, Error> {
-    let (m, by_presence) = owned_or_here(&st, id, &s.user, &here)?;
+    let (m, how) = removable(&st, id, &s.user, &here)?;
+    let owner = st.db.user(m.owner_id)?.map(|u| u.email).unwrap_or_else(|| "(removed)".into());
     st.db.remove_machine(id)?;
     st.wake(&[id]);
-    st.db.audit(Some(s.user.id), "machine-unregistered", &format!("{}{}", m.name, at_the_computer(by_presence)));
+    st.db.audit(
+        Some(s.user.id),
+        "machine-unregistered",
+        &format!("{} {} of {owner}{how}", m.name, &m.endpoint_id[..m.endpoint_id.len().min(12)]),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 

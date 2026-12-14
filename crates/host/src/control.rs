@@ -70,6 +70,10 @@ pub struct HostStatus {
     /// Asking a server to add it (not registered yet): what is happening, e.g. waiting for
     /// the owner's approval.
     pub enrollment: Option<String>,
+    /// The server (its name) removed this computer while the host ran: it forgot the
+    /// registration and must be registered or approved again.
+    #[serde(default)]
+    pub removed: Option<String>,
     pub session: Option<SessionInfo>,
     /// Newest last; at most [`MAX_EVENTS`].
     pub events: VecDeque<HostEvent>,
@@ -134,6 +138,10 @@ impl Reporter {
 
     pub fn enrollment(&self, e: Option<String>) {
         self.update(|st| st.enrollment = e);
+    }
+
+    pub fn removed(&self, server: Option<String>) {
+        self.update(|st| st.removed = server);
     }
 
     pub fn session(&self, s: Option<SessionInfo>) {

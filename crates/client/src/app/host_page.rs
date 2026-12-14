@@ -1072,7 +1072,7 @@ impl HostPage {
         let this = self.this_machine.clone();
         let access = self.access_of_this().cloned();
         // Unknown (not listed yet, another server): as before, the server decides.
-        let can_unregister = this.as_ref().is_none_or(|m| m.is_owner || m.here.is_some());
+        let can_unregister = this.as_ref().is_none_or(presence::can_remove);
         let gate_busy = self.gate.busy();
         let mut act = None;
         ui::card(ui, |ui| {
@@ -1155,18 +1155,35 @@ impl HostPage {
                 (None, None) => {
                     tall_row(
                         ui,
-                        |ui| {
-                            mark(ui, Mark::Todo);
-                            title_detail(
-                                ui,
-                                t!("Not registered on the server", "Não cadastrado no servidor"),
-                                Some(t!(
-                                    "Others reach it only on the local network, by address. Register it to reach it \
-                                     from anywhere, with access controlled by the server.",
-                                    "Outros só o acessam na rede local, pelo endereço. Cadastre-o para acessá-lo de \
-                                     qualquer lugar, com o acesso controlado pelo servidor."
-                                )),
-                            );
+                        |ui| match &st.removed {
+                            Some(server) => {
+                                mark(ui, Mark::Warn);
+                                title_detail(
+                                    ui,
+                                    t!("Removed from the server", "Removido do servidor"),
+                                    Some(&tf!(
+                                        "{server} removed this computer: the sessions through it ended and its \
+                                         tickets no longer count. It does not come back by itself: register it \
+                                         again, or have it approved again.",
+                                        "{server} removeu este computador: as sessões por ele terminaram e os \
+                                         tickets dele não valem mais. Ele não volta sozinho: cadastre-o de novo, \
+                                         ou peça que seja aprovado de novo."
+                                    )),
+                                );
+                            }
+                            None => {
+                                mark(ui, Mark::Todo);
+                                title_detail(
+                                    ui,
+                                    t!("Not registered on the server", "Não cadastrado no servidor"),
+                                    Some(t!(
+                                        "Others reach it only on the local network, by address. Register it to reach \
+                                         it from anywhere, with access controlled by the server.",
+                                        "Outros só o acessam na rede local, pelo endereço. Cadastre-o para acessá-lo \
+                                         de qualquer lugar, com o acesso controlado pelo servidor."
+                                    )),
+                                );
+                            }
                         },
                         |ui| {
                             if reg_busy {
@@ -2967,6 +2984,16 @@ pub(super) fn gallery() -> Vec<super::gallery::Screen> {
             let mut p = HostPage::sample(on_registered(), true, false).registered();
             p.listed(true, Visibility::Private);
             p
+        }),
+        // The server removed it while the host ran: it forgot the registration.
+        s("host-removed-by-server", || {
+            let st = HostStatus {
+                state: listening(),
+                removed: Some("rdesk da Família Santos".into()),
+                events: events(3),
+                ..Default::default()
+            };
+            HostPage::sample(st, true, false)
         }),
         s("host-on-unregistered-norelay", || {
             HostPage::sample(HostStatus { state: listening(), events: events(2), ..Default::default() }, true, false)
