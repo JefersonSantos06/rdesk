@@ -396,6 +396,65 @@ impl View {
         Ok(())
     }
 
+    /// A frame of the second format starts (its header was read). A full one takes over the
+    /// picture: whatever came before it no longer matters.
+    fn begin_frame2(&mut self, session: u64, h: &FrameHeader) -> Result<()> {
+        if self.session != session {
+            return Err(anyhow!("frame from an old connection"));
+        }
+        if h.full {
+            if let Some(v2) = self.v2.as_mut() {
+                v2.skip_to(h.frame_id);
+            }
+            if self.monitor != h.monitor_id || self.frame.width != h.width || self.frame.height != h.height {
+                self.frame = Frame::new(h.width, h.height);
+                self.monitor = h.monitor_id;
+                self.full_dirty = true;
+                self.dirty.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// Paint a tile of the full frame `h` as it arrives.
+    fn paint_full2(&mut self, session: u64, h: &FrameHeader, tile: DTile) -> Result<()> {
+        if self.session != session
+            || self.monitor != h.monitor_id
+            || self.v2.as_ref().and_then(|x| x.next) != Some(h.frame_id)
+        {
+            return Err(anyhow!("a newer full frame took over"));
+        }
+        let v2 = self.v2.as_mut().expect("second format");
+        let r = v2.paint_now(&mut self.frame, tile).map_err(|e| BadFrame(format!("{e:#}")))?;
+        self.dirty(r);
+        Ok(())
+    }
+
+    /// Frame `h` was read whole: a full one is done (and acknowledged), any other waits for
+    /// its turn ([`drain2`]).
+    fn end_frame2(
+        &mut self,
+        session: u64,
+        h: &FrameHeader,
+        tiles: Vec<DTile>,
+        acks: &mpsc::UnboundedSender<u64>,
+    ) -> Result<()> {
+        if self.session != session {
+            return Err(anyhow!("frame from an old connection"));
+        }
+        let v2 = self.v2.as_mut().ok_or_else(|| anyhow!("not the second format"))?;
+        if h.full {
+            if v2.next == Some(h.frame_id) {
+                v2.done(h.frame_id);
+                self.frames += 1;
+                let _ = acks.send(h.frame_id);
+            }
+        } else {
+            v2.push(h.frame_id, Decoded { monitor: h.monitor_id, width: h.width, height: h.height, tiles });
+        }
+        Ok(())
+    }
+
     /// Mark a painted rectangle for the UI.
     fn dirty(&mut self, rect: TileRect) {
         if !self.full_dirty {
@@ -1630,23 +1689,7 @@ async fn read_frame2(
     acks: &mpsc::UnboundedSender<u64>,
 ) -> Result<()> {
     let h: FrameHeader = expect_msg(s, MAX_VIDEO_MSG).await?;
-    {
-        let mut v = view.lock().unwrap();
-        if v.session != session {
-            return Err(anyhow!("frame from an old connection"));
-        }
-        if h.full {
-            if let Some(v2) = v.v2.as_mut() {
-                v2.skip_to(h.frame_id);
-            }
-            if v.monitor != h.monitor_id || v.frame.width != h.width || v.frame.height != h.height {
-                v.frame = Frame::new(h.width, h.height);
-                v.monitor = h.monitor_id;
-                v.full_dirty = true;
-                v.dirty.clear();
-            }
-        }
-    }
+    view.lock().unwrap().begin_frame2(session, &h)?;
     let mut scratch = Vec::new();
     let mut tiles = Vec::new();
     while let Some(t) = read_msg::<_, Tile2>(s, MAX_VIDEO_MSG).await? {
@@ -1663,36 +1706,12 @@ async fn read_frame2(
         let tile = DTile { rect, pix, store: t.store };
         if h.full {
             // Painted as it arrives (see `read_frame`).
-            let mut guard = view.lock().unwrap();
-            let v = &mut *guard;
-            if v.session != session
-                || v.monitor != h.monitor_id
-                || v.v2.as_ref().and_then(|x| x.next) != Some(h.frame_id)
-            {
-                return Err(anyhow!("a newer full frame took over"));
-            }
-            let v2 = v.v2.as_mut().expect("second format");
-            let r = v2.paint_now(&mut v.frame, tile).map_err(|e| BadFrame(format!("{e:#}")))?;
-            v.dirty(r);
+            view.lock().unwrap().paint_full2(session, &h, tile)?;
         } else {
             tiles.push(tile);
         }
     }
-    let mut v = view.lock().unwrap();
-    if v.session != session {
-        return Err(anyhow!("frame from an old connection"));
-    }
-    let v2 = v.v2.as_mut().ok_or_else(|| anyhow!("not the second format"))?;
-    if h.full {
-        if v2.next == Some(h.frame_id) {
-            v2.done(h.frame_id);
-            v.frames += 1;
-            let _ = acks.send(h.frame_id);
-        }
-    } else {
-        v2.push(h.frame_id, Decoded { monitor: h.monitor_id, width: h.width, height: h.height, tiles });
-    }
-    drop(v);
+    view.lock().unwrap().end_frame2(session, &h, tiles, acks)?;
     drain2(view, session, acks)
 }
 
@@ -1852,6 +1871,65 @@ mod tests {
         assert!(v.paint(1, rect(0), &tile(9)).unwrap());
         assert!(v.paint(1, rect(1), &tile(9)).unwrap());
         assert_eq!((pixel(&v, 0), pixel(&v, 1)), (9, 9));
+    }
+
+    fn px2(v: u8) -> DTile {
+        DTile { rect: rect(0), pix: Pix::Pixels(tile(v)), store: None }
+    }
+
+    fn header(frame_id: u64, full: bool) -> FrameHeader {
+        FrameHeader { frame_id, monitor_id: 1, width: 128, height: 64, full }
+    }
+
+    #[test]
+    fn a_resumed_session_repaints_the_whole_picture() {
+        let view: SharedView = Arc::new(Mutex::new(View::new()));
+        let (acks, mut acked) = mpsc::unbounded_channel::<u64>();
+        // The first connection: frames up to 5000 shown, 5002 waiting for 5001, which the
+        // connection drop took with it.
+        let old = view.lock().unwrap().begin_session();
+        view.lock().unwrap().v2 = Some(V2::new(16));
+        let mut v = view.lock().unwrap();
+        v.begin_frame2(old, &header(5000, true)).unwrap();
+        for col in 0..2 {
+            let t = DTile { rect: rect(col), pix: Pix::Pixels(tile(1)), store: None };
+            v.paint_full2(old, &header(5000, true), t).unwrap();
+        }
+        v.end_frame2(old, &header(5000, true), Vec::new(), &acks).unwrap();
+        v.begin_frame2(old, &header(5002, false)).unwrap();
+        v.end_frame2(old, &header(5002, false), vec![px2(2)], &acks).unwrap();
+        drop(v);
+        drain2(&view, old, &acks).unwrap();
+        assert!(view.lock().unwrap().v2.as_ref().unwrap().blocked());
+
+        // Resumed: the host starts over with a full frame 1 (same monitor and size), then
+        // changes; the old connection's leftovers paint nothing.
+        let new = view.lock().unwrap().begin_session();
+        view.lock().unwrap().v2 = Some(V2::new(16));
+        let mut v = view.lock().unwrap();
+        assert!(v.begin_frame2(old, &header(5003, false)).is_err(), "a frame of the old connection");
+        v.begin_frame2(new, &header(1, true)).unwrap();
+        for col in 0..2 {
+            let t = DTile { rect: rect(col), pix: Pix::Pixels(tile(7)), store: None };
+            v.paint_full2(new, &header(1, true), t).unwrap();
+        }
+        v.end_frame2(new, &header(1, true), Vec::new(), &acks).unwrap();
+        assert_eq!((pixel(&v, 0), pixel(&v, 1)), (7, 7), "the whole picture, again");
+        v.begin_frame2(new, &header(2, false)).unwrap();
+        v.end_frame2(new, &header(2, false), vec![px2(8)], &acks).unwrap();
+        drop(v);
+        drain2(&view, new, &acks).unwrap();
+        drain2(&view, old, &acks).unwrap();
+        let v = view.lock().unwrap();
+        assert_eq!((pixel(&v, 0), pixel(&v, 1)), (8, 7), "frame 2 applied right away");
+        assert!(!v.v2.as_ref().unwrap().blocked());
+        drop(v);
+        let mut got = Vec::new();
+        while let Ok(id) = acked.try_recv() {
+            got.push(id);
+        }
+        // Acknowledged, so the host goes on (it waits once two frames are unacknowledged).
+        assert_eq!(got, vec![5000, 1, 2]);
     }
 
     #[test]

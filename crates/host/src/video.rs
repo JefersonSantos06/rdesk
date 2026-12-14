@@ -469,6 +469,25 @@ pub struct VideoStats {
 struct InFlight {
     sent_at: Instant,
     cancel: Option<oneshot::Sender<()>>,
+    /// The whole screen (the first frame of every connection, and the one after every change
+    /// of size or monitor).
+    full: bool,
+    /// Its delivery says how the link keeps up (see [`counts_for_auto`]).
+    measured: bool,
+}
+
+impl InFlight {
+    fn new(cancel: oneshot::Sender<()>, full: bool, inflight: &HashMap<u64, InFlight>) -> Self {
+        Self { sent_at: Instant::now(), cancel: Some(cancel), full, measured: counts_for_auto(full, inflight) }
+    }
+}
+
+/// Whether a frame's delivery counts for automatic quality: not a full one (much bigger than
+/// the rest), nor one sent while a full one is on its way (the client applies frames in order,
+/// so it waits for that one). Counted, every reconnect looked like a slow link, and the picture
+/// came back softer and smaller than it was.
+fn counts_for_auto(full: bool, inflight: &HashMap<u64, InFlight>) -> bool {
+    !full && !inflight.values().any(|f| f.full)
 }
 
 /// Results reported back by frame-writer tasks.
@@ -513,7 +532,9 @@ pub async fn run(
                   extras: &mut Option<Extras>,
                   auto: &mut AutoQuality| {
         if let Some(f) = inflight.remove(&id) {
-            auto.acked(f.sent_at.elapsed());
+            if f.measured {
+                auto.acked(f.sent_at.elapsed());
+            }
             if let Some(s) = sched.as_mut() {
                 s.acked(id);
             }
@@ -556,8 +577,16 @@ pub async fn run(
                     }
                 }
             }
-            if s.auto && !current.auto {
+            // Turned on, or another ceiling (after a reconnect the ceiling may come after
+            // automatic quality was turned on): start from the ceiling, at full size.
+            if s.auto && (!current.auto || s.jpeg_quality != current.jpeg_quality) {
                 auto = AutoQuality::new(s.jpeg_quality, Instant::now());
+                // Said right away: the client would otherwise show what the last connection
+                // chose until this one changes its mind.
+                if let Some(r) = &opts.report {
+                    let c = auto.choice();
+                    let _ = r.send((s.max_fps, c.jpeg_quality, c.scale_pct));
+                }
             }
             current = s;
         }
@@ -584,8 +613,10 @@ pub async fn run(
         }
 
         let interval = Duration::from_secs_f64(1.0 / current.max_fps.clamp(1, 60) as f64);
-        if current.auto {
-            let oldest = inflight.values().map(|f| f.sent_at.elapsed()).max();
+        // Not while a full frame is on its way: it says nothing about the link, and the frames
+        // behind it wait for it.
+        if current.auto && !inflight.values().any(|f| f.full) {
+            let oldest = inflight.values().filter(|f| f.measured).map(|f| f.sent_at.elapsed()).max();
             if let Some(c) = auto.decide(Instant::now(), transport::rtt(&conn), interval, current.jpeg_quality, oldest)
             {
                 tracing::debug!("automatic quality: JPEG {} at {}%", c.jpeg_quality, c.scale_pct);
@@ -700,7 +731,7 @@ pub async fn run(
                 st.bytes += buf.len() as u64;
             }
             let (cancel_tx, cancel_rx) = oneshot::channel();
-            inflight.insert(id, InFlight { sent_at: Instant::now(), cancel: Some(cancel_tx) });
+            inflight.insert(id, InFlight::new(cancel_tx, full, &inflight));
             let (conn2, done) = (conn.clone(), done_tx.clone());
             tokio::spawn(async move {
                 let ok = write_frame(&conn2, &buf, cancel_rx).await;
@@ -738,7 +769,7 @@ pub async fn run(
         }
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
-        inflight.insert(id, InFlight { sent_at: Instant::now(), cancel: Some(cancel_tx) });
+        inflight.insert(id, InFlight::new(cancel_tx, full, &inflight));
         let conn2 = conn.clone();
         let done = done_tx.clone();
         tokio::spawn(async move {
@@ -1111,6 +1142,25 @@ mod tests {
 
     /// Something passing over a tile: frame 2 draws it, frame 3 (the tile back to what the
     /// client confirmed) must still be sent, or the client keeps frame 2's version.
+    #[test]
+    fn full_frames_and_those_behind_them_do_not_measure_the_link() {
+        let mut inflight = HashMap::new();
+        let send = |inflight: &mut HashMap<u64, InFlight>, id: u64, full: bool| {
+            let f = InFlight::new(oneshot::channel().0, full, inflight);
+            let measured = f.measured;
+            inflight.insert(id, f);
+            measured
+        };
+        // The first frame of a connection (the whole screen), and one sent while it travels.
+        assert!(!send(&mut inflight, 1, true));
+        assert!(!send(&mut inflight, 2, false));
+        // Once it landed, frames measure again, even with an unmeasured one still in flight.
+        inflight.remove(&1);
+        assert!(send(&mut inflight, 3, false));
+        inflight.remove(&2);
+        assert!(send(&mut inflight, 4, false));
+    }
+
     #[test]
     fn content_back_to_the_confirmed_one_is_sent_while_another_is_in_flight() {
         let mut s = Scheduler::new(64, 64);

@@ -78,9 +78,16 @@ impl AutoQuality {
         self.choice.jpeg_quality = self.choice.jpeg_quality.min(ceiling.max(MIN_QUALITY));
         // Queueing: frames take much longer than the round trip plus the time between frames.
         let budget = rtt + interval.max(Duration::from_millis(40)) + Duration::from_millis(60);
-        let slow = self.delivery.is_some_and(|d| d > budget) || oldest.is_some_and(|o| o > budget * 3);
         let idle = self.acks == 0;
         self.acks = 0;
+        // Nothing acknowledged since the last look: what was measured before says nothing about
+        // the link now. Kept, one slow frame (the first one, the whole screen) went on counting
+        // as slow while the screen stood still, and the picture shrank to half with nothing
+        // being sent.
+        if idle {
+            self.delivery = None;
+        }
+        let slow = self.delivery.is_some_and(|d| d > budget) || oldest.is_some_and(|o| o > budget * 3);
         if slow {
             self.calm_since = None;
             if self.choice.jpeg_quality > MIN_QUALITY {
@@ -89,7 +96,9 @@ impl AutoQuality {
                 self.choice.scale_pct = self.choice.scale_pct.saturating_sub(SCALE_STEP).max(MIN_SCALE);
                 self.last_scale = now;
             }
-        } else if !idle {
+        } else if !idle || oldest.is_none() {
+            // Frames that keep up, or none waiting (a screen standing still): calm. Without
+            // the second, a picture made smaller stayed small until something moved.
             let calm = *self.calm_since.get_or_insert(now);
             if now.duration_since(calm) >= CALM_FOR {
                 self.calm_since = Some(now);
@@ -156,6 +165,38 @@ mod tests {
         t += EVERY;
         assert!(a.decide(t, RTT, FRAME, 85, Some(Duration::from_secs(2))).is_some());
         assert_eq!(a.choice().jpeg_quality, 75);
+    }
+
+    /// Decisions over `steps` turns with nothing acknowledged and nothing in flight.
+    fn idle(a: &mut AutoQuality, t: &mut Instant, steps: u32) -> Choice {
+        for _ in 0..steps {
+            *t += EVERY;
+            a.decide(*t, RTT, FRAME, 85, None);
+        }
+        a.choice()
+    }
+
+    #[test]
+    fn one_slow_frame_does_not_count_once_the_screen_stands_still() {
+        // A reconnect: the first frame (the whole screen) took long, then nothing changes.
+        let mut t = Instant::now();
+        let mut a = AutoQuality::new(85, t);
+        a.acked(Duration::from_millis(1500));
+        t += EVERY;
+        a.decide(t, RTT, FRAME, 85, None);
+        let c = idle(&mut a, &mut t, 60);
+        assert_eq!(c.scale_pct, 100, "the picture shrank with nothing being sent: {c:?}");
+        assert!(c.jpeg_quality >= 75, "{c:?}");
+    }
+
+    #[test]
+    fn a_smaller_picture_comes_back_while_the_screen_stands_still() {
+        let mut t = Instant::now();
+        let mut a = AutoQuality::new(85, t);
+        run(&mut a, &mut t, Duration::from_millis(600), 40);
+        assert_eq!(a.choice().scale_pct, MIN_SCALE);
+        // The link got better, but the screen stopped changing before anything showed it.
+        assert_eq!(idle(&mut a, &mut t, 200), Choice { jpeg_quality: 85, scale_pct: 100 });
     }
 
     #[test]

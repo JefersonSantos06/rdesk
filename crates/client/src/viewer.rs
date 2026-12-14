@@ -8,7 +8,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -57,6 +58,16 @@ const CONTROL_H: f32 = 32.0;
 const REVEAL_EDGE: f32 = 4.0;
 /// The host name keeps at least this much room in the toolbar.
 const NAME_MIN: f32 = 110.0;
+
+/// How many times the window's choices were to be remembered, and the lock writing them.
+static REMEMBERED: AtomicU64 = AtomicU64::new(0);
+static REMEMBERING: Mutex<()> = Mutex::new(());
+
+fn remember_now(host_id: &str, prefs: SessionPrefs) {
+    if let Err(e) = ClientConfig::remember_session(host_id, prefs) {
+        tracing::warn!("remembering this window's settings: {e:#}");
+    }
+}
 
 pub struct ViewerOpts {
     pub connect: ConnectOpts,
@@ -120,6 +131,7 @@ pub fn run(opts: ViewerOpts) -> Result<()> {
     }
     event_loop.run_app(&mut app)?;
     let _ = app.handle.cmd.send(Cmd::Quit);
+    app.remember_at_exit();
     Ok(())
 }
 
@@ -981,9 +993,10 @@ impl App {
         };
         (self.fps, self.quality) = (fps, quality);
         self.auto = prefs.quality == QualityPref::Auto;
-        if !self.auto {
-            self.apply_quality();
-        }
+        // Auto too: its frames per second and ceiling are the preset's, not the host's own
+        // (30 fps). Left out, Auto chosen in the menu ran at 60 fps, and the same Auto
+        // remembered for the next window at 30.
+        self.apply_quality();
         self.sound = prefs.sound;
         self.view = prefs.view;
         self.lock_on_end = prefs.lock_on_end;
@@ -1016,11 +1029,24 @@ impl App {
             return;
         }
         let (id, prefs) = (self.host_id.clone(), self.prefs());
+        let turn = REMEMBERED.fetch_add(1, Ordering::AcqRel) + 1;
         std::thread::spawn(move || {
-            if let Err(e) = ClientConfig::remember_session(&id, prefs) {
-                tracing::warn!("remembering this window's settings: {e:#}");
+            // One at a time, the newest last: two changes in a row (a slider, then a preset)
+            // were written by two threads at once, and the older could land last.
+            let _one = REMEMBERING.lock().unwrap_or_else(|e| e.into_inner());
+            if REMEMBERED.load(Ordering::Acquire) == turn {
+                remember_now(&id, prefs);
             }
         });
+    }
+
+    /// Remember the window as it is now, before the program ends (a change made just before
+    /// closing was still being written by another thread, which ending the program cut off).
+    fn remember_at_exit(&self) {
+        if !self.host_id.is_empty() {
+            let _one = REMEMBERING.lock().unwrap_or_else(|e| e.into_inner());
+            remember_now(&self.host_id, self.prefs());
+        }
     }
 
     /// The word next to the host name: latency when connected, else where it stands.
@@ -2629,7 +2655,8 @@ impl ApplicationHandler<UiEvent> for App {
             }
             UiEvent::FrameUpdated | UiEvent::Wake | UiEvent::Cursor { .. } | UiEvent::Clipboard(_) => {}
             UiEvent::Quality { fps, jpeg_quality, scale_pct } => {
-                self.auto_choice = Some((fps, jpeg_quality, scale_pct));
+                // The host says what it chose when automatic quality starts too.
+                self.auto_choice = self.auto.then_some((fps, jpeg_quality, scale_pct));
             }
             UiEvent::CursorShape { id, image } => {
                 if let Some(img) = image {
@@ -2747,6 +2774,8 @@ impl ApplicationHandler<UiEvent> for App {
             }
             UiEvent::Connected(h) => {
                 self.connected = true;
+                // What the last connection's automatic quality chose; this one starts over.
+                self.auto_choice = None;
                 (self.privacy, self.block_input) = (false, false);
                 if std::mem::take(&mut self.terminal_on_connect) {
                     self.start_terminal(false);
@@ -3536,6 +3565,49 @@ mod tests {
         assert_eq!(parent_of("/home", '/'), "/");
         assert_eq!(parent_of("C:\\Users", '\\'), "C:\\");
         assert_eq!(human(1536), "1.5 KB");
+    }
+
+    /// A window whose commands can be read, as it starts with `prefs`.
+    fn window_with(prefs: SessionPrefs) -> (App, tokio::sync::mpsc::UnboundedReceiver<Cmd>) {
+        let mut handle = conn::test_handle();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        handle.cmd = tx;
+        let mut app = App::new(handle, "test".into(), false, PathBuf::new());
+        app.start_with(prefs);
+        (app, rx)
+    }
+
+    fn quality_sent(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Cmd>) -> Option<(u8, u8)> {
+        let mut last = None;
+        while let Ok(c) = rx.try_recv() {
+            if let Cmd::SetQuality { max_fps, jpeg_quality } = c {
+                last = Some((max_fps, jpeg_quality));
+            }
+        }
+        last
+    }
+
+    #[test]
+    fn each_remembered_quality_is_what_the_window_asks_for() {
+        let custom = SessionPrefs { quality: QualityPref::Custom, fps: 24, jpeg_quality: 66, ..Default::default() };
+        for (prefs, want) in [
+            (SessionPrefs { quality: QualityPref::Auto, ..Default::default() }, Preset::Auto.values()),
+            (SessionPrefs { quality: QualityPref::Speed, ..Default::default() }, Preset::Speed.values()),
+            (SessionPrefs { quality: QualityPref::Quality, ..Default::default() }, Preset::Quality.values()),
+            (custom, (24, 66)),
+        ] {
+            let (app, mut rx) = window_with(prefs);
+            // Auto included: the host's own 30 fps made a remembered Auto slower than the
+            // Auto chosen in the menu.
+            assert_eq!(quality_sent(&mut rx), Some(want), "{:?}", prefs.quality);
+            assert_eq!(app.auto, prefs.quality == QualityPref::Auto);
+            // Remembered as it was chosen, so the next window starts the same.
+            let kept = app.prefs();
+            assert_eq!(kept.quality, prefs.quality);
+            let (again, mut rx) = window_with(kept);
+            assert_eq!(quality_sent(&mut rx), Some(want));
+            assert_eq!(again.prefs(), kept);
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow};
 use flutter_rust_bridge::{DartFnFuture, frb};
 use rdesk_common::account::Session;
-use rdesk_common::config::{self, ClientConfig};
+use rdesk_common::config::{self, ClientConfig, QualityPref, SessionPrefs};
 use rdesk_core::conn::{
     self, Cmd, ConnectOpts, Extensions, Handle, MachineTarget, PasswordAnswer, PasswordReply, UiEvent,
 };
@@ -223,6 +223,11 @@ impl RdSession {
         let id = config::parse_host_id(&self.target.host_id)?;
         let cfg: ClientConfig = config::load_toml(config::CLIENT_CONFIG).unwrap_or_default();
         let key = config::format_host_id(&id);
+        // The quality last chosen for this computer (the phone's are ceilings for automatic
+        // quality, kept as its own settings).
+        let quality = Some(cfg.session_for(&key))
+            .filter(|p| p.quality == QualityPref::Custom)
+            .map(|p| Cmd::SetQuality { max_fps: p.fps, jpeg_quality: p.jpeg_quality });
         let mut entry = cfg.hosts.get(&key).cloned().unwrap_or_default();
         entry.id = key;
         // A computer on the server: through the account in use now, which this session keeps
@@ -270,6 +275,9 @@ impl RdSession {
         let shared = self.shared.clone();
         let sink = Arc::new(sink);
         let handle = conn::spawn(opts, move |ev| forward(&shared, &sink, ev));
+        if let Some(c) = quality {
+            let _ = handle.cmd.send(c);
+        }
         if let Some(old) = self.handle.lock().unwrap().replace(handle) {
             let _ = old.cmd.send(Cmd::Quit);
         }
@@ -346,6 +354,10 @@ impl RdSession {
     #[frb(sync)]
     pub fn set_quality(&self, max_fps: u8, jpeg_quality: u8) {
         self.send(Cmd::SetQuality { max_fps, jpeg_quality });
+        // For the next session with this computer too.
+        if let Err(e) = remember_quality(&self.target.host_id, max_fps, jpeg_quality) {
+            tracing::warn!("remembering the quality: {e:#}");
+        }
     }
 
     /// Fit the picture to this size (0×0: full size), e.g. after a rotation or zoom.
@@ -473,6 +485,15 @@ impl Drop for RdSession {
             let _ = h.cmd.send(Cmd::Quit);
         }
     }
+}
+
+/// Keep the quality chosen for the computer with this host ID, for its next session (with
+/// Settings' "remember each computer", like the desktop's session window).
+fn remember_quality(host_id: &str, max_fps: u8, jpeg_quality: u8) -> Result<()> {
+    let key = config::format_host_id(&config::parse_host_id(host_id)?);
+    let cfg: ClientConfig = config::load_toml(config::CLIENT_CONFIG)?;
+    let prefs = SessionPrefs { quality: QualityPref::Custom, fps: max_fps, jpeg_quality, ..cfg.session_for(&key) };
+    ClientConfig::remember_session(&key, prefs)
 }
 
 fn ev(kind: EventKind) -> SessionEvent {
