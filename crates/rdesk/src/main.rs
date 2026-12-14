@@ -871,6 +871,13 @@ fn main() -> Result<()> {
     let app = matches!(cli.cmd, None | Some(Command::Ui { .. }));
     #[cfg(not(feature = "client"))]
     let app = false;
+    // The app, also at login (`ui --minimized`) and after an update (`ui --takeover`), has no
+    // console window: before Windows 11 24H2 (which leaves it out, see build.rs), close the one
+    // Windows opened for it.
+    #[cfg(feature = "client")]
+    if app {
+        detach_console_if_owned();
+    }
     #[cfg(feature = "host")]
     let agent = matches!(cli.cmd, Some(Command::Host(HostCmd::Run { agent: true, .. })));
     #[cfg(not(feature = "host"))]
@@ -969,17 +976,19 @@ fn main() -> Result<()> {
 
 #[cfg(feature = "client")]
 fn no_command() -> Result<()> {
-    detach_console_if_owned();
     launcher(false, false)
 }
 
 #[cfg(not(feature = "client"))]
 fn no_command() -> Result<()> {
     use clap::CommandFactory as _;
-    Cli::command().print_help()?;
-    // rdesk-host double-clicked on Windows: its console would close before anyone read this.
+    // rdesk-host double-clicked on Windows: a console of its own (Windows 11 24H2 and later
+    // open none, see build.rs), which would close before anyone read this.
     #[cfg(windows)]
-    if console_is_own() {
+    let own = console_is_own();
+    Cli::command().print_help()?;
+    #[cfg(windows)]
+    if own {
         let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
         println!(
             "\nrdesk-host is the host alone: this computer is accessed, it reaches no others. To install it, open \
@@ -992,13 +1001,18 @@ fn no_command() -> Result<()> {
     Ok(())
 }
 
-/// Started by double-clicking: the console window is this program's alone.
+/// Started by double-clicking: the console window is this program's alone, or there is none
+/// (then it opens one).
 #[cfg(all(windows, not(feature = "client")))]
 fn console_is_own() -> bool {
-    use windows_sys::Win32::System::Console::GetConsoleProcessList;
+    use windows_sys::Win32::System::Console::{AllocConsole, GetConsoleProcessList};
     let mut pids = [0u32; 2];
     // SAFETY: the buffer is valid for `pids.len()` entries.
-    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
+    match unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) } {
+        // SAFETY: no arguments; it fails harmlessly if a console appeared meanwhile.
+        0 => unsafe { AllocConsole() != 0 },
+        n => n == 1,
+    }
 }
 
 #[cfg(feature = "client")]

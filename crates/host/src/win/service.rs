@@ -607,7 +607,7 @@ fn start_menu_shortcut(exe: &Path) {
         exe.display(),
         program_dir().display()
     );
-    let ok = std::process::Command::new("powershell")
+    let ok = rdesk_common::std_command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .is_ok_and(|o| o.status.success());

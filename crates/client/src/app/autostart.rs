@@ -37,7 +37,8 @@ impl Autostart {
     }
 }
 
-/// The app's own command line when started automatically.
+/// The app's own command line when started automatically. On Windows rdesk.exe is a console
+/// program that opens no console window this way (its manifest, see crates/rdesk/build.rs).
 const ARGS: [&str; 2] = ["ui", "--minimized"];
 
 pub fn supports_admin() -> bool {
@@ -103,7 +104,7 @@ mod imp {
         s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    fn command_line(exe: &Path) -> String {
+    pub(super) fn command_line(exe: &Path) -> String {
         format!("\"{}\" {}", exe.display(), ARGS.join(" "))
     }
 
@@ -165,13 +166,8 @@ mod imp {
         s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
     }
 
-    fn create_task(exe: &Path) -> Result<()> {
-        let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
-            (Ok(d), Ok(u)) => format!("{d}\\{u}"),
-            (_, Ok(u)) => u,
-            _ => bail!(t!("cannot tell the current user name", "não foi possível saber o nome do usuário atual")),
-        };
-        let xml = format!(
+    pub(super) fn task_xml(user: &str, exe: &Path) -> String {
+        format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>rdesk: remote desktop host and launcher</Description></RegistrationInfo>
@@ -187,10 +183,19 @@ mod imp {
   <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>{args}</Arguments></Exec></Actions>
 </Task>
 "#,
-            user = xml_escape(&user),
+            user = xml_escape(user),
             exe = xml_escape(&exe.display().to_string()),
             args = ARGS.join(" "),
-        );
+        )
+    }
+
+    fn create_task(exe: &Path) -> Result<()> {
+        let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+            (Ok(d), Ok(u)) => format!("{d}\\{u}"),
+            (_, Ok(u)) => u,
+            _ => bail!(t!("cannot tell the current user name", "não foi possível saber o nome do usuário atual")),
+        };
+        let xml = task_xml(&user, exe);
         // Task Scheduler wants UTF-16 with a BOM.
         let mut bytes = vec![0xFF, 0xFE];
         for u in xml.encode_utf16() {
@@ -361,6 +366,23 @@ mod imp {
         if plist().is_ok_and(|p| p.exists()) { Autostart::Login } else { Autostart::Off }
     }
 
+    /// launchd starts the program itself: no Terminal window.
+    pub(super) fn plist_xml(exe: &Path) -> String {
+        let args: String = ARGS.iter().map(|a| format!("<string>{a}</string>")).collect();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>dev.rdesk.app</string>
+  <key>ProgramArguments</key><array><string>{}</string>{args}</array>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+</dict></plist>
+"#,
+            esc(&exe.display().to_string())
+        )
+    }
+
     pub fn apply(mode: Autostart, exe: &Path) -> Result<()> {
         let p = plist()?;
         match mode {
@@ -371,21 +393,8 @@ mod imp {
                 Ok(())
             }
             Autostart::Login => {
-                let args: String = ARGS.iter().map(|a| format!("<string>{a}</string>")).collect();
-                let xml = format!(
-                    r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>dev.rdesk.app</string>
-  <key>ProgramArguments</key><array><string>{}</string>{args}</array>
-  <key>RunAtLoad</key><true/>
-  <key>ProcessType</key><string>Interactive</string>
-</dict></plist>
-"#,
-                    esc(&exe.display().to_string())
-                );
                 std::fs::create_dir_all(p.parent().unwrap())?;
-                std::fs::write(&p, xml)?;
+                std::fs::write(&p, plist_xml(exe))?;
                 Ok(())
             }
             Autostart::LoginAdmin => bail!(t!("not available on macOS", "não disponível no macOS")),
@@ -419,6 +428,15 @@ mod imp {
         if entry().is_ok_and(|p| p.exists()) { Autostart::Login } else { Autostart::Off }
     }
 
+    /// The XDG autostart entry: the program itself, in no terminal.
+    pub(super) fn desktop_entry(exe: &Path) -> String {
+        format!(
+            "[Desktop Entry]\nType=Application\nName=rdesk\nComment=Remote desktop\nExec=\"{}\" {}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            exe.display(),
+            ARGS.join(" ")
+        )
+    }
+
     pub fn apply(mode: Autostart, exe: &Path) -> Result<()> {
         let p = entry()?;
         match mode {
@@ -429,13 +447,8 @@ mod imp {
                 Ok(())
             }
             Autostart::Login => {
-                let text = format!(
-                    "[Desktop Entry]\nType=Application\nName=rdesk\nComment=Remote desktop\nExec=\"{}\" {}\nX-GNOME-Autostart-enabled=true\n",
-                    exe.display(),
-                    ARGS.join(" ")
-                );
                 std::fs::create_dir_all(p.parent().unwrap())?;
-                std::fs::write(&p, text)?;
+                std::fs::write(&p, desktop_entry(exe))?;
                 Ok(())
             }
             Autostart::LoginAdmin => bail!(t!("not available on Linux", "não disponível no Linux")),
@@ -449,5 +462,44 @@ mod imp {
     #[cfg_attr(not(feature = "host"), allow(dead_code))]
     pub fn restart_as_admin(_exe: &Path) -> Result<()> {
         bail!(t!("not available on Linux", "não disponível no Linux"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_login_starts_the_app_minimized() {
+        let exe = Path::new(r"C:\Program Files\rdesk\rdesk.exe");
+        // The Run key: the path quoted (it has spaces), then the app's own arguments.
+        assert_eq!(super::imp::command_line(exe), r#""C:\Program Files\rdesk\rdesk.exe" ui --minimized"#);
+        let xml = super::imp::task_xml(r"PC\Ana & Bia", exe);
+        assert!(xml.contains(r"<Command>C:\Program Files\rdesk\rdesk.exe</Command>"), "{xml}");
+        assert!(xml.contains("<Arguments>ui --minimized</Arguments>"), "{xml}");
+        assert!(xml.contains(r"<UserId>PC\Ana &amp; Bia</UserId>"), "{xml}");
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"), "{xml}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_login_starts_the_app_minimized() {
+        let xml = super::imp::plist_xml(Path::new("/Applications/rdesk.app/Contents/MacOS/rdesk"));
+        assert!(
+            xml.contains(
+                "<array><string>/Applications/rdesk.app/Contents/MacOS/rdesk</string><string>ui</string>\
+                 <string>--minimized</string></array>"
+            ),
+            "{xml}"
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn linux_login_starts_the_app_minimized_in_no_terminal() {
+        let text = super::imp::desktop_entry(Path::new("/usr/bin/rdesk"));
+        assert!(text.contains("\nExec=\"/usr/bin/rdesk\" ui --minimized\n"), "{text}");
+        assert!(text.contains("\nTerminal=false\n"), "{text}");
     }
 }

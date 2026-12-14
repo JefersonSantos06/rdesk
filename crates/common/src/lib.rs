@@ -55,3 +55,18 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command 
     }
     cmd
 }
+
+/// [`command`] for code that does not run on tokio. Windows: needed for every console program
+/// started from the app, the service or the helpers they run, which have no console window
+/// for it to share (Windows would open a new one).
+pub fn std_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}

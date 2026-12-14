@@ -3,8 +3,6 @@
 //! an entry in Settings → Apps, and optionally a computer that is only accessed: it asks the
 //! server to add it (the owner approves it, or an enrollment key adds it at once).
 
-use std::process::Command;
-
 use anyhow::{Context, Result, bail};
 use rdesk_common::config::{self, EnrollConfig};
 use rdesk_common::{t, tf};
@@ -28,7 +26,7 @@ pub struct InstallOpts {
 }
 
 fn reg(args: &[&str]) -> Result<()> {
-    let out = Command::new("reg").args(args).output().context("running reg")?;
+    let out = rdesk_common::std_command("reg").args(args).output().context("running reg")?;
     if !out.status.success() {
         bail!("reg {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -106,7 +104,7 @@ pub fn uninstall() -> Result<String> {
     let dir = service::program_dir();
     if dir.exists() {
         use std::os::windows::process::CommandExt;
-        let _ = Command::new("cmd")
+        let _ = std::process::Command::new("cmd")
             .raw_arg(format!("/c timeout /t 3 /nobreak >nul & rmdir /s /q \"{}\"", dir.display()))
             .creation_flags(0x0800_0008) // CREATE_NO_WINDOW | DETACHED_PROCESS
             .spawn();

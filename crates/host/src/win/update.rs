@@ -90,7 +90,7 @@ async fn prepare(offer: &UpdateOffer) -> Result<Option<PathBuf>> {
     let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
         .join("System32")
         .join("tar.exe");
-    let out = std::process::Command::new(tar)
+    let out = rdesk_common::std_command(tar)
         .arg("-xf")
         .arg(&zip)
         .arg("-C")
@@ -100,7 +100,7 @@ async fn prepare(offer: &UpdateOffer) -> Result<Option<PathBuf>> {
     ensure!(out.status.success(), "unpacking the update: {}", String::from_utf8_lossy(&out.stderr));
     let exe = dir.join("rdesk.exe");
     // It must say it is the version the manifest promises.
-    let out = std::process::Command::new(&exe).arg("--version").output().context("running the new program")?;
+    let out = rdesk_common::std_command(&exe).arg("--version").output().context("running the new program")?;
     let says = String::from_utf8_lossy(&out.stdout);
     ensure!(says.trim() == format!("rdesk {}", m.version), "the new program says {:?}", says.trim());
     Ok(Some(exe))

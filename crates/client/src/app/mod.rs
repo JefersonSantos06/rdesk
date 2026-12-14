@@ -579,7 +579,8 @@ impl eframe::App for App {
             self.exe_checked = Instant::now();
             let now = written(&self.exe);
             if now.is_some() && now != self.exe_written && self.computers.open_sessions() == 0 {
-                let mut cmd = std::process::Command::new(&self.exe);
+                // No console window for it: this one has none to share.
+                let mut cmd = rdesk_common::std_command(&self.exe);
                 cmd.args(["ui", "--takeover"]);
                 if !self.visible {
                     cmd.arg("--minimized");
