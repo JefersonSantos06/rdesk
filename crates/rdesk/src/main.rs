@@ -1528,6 +1528,7 @@ fn split_profile(spec: &str, profiles: &[rdesk_proto::api::Profile]) -> Result<(
     }
 }
 
+#[cfg(feature = "client")]
 fn profile_id(word: &str, profiles: &[rdesk_proto::api::Profile]) -> Result<i64> {
     let word = word.trim();
     if let Some(r) = ShareRole::parse(word) {
@@ -1542,6 +1543,7 @@ fn profile_id(word: &str, profiles: &[rdesk_proto::api::Profile]) -> Result<i64>
     }
 }
 
+#[cfg(feature = "client")]
 /// For servers that only know roles: each profile's closest role.
 fn role_of(profiles: &[rdesk_proto::api::Profile]) -> impl Fn(i64) -> ShareRole + '_ {
     move |id| profiles.iter().find(|p| p.id == id).map_or(ShareRole::View, |p| ShareRole::closest(p.perms))
