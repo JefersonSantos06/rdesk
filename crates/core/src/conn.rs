@@ -1332,10 +1332,12 @@ async fn run_session_on(
         tasks.spawn(async move {
             while let Some(text) = clip_rx.recv().await {
                 if ctrl.send(ClientMsg::Clipboard { text }).is_err() {
-                    break;
+                    return Ok(());
                 }
             }
-            Ok(())
+            // No clipboard here (none could be opened, as on a Linux computer with no
+            // display): nothing comes, and the session goes on without it.
+            std::future::pending::<Result<()>>().await
         });
     }
 
