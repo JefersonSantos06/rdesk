@@ -66,6 +66,8 @@ pub struct MachineRow {
     pub everyone_profile: i64,
     /// Its host applies detailed permissions (see `AgentSync::perms_rev`).
     pub perms_rev: u16,
+    /// The app on it may open sessions on other computers.
+    pub opens_sessions: bool,
 }
 
 /// "aa:bb:cc:dd:ee:ff".
@@ -100,6 +102,7 @@ impl MachineRow {
             macs: r.get::<_, String>("macs")?.split(',').filter(|a| !a.is_empty()).map(str::to_string).collect(),
             everyone_profile: r.get("everyone_profile")?,
             perms_rev: r.get("perms_rev")?,
+            opens_sessions: r.get("opens_sessions")?,
         })
     }
 }
@@ -299,6 +302,11 @@ impl Db {
     pub fn rename_machine(&self, id: i64, name: &str) -> Result<()> {
         let name = clean_name(name)?;
         self.with(|c| c.execute("UPDATE machines SET name = ?2 WHERE id = ?1", params![id, name]))?;
+        Ok(())
+    }
+
+    pub fn set_opens_sessions(&self, id: i64, on: bool) -> Result<()> {
+        self.with(|c| c.execute("UPDATE machines SET opens_sessions = ?2 WHERE id = ?1", params![id, on]))?;
         Ok(())
     }
 

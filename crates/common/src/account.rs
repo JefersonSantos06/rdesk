@@ -191,6 +191,18 @@ impl Session {
         a.write()
     }
 
+    /// Keep what the server now says about this account (`/api/me`: an administrator may have
+    /// changed it), without changing which account is in use.
+    pub fn update_user(&self, user: &UserInfo) -> Result<()> {
+        let mut a = Accounts::read();
+        let key = self.key();
+        match a.sessions.iter_mut().find(|s| s.key() == key) {
+            Some(s) if s.user != *user => s.user = user.clone(),
+            _ => return Ok(()),
+        }
+        a.write()
+    }
+
     /// Use the saved account `key` from now on. It may have expired: then the app asks to
     /// sign in to it again.
     pub fn activate(key: &str) -> Result<()> {
@@ -264,6 +276,81 @@ pub struct Registration {
     pub relay_url: String,
     /// The host ID this registration is for.
     pub endpoint_id: String,
+    /// The server's copy of whether the app here may open sessions on other computers (see
+    /// [`api::Machine::opens_sessions`]), as the host last heard it.
+    #[serde(default = "yes")]
+    pub opens_sessions: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Why the app on this computer may not open sessions on other computers, if it may not:
+/// its own settings (`open_sessions` in host.toml) or who manages it on the server say so.
+/// Checked before every connection, through the server or not.
+pub fn this_computer_limit() -> Option<&'static str> {
+    let cfg: config::HostConfig = config::load_toml(config::HOST_CONFIG).unwrap_or_default();
+    if !cfg.open_sessions {
+        return Some(crate::t!(
+            "This computer is set to only be accessed: the app here cannot open sessions on other computers \
+             (an administrator of this computer can change it in This computer → Security).",
+            "Este computador está configurado para só ser acessado: o app aqui não abre sessões em outros \
+             computadores (um administrador deste computador pode mudar em Este computador → Segurança)."
+        ));
+    }
+    if Registration::load().is_some_and(|r| !r.opens_sessions) {
+        return Some(managed_limit());
+    }
+    None
+}
+
+/// The limit on this computer set by who manages it on the server.
+pub fn managed_limit() -> &'static str {
+    crate::t!(
+        "Who manages this computer on the server set it to only be accessed: the app here cannot open sessions \
+         on other computers.",
+        "Quem gerencia este computador no servidor o configurou para só ser acessado: o app aqui não abre \
+         sessões em outros computadores."
+    )
+}
+
+/// Why `user`'s account may not open sessions on other computers, if it may not.
+pub fn account_limit(user: &UserInfo) -> Option<&'static str> {
+    (!user.can_connect).then(|| {
+        crate::t!(
+            "An administrator of the server set your account to not open sessions on other computers. Your own \
+             computers can still be accessed.",
+            "Um administrador do servidor configurou sua conta para não abrir sessões em outros computadores. \
+             Seus próprios computadores continuam podendo ser acessados."
+        )
+    })
+}
+
+/// Signs a presence proof for this computer (`user_id`, scope view), when its host key
+/// cannot be read here (the Windows service keeps it): set once by apps with a host.
+pub type HereSigner = fn(i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>>;
+
+static HERE_SIGNER: std::sync::OnceLock<HereSigner> = std::sync::OnceLock::new();
+
+pub fn set_here_signer(f: HereSigner) {
+    let _ = HERE_SIGNER.set(f);
+}
+
+/// A presence proof (view) to send with `session`'s ticket requests when this computer is
+/// registered with the same server: the server then also applies this computer's limit
+/// ([`api::Machine::opens_sessions`]). `None` when it is not registered there.
+pub async fn ticket_proof(session: &Session) -> Option<String> {
+    let reg = Registration::load()?;
+    if reg.server != session.server {
+        return None;
+    }
+    let signed = match HERE_SIGNER.get() {
+        Some(f) => f(session.user.id).await,
+        None => crate::transport::HostIdentity::load()
+            .map(|id| here_proof(&id.secret_key(), session.user.id, api::Here::View)),
+    };
+    signed.map_err(|e| tracing::debug!("presence proof for a ticket: {e:#}")).ok()
 }
 
 impl Registration {

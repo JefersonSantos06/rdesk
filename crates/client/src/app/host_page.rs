@@ -1727,6 +1727,39 @@ impl HostPage {
         });
         ui.add_space(space::M);
 
+        // Only being reached: the app here does not open sessions on others (a kiosk).
+        let by_server = self.this_machine.as_ref().is_some_and(|m| !m.opens_sessions)
+            || self.registration.as_ref().is_some_and(|r| !r.opens_sessions);
+        let cfg = &mut self.cfg;
+        ui::card(ui, |ui| {
+            tall_row(
+                ui,
+                |ui| {
+                    ui.label(RichText::new(icons::LINK).size(ui::size::ICON + 4.0).color(p.muted));
+                    title_detail(
+                        ui,
+                        t!(
+                            "The app here may open sessions on other computers",
+                            "O app aqui pode abrir sessões em outros computadores"
+                        ),
+                        Some(t!(
+                            "Off: this computer is only accessed (a kiosk). Connect, Files and Terminal stop working \
+                             here, also on the local network; others still reach it.",
+                            "Desligado: este computador só é acessado (um quiosque). Conectar, Arquivos e Terminal \
+                             param de funcionar aqui, também na rede local; os outros continuam acessando ele."
+                        )),
+                    );
+                },
+                |ui| {
+                    ui::toggle(ui, &mut cfg.open_sessions);
+                },
+            );
+            if by_server {
+                warn_line(ui, rdesk_common::account::managed_limit());
+            }
+        });
+        ui.add_space(space::M);
+
         // Locking it and ending idle sessions.
         ui::card(ui, |ui| {
             tall_row(
@@ -3269,6 +3302,7 @@ mod sample {
                 server_key: String::new(),
                 relay_url: "https://relay.familia-santos.exemplo.com.br".into(),
                 endpoint_id: String::new(),
+                opens_sessions: true,
             });
             self
         }
@@ -3305,6 +3339,7 @@ mod sample {
                 perms: if mine { rdesk_proto::Perms::ALL } else { rdesk_proto::Perms::NONE },
                 narrowed: false,
                 everyone_profile: rdesk_proto::api::PROFILE_CONTROL,
+                opens_sessions: true,
             };
             let shares = Shares {
                 users: vec![

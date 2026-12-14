@@ -54,7 +54,7 @@ async fn sharing_controls_access_and_unsharing_kicks() {
         server: server_url.clone(),
         token: ana_token.clone(),
         expires_at: ana_exp,
-        user: UserInfo { id: ana.id, email: ana.email.clone(), name: String::new(), is_admin: true },
+        user: UserInfo { id: ana.id, email: ana.email.clone(), name: String::new(), is_admin: true, can_connect: true },
         relay_url: relay.clone(),
         server_name: "Family".into(),
     };

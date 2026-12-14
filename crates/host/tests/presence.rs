@@ -43,7 +43,13 @@ async fn at_the_computer_you_see_it_and_may_manage_it() {
         server: server_url.clone(),
         token: ana_token,
         expires_at: ana_exp,
-        user: UserInfo { id: ana.id, email: ana.email.clone(), name: String::new(), is_admin: false },
+        user: UserInfo {
+            id: ana.id,
+            email: ana.email.clone(),
+            name: String::new(),
+            is_admin: false,
+            can_connect: true,
+        },
         relay_url: format!("{server_url}/"),
         server_name: "Family".into(),
     };

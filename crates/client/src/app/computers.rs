@@ -21,12 +21,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use egui::{Align, Color32, Key, Layout, RichText, Sense, Vec2};
-use rdesk_common::account::Session;
+use rdesk_common::account::{self, Session};
 use rdesk_common::agent::{self, Agent};
 use rdesk_common::config::{self, AuthPref, ClientConfig, HostEntry, parse_host_id};
 use rdesk_common::i18n::{access_label, role_label, visibility_label};
 use rdesk_common::{t, tf};
-use rdesk_proto::api::{Here, HistoryEntry, Machine, MachineRequest, Shares, UpdateMachine, UserRef, Visibility};
+use rdesk_proto::api::{
+    Here, HistoryEntry, Machine, MachineRequest, Shares, UpdateMachine, UserInfo, UserRef, Visibility,
+};
 use tokio::sync::mpsc;
 
 use super::access::{self, AccessDialog};
@@ -56,6 +58,17 @@ pub(super) struct Snapshot {
     requests: Vec<MachineRequest>,
     agent_keys: Option<Result<Vec<(String, String)>, String>>,
     refreshing: bool,
+    /// Why this app may not open sessions on other computers, if it may not.
+    limit: Option<String>,
+}
+
+/// Why this app may not open sessions on other computers, if it may not: the account (as the
+/// server last said), this computer's own settings, or who manages it on the server.
+fn connect_limit(user: Option<&UserInfo>, list: Option<&Vec<Machine>>) -> Option<String> {
+    user.and_then(account::account_limit)
+        .or_else(account::this_computer_limit)
+        .or_else(|| list?.iter().any(|m| m.here.is_some() && !m.opens_sessions).then(account::managed_limit))
+        .map(str::to_string)
 }
 
 pub(super) enum WorkerCmd {
@@ -101,11 +114,17 @@ async fn worker(shared: Arc<Mutex<Snapshot>>, mut rx: mpsc::UnboundedReceiver<Wo
         ctx.request_repaint();
         let session = Session::load();
         let account = session.as_ref().map(Session::key);
+        let mut user = session.as_ref().map(|s| s.user.clone());
         let (list, requests) = match session {
             // With a presence proof: this computer is listed whoever registered it.
             Some(s) => match presence::api(&s, Some(Here::View)).await {
                 Ok(api) => {
-                    let (list, requests) = tokio::join!(api.machines(), api.machine_requests());
+                    let (list, requests, me) = tokio::join!(api.machines(), api.machine_requests(), api.me());
+                    // An administrator may have limited (or freed) the account meanwhile.
+                    if let Ok(me) = me {
+                        let _ = s.update_user(&me);
+                        user = Some(me);
+                    }
                     (list.map_err(|e| short_error(&e)), requests.ok())
                 }
                 Err(e) => (Err(short_error(&e)), None),
@@ -127,6 +146,11 @@ async fn worker(shared: Arc<Mutex<Snapshot>>, mut rx: mpsc::UnboundedReceiver<Wo
             if list.is_ok() || !matches!(snap.machines, Some(Ok(_))) {
                 snap.machines = Some(list);
             }
+            let listed = match &snap.machines {
+                Some(Ok(l)) => Some(l),
+                _ => None,
+            };
+            snap.limit = connect_limit(user.as_ref(), listed);
             snap.refreshing = false;
         }
         ctx.request_repaint();
@@ -484,6 +508,8 @@ pub(super) struct Computers {
     pub(super) unregister_here: bool,
     /// The app restarts as administrator: quit (taken by the window).
     pub(super) quit_requested: bool,
+    /// Why this app may not open sessions (from the last list), if it may not.
+    limit: Option<String>,
 }
 
 impl Computers {
@@ -519,6 +545,7 @@ impl Computers {
             register_here: false,
             unregister_here: false,
             quit_requested: false,
+            limit: None,
         }
     }
 
@@ -544,7 +571,7 @@ impl Computers {
 
     /// Opening a session to it: its screen and files make no sense from itself.
     fn connectable(&self, it: &Item) -> bool {
-        it.can_connect() && !self.is_this_item(it)
+        it.can_connect() && !self.is_this_item(it) && self.limit.is_none()
     }
 
     /// Show "Manage access" from another page (This computer).
@@ -752,6 +779,11 @@ impl Computers {
     /// Open a session window to `target`; one on a server keeps `account` (its [`Session::key`])
     /// whatever account the app changes to while it is open.
     fn spawn_session(&mut self, target: &str, label: &str, how: Open, account: Option<String>) {
+        // Only being reached here (the session would refuse it anyway).
+        if let Some(why) = self.limit.clone().or_else(|| account::this_computer_limit().map(str::to_string)) {
+            self.notify(why, true);
+            return;
+        }
         // Its own screen (a picture of itself, endlessly) or files: only its terminal.
         let id = target.split('@').next().unwrap_or(target);
         let id = parse_host_id(id).map(|b| config::format_host_id(&b)).unwrap_or_else(|_| id.to_string());
@@ -981,6 +1013,29 @@ impl Computers {
         let snap = self.shared.lock().unwrap();
         let Some(Ok(list)) = &snap.machines else { return None };
         list.iter().find(|m| m.id == id).cloned()
+    }
+
+    /// Whether the app on `m` may open sessions on other computers (its managers decide).
+    fn set_opens_sessions(&mut self, ctx: &egui::Context, m: &Machine, on: bool) {
+        let (id, name) = (m.id, m.name.clone());
+        self.run_here(ctx, presence::manage_scope(m), move |api| async move {
+            let change = UpdateMachine { opens_sessions: Some(on), ..Default::default() };
+            let m = api.update_machine(id, &change).await?;
+            if !on && m.opens_sessions {
+                anyhow::bail!(tf!(
+                    "The server kept {name} as it was: update the server first.",
+                    "O servidor manteve {name} como estava: atualize o servidor antes."
+                ));
+            }
+            Ok(if on {
+                tf!(
+                    "{name} may open sessions on other computers again.",
+                    "{name} volta a abrir sessões em outros computadores."
+                )
+            } else {
+                tf!("{name} is now only accessed.", "{name} agora só é acessado.")
+            })
+        });
     }
 
     fn save_rename(&mut self, ctx: &egui::Context) {
@@ -1357,6 +1412,8 @@ impl Computers {
                 Item::Server(m) => (m.can_access, m.can_access && m.access.files, m.can_access && m.access.terminal),
                 Item::Local(_) => (true, true, true),
             };
+            let free = self.limit.is_none();
+            let (can, files, terminal) = (can && free, files && free, terminal && free);
             // The computer you are on: only its terminal.
             let this = self.is_this_item(it);
             if !this
@@ -1419,6 +1476,24 @@ impl Computers {
                     if ui.button(ui::with_icon(icons::CLOCK_COUNTER_CLOCKWISE, t!("History…", "Histórico…"))).clicked()
                     {
                         self.manage(ctx, Manage::History(m.clone()));
+                        ui.close();
+                    }
+                    let (icon, label) = if m.opens_sessions {
+                        (icons::LINK_BREAK, t!("Only be accessed", "Só ser acessado"))
+                    } else {
+                        (icons::LINK, t!("Let it open sessions", "Deixar abrir sessões"))
+                    };
+                    if ui
+                        .button(ui::with_icon(icon, label))
+                        .on_hover_text(t!(
+                            "Whether the app on this computer may open sessions on other computers (off: a kiosk, \
+                             it is only accessed)",
+                            "Se o app neste computador pode abrir sessões em outros computadores (desligado: um \
+                             quiosque, ele só é acessado)"
+                        ))
+                        .clicked()
+                    {
+                        self.set_opens_sessions(ctx, m, !m.opens_sessions);
                         ui.close();
                     }
                 }
@@ -1551,14 +1626,17 @@ impl Computers {
         let this = self.is_this(&m.endpoint_id);
         ui.horizontal_wrapped(|ui| {
             let label = if status == Status::Open { t!("Focus", "Mostrar") } else { t!("Connect", "Conectar") };
+            let free = self.limit.is_none();
             if !this {
-                let r =
-                    ui.add_enabled_ui(m.can_access, |ui| ui::primary(ui, ui::with_icon(icons::MONITOR, label))).inner;
+                let r = ui
+                    .add_enabled_ui(m.can_access && free, |ui| ui::primary(ui, ui::with_icon(icons::MONITOR, label)))
+                    .inner;
                 if r.clicked() {
                     self.open(m, Open::Screen);
                 }
             }
             if !this
+                && free
                 && m.can_access
                 && m.access.files
                 && ui::secondary(ui, ui::with_icon(icons::FOLDER, t!("Files", "Arquivos")))
@@ -1570,7 +1648,8 @@ impl Computers {
             {
                 self.open(m, Open::Files);
             }
-            if m.can_access
+            if free
+                && m.can_access
                 && m.access.terminal
                 && ui::secondary(ui, ui::with_icon(icons::TERMINAL_WINDOW, t!("Terminal", "Terminal")))
                     .on_hover_text(t!(
@@ -1607,7 +1686,9 @@ impl Computers {
                 });
             }
         });
-        if this {
+        if let Some(why) = &self.limit {
+            ui::caption(ui, why);
+        } else if this {
             ui::caption(
                 ui,
                 t!(
@@ -1855,19 +1936,25 @@ impl Computers {
         );
         ui.add_space(space::M);
         let this = self.is_this(&e.id);
+        let free = self.limit.is_none();
         ui.horizontal_wrapped(|ui| {
             let label = if open { t!("Focus", "Mostrar") } else { t!("Connect", "Conectar") };
-            if !this && ui::primary(ui, ui::with_icon(icons::MONITOR, label)).clicked() {
+            if !this
+                && ui.add_enabled_ui(free, |ui| ui::primary(ui, ui::with_icon(icons::MONITOR, label))).inner.clicked()
+            {
                 self.open_item(&it, Open::Screen);
             }
-            if !this && ui::secondary(ui, ui::with_icon(icons::FOLDER, t!("Files", "Arquivos"))).clicked() {
+            if !this && free && ui::secondary(ui, ui::with_icon(icons::FOLDER, t!("Files", "Arquivos"))).clicked() {
                 self.open_item(&it, Open::Files);
             }
-            if ui::secondary(ui, ui::with_icon(icons::TERMINAL_WINDOW, t!("Terminal", "Terminal"))).clicked() {
+            if free && ui::secondary(ui, ui::with_icon(icons::TERMINAL_WINDOW, t!("Terminal", "Terminal"))).clicked() {
                 self.open_item(&it, Open::Terminal);
             }
             more_menu(ui, |ui| self.menu_items(ui, &ctx, &it, false));
         });
+        if let Some(why) = &self.limit {
+            ui::caption(ui, why);
+        }
         ui.add_space(space::M);
         ui::section(ui, t!("Host ID", "ID do host"));
         id_line(ui, &e.id, &mut self.toast);
@@ -2543,6 +2630,7 @@ impl Computers {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, signed_in: bool) {
         let ctx = ui.ctx().clone();
         let snap = self.shared.lock().unwrap().clone();
+        self.limit = snap.limit.clone();
         self.read_locals();
         self.poll_detail();
         let machines: Vec<Machine> = match (&snap.machines, signed_in) {
@@ -2575,6 +2663,10 @@ impl Computers {
 
         self.header(ui, &snap, signed_in);
         ui.add_space(space::M);
+        if let Some(why) = &self.limit {
+            ui::banner(ui, Tone::Warning, why, None);
+            ui.add_space(space::S);
+        }
         if !signed_in {
             ui::banner(
                 ui,
@@ -2998,6 +3090,7 @@ pub(in crate::app) mod sample {
             perms: rdesk_proto::Perms::ALL,
             narrowed: false,
             everyone_profile: rdesk_proto::api::PROFILE_CONTROL,
+            opens_sessions: true,
         }
     }
 
@@ -3121,7 +3214,7 @@ pub(in crate::app) mod sample {
             locals: Vec<HostEntry>,
         ) -> Self {
             let (tx, _rx) = mpsc::unbounded_channel();
-            let snap = Snapshot { machines, requests, agent_keys: None, refreshing: false };
+            let snap = Snapshot { machines, requests, agent_keys: None, refreshing: false, limit: None };
             let mut c = Self::new(PathBuf::from("rdesk"), Arc::new(Mutex::new(snap)), tx);
             c.locals = locals;
             c.frozen = true;

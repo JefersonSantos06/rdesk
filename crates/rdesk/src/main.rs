@@ -851,6 +851,9 @@ fn main() -> Result<()> {
         rdesk_common::release::set_host_only();
     }
     let cli = Cli::parse();
+    // Ticket requests from here say which computer they come from (the service signs it).
+    #[cfg(feature = "host")]
+    rdesk_host::admin::install_here_signer();
     #[cfg(feature = "client")]
     let app = matches!(cli.cmd, None | Some(Command::Ui { .. }));
     #[cfg(not(feature = "client"))]
@@ -2128,6 +2131,9 @@ impl CliSession {
 
 #[cfg(feature = "client")]
 async fn cli_session(t: &Target) -> Result<CliSession> {
+    if let Some(why) = rdesk_common::account::this_computer_limit() {
+        bail!("{why}");
+    }
     let ep = transport::bind(None, &t.net, &t.cfg.transport, transport::Role::Client).await?;
     if t.machine.is_none()
         && let Err(e) = transport::local_discovery(&ep, false)

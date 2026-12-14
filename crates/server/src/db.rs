@@ -203,6 +203,12 @@ const SCHEMA: &[&str] = &[
     ALTER TABLE machines ADD COLUMN everyone_profile INTEGER NOT NULL DEFAULT 1;
     ALTER TABLE machines ADD COLUMN perms_rev INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v9: only being reached. An account that may not open sessions on other computers,
+    // and computers whose app may not either (both allowed, as before).
+    r#"
+    ALTER TABLE users ADD COLUMN can_connect INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE machines ADD COLUMN opens_sessions INTEGER NOT NULL DEFAULT 1;
+    "#,
 ];
 
 pub fn now() -> i64 {
@@ -234,6 +240,8 @@ pub struct User {
     pub webauthn_id: Option<String>,
     pub created_at: i64,
     pub last_login: Option<i64>,
+    /// May open sessions on other computers.
+    pub can_connect: bool,
 }
 
 impl User {
@@ -249,6 +257,7 @@ impl User {
             webauthn_id: r.get("webauthn_id")?,
             created_at: r.get("created_at")?,
             last_login: r.get("last_login")?,
+            can_connect: r.get("can_connect")?,
         })
     }
 
@@ -258,6 +267,7 @@ impl User {
             email: self.email.clone(),
             name: self.name.clone(),
             is_admin: self.is_admin,
+            can_connect: self.can_connect,
         }
     }
 }
@@ -372,6 +382,12 @@ impl Db {
         if disabled {
             self.revoke_user_sessions(id)?;
         }
+        Ok(())
+    }
+
+    /// Whether they may open sessions on other computers.
+    pub fn set_can_connect(&self, id: i64, on: bool) -> Result<()> {
+        self.with(|c| c.execute("UPDATE users SET can_connect = ?2 WHERE id = ?1", params![id, on]))?;
         Ok(())
     }
 

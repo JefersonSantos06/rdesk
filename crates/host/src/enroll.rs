@@ -125,6 +125,7 @@ pub(crate) async fn until_registered(
                     server_key: r.server_key,
                     relay_url: r.relay_url,
                     endpoint_id: config::format_host_id(&identity.fingerprint()),
+                    opens_sessions: r.machine.opens_sessions,
                 };
                 reg.save()?;
                 forget_used_key();

@@ -33,6 +33,8 @@ class _ComputersPageState extends State<ComputersPage> {
   bool _loading = true;
   String _query = '';
   api.Update? _update;
+  /// Why this phone may not open sessions on other computers, if it may not.
+  String? _limit;
 
   @override
   void initState() {
@@ -58,8 +60,10 @@ class _ComputersPageState extends State<ComputersPage> {
       }
     }
     final saved = await api.savedComputers().catchError((_) => <api.SavedComputer>[]);
+    final limit = await api.connectLimit();
     if (!mounted) return;
     setState(() {
+      _limit = limit;
       _account = account;
       _server = server;
       _saved = saved;
@@ -75,6 +79,10 @@ class _ComputersPageState extends State<ComputersPage> {
   }
 
   void _open(Target target, Open what) {
+    if (_limit != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(_limit!)));
+      return;
+    }
     Navigator.of(context).push(MaterialPageRoute(builder: (_) => SessionPage(target: target, open: what)));
   }
 
@@ -245,6 +253,11 @@ class _ComputersPageState extends State<ComputersPage> {
           padding: const EdgeInsets.only(bottom: 96),
           children: [
             if (_update != null) UpdateBanner(update: _update!),
+            if (_limit != null)
+              ListTile(
+                leading: Icon(Icons.link_off, color: theme.colorScheme.tertiary),
+                title: Text(_limit!),
+              ),
             if (_error != null)
               ListTile(
                 leading: Icon(Icons.error_outline, color: theme.colorScheme.error),
@@ -265,11 +278,11 @@ class _ComputersPageState extends State<ComputersPage> {
                   title: Text(c.name),
                   subtitle: Text(_statusOf(c)),
                   trailing: c.direct ? Tooltip(message: t('Direct access on', 'Acesso direto ligado'), child: const Icon(Icons.warning_amber, size: 18)) : null,
-                  enabled: c.canAccess,
-                  onTap: c.canAccess
+                  enabled: c.canAccess && _limit == null,
+                  onTap: c.canAccess && _limit == null
                       ? () => _open(_targetOf(c), c.canSee ? Open.screen : (c.canFiles ? Open.files : Open.terminal))
                       : null,
-                  onLongPress: c.canAccess ? () => _actions(c) : null,
+                  onLongPress: c.canAccess && _limit == null ? () => _actions(c) : null,
                 ),
             ],
             if (saved.isNotEmpty || _account == null) ...[

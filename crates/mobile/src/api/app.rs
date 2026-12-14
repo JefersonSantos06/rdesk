@@ -64,6 +64,8 @@ pub struct Account {
     pub name: String,
     pub is_admin: bool,
     pub days_left: i64,
+    /// May open sessions on other computers (an administrator can turn it off).
+    pub can_connect: bool,
 }
 
 fn account_of(s: &Session) -> Account {
@@ -75,6 +77,7 @@ fn account_of(s: &Session) -> Account {
         name: s.user.name.clone(),
         is_admin: s.user.is_admin,
         days_left: s.days_left(),
+        can_connect: s.user.can_connect,
     }
 }
 
@@ -205,7 +208,16 @@ pub struct Computer {
 /// The computers on the server (signed in only).
 pub async fn computers() -> Result<Vec<Computer>> {
     let s = Session::load().ok_or_else(|| anyhow!(rdesk_common::t!("Not signed in.", "Você não entrou.")))?;
-    let list = run(async move { s.api()?.machines().await }).await?;
+    let list = run(async move {
+        let api = s.api()?;
+        let (list, me) = tokio::join!(api.machines(), api.me());
+        // An administrator may have limited (or freed) the account meanwhile.
+        if let Ok(me) = me {
+            let _ = s.update_user(&me);
+        }
+        list
+    })
+    .await?;
     let mut out: Vec<Computer> = list
         .into_iter()
         .map(|m| Computer {
@@ -229,6 +241,15 @@ pub async fn computers() -> Result<Vec<Computer>> {
         .collect();
     out.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(out)
+}
+
+/// Why this phone may not open sessions on other computers, if it may not: the account (as
+/// the server last said), or this phone set to only be accessed by who manages it.
+pub fn connect_limit() -> Option<String> {
+    Session::load()
+        .and_then(|s| account::account_limit(&s.user))
+        .or_else(account::this_computer_limit)
+        .map(str::to_string)
 }
 
 /// A computer saved on this phone, reached without the server (local network, Tailscale).

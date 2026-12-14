@@ -475,6 +475,9 @@ pub async fn get_ticket(
     client: &[u8; 32],
     cache: &mut CachedTicket,
 ) -> Result<Vec<u8>, (bool, String)> {
+    if let Some(why) = rdesk_common::account::this_computer_limit() {
+        return Err((true, why.into()));
+    }
     let now =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     if let Some((t, exp)) = cache
@@ -496,7 +499,14 @@ pub async fn get_ticket(
             .into(),
         ));
     };
-    let api = session.api().map_err(|e| (true, format!("{e:#}")))?;
+    if let Some(why) = rdesk_common::account::account_limit(&session.user) {
+        return Err((true, why.into()));
+    }
+    let mut api = session.api().map_err(|e| (true, format!("{e:#}")))?;
+    // From a registered computer: say so, so the server applies its limit too.
+    if let Some(p) = rdesk_common::account::ticket_proof(&session).await {
+        api = api.with_here(p);
+    }
     match api.ticket(machine.id, client).await {
         Ok((bytes, r)) => {
             *cache = Some((bytes.clone(), r.expires_at));
@@ -511,8 +521,12 @@ pub async fn get_ticket(
         )),
         Err(e) => {
             let msg = format!("{e:#}");
-            // No access (any more) or the computer is gone: retrying will not help.
-            let fatal = msg.contains("do not have access") || msg.contains("no such computer");
+            // No access (any more), the computer is gone, or this account or computer may
+            // only be reached: retrying will not help.
+            let fatal = msg.contains("do not have access")
+                || msg.contains("no such computer")
+                || msg.contains(rdesk_proto::api::NO_CONNECT_ACCOUNT)
+                || msg.contains(rdesk_proto::api::NO_CONNECT_COMPUTER);
             Err((fatal, msg))
         }
     }
@@ -814,6 +828,10 @@ async fn once(
     view: &SharedView,
     notify: &Notify,
 ) -> End {
+    // Only being reached here: not even on the local network.
+    if let Some(why) = rdesk_common::account::this_computer_limit() {
+        return End::Fatal(why.into());
+    }
     // One endpoint for all reconnects: it keeps its relay connection and path state.
     // Registered computers also need a ticket from the server for this endpoint; the first
     // time, both happen at once (the endpoint's ID comes from a key made beforehand).

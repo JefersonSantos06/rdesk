@@ -870,6 +870,7 @@ impl Account {
                 email: "jeferson.santos.silva@exemplo.com.br".into(),
                 name: "Jeferson Santos da Silva".into(),
                 is_admin: admin,
+                can_connect: true,
             },
             relay_url: String::new(),
             server_name: "rdesk da Família Santos".into(),

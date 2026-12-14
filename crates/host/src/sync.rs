@@ -93,6 +93,13 @@ pub(crate) async fn run(reg: Registration, ep: Endpoint, server: Arc<Server>, re
                     }
                 }
                 server.enforce_revocations().await;
+                // Keep the server's limit on the app here (it also applies on the local network).
+                if let Some(mut r) = Registration::load()
+                    && r.opens_sessions != reply.machine.opens_sessions
+                {
+                    r.opens_sessions = reply.machine.opens_sessions;
+                    let _ = r.save();
+                }
                 for w in reply.wake {
                     let sent = tokio::task::spawn_blocking(move || crate::wake::send(&w)).await.unwrap_or(0);
                     reporter.event(

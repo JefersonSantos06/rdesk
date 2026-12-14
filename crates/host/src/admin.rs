@@ -77,6 +77,7 @@ pub async fn register(session: &Session, name: &str, visibility: rdesk_proto::ap
         server_key: r.server_key,
         relay_url: r.relay_url,
         endpoint_id: config::format_host_id(&id.fingerprint()),
+        opens_sessions: r.machine.opens_sessions,
     };
     reg.save()?;
     forget_enrollment();
@@ -106,6 +107,15 @@ pub async fn here_proof(user_id: i64, scope: rdesk_proto::api::Here) -> Result<S
     }
     let id = HostIdentity::load()?;
     Ok(rdesk_common::account::here_proof(&id.secret_key(), user_id, scope))
+}
+
+/// Let ticket requests from this computer carry its presence proof also when the Windows
+/// service keeps the host key (see `rdesk_common::account::ticket_proof`).
+pub fn install_here_signer() {
+    fn sign(user_id: i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send>> {
+        Box::pin(here_proof(user_id, rdesk_proto::api::Here::View))
+    }
+    rdesk_common::account::set_here_signer(sign);
 }
 
 /// Remove this computer from the server (who registered it, or whoever manages it here)

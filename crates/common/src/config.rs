@@ -191,6 +191,9 @@ pub struct HostConfig {
     /// Windows: no wallpaper while someone is connected (less to send); it comes back when
     /// the session ends.
     pub hide_wallpaper: bool,
+    /// The app here may open sessions on other computers (off: this computer is only
+    /// reached, a kiosk). Who manages it on the server can also turn it off.
+    pub open_sessions: bool,
 }
 
 /// `[allow]` in host.toml: a ceiling on every session here. Someone the server gives full
@@ -367,6 +370,7 @@ impl Default for HostConfig {
             lock_on_end: false,
             idle_minutes: 0,
             hide_wallpaper: true,
+            open_sessions: true,
         }
     }
 }

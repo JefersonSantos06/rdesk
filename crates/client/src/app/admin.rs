@@ -435,6 +435,12 @@ impl AdminPage {
                             if u.disabled {
                                 ui::badge(ui, t!("disabled", "desativado"), Tone::Danger);
                             }
+                            if !u.can_connect {
+                                ui::badge(ui, t!("only accessed", "só é acessado"), Tone::Warning).on_hover_text(t!(
+                                    "Cannot open sessions on other computers; their own can still be accessed",
+                                    "Não abre sessões em outros computadores; os dele continuam podendo ser acessados"
+                                ));
+                            }
                             match (u.has_totp, u.passkeys) {
                                 (false, 0) => {
                                     ui::badge(ui, t!("no second factor yet", "sem segundo fator ainda"), Tone::Warning);
@@ -482,6 +488,26 @@ impl AdminPage {
                                 .clicked()
                             {
                                 let change = UpdateUser { disabled: Some(!u.disabled), ..Default::default() };
+                                op = Some(Op::Update { id: u.id, email: u.email.clone(), change });
+                            }
+                            let (icon, label) = if u.can_connect {
+                                (
+                                    icons::LINK_BREAK,
+                                    t!("Block access to other computers", "Bloquear acesso a outros computadores"),
+                                )
+                            } else {
+                                (icons::LINK, t!("Allow access to other computers", "Permitir acesso a outros computadores"))
+                            };
+                            if menu_item(ui, icon, label)
+                                .on_hover_text(t!(
+                                    "Off: they still sign in and manage their computers, which others can access, but \
+                                     cannot open sessions on any computer (sessions they have open end)",
+                                    "Desligado: a pessoa ainda entra e gerencia os computadores dela, que outros podem \
+                                     acessar, mas não abre sessão em nenhum computador (as que estiverem abertas terminam)"
+                                ))
+                                .clicked()
+                            {
+                                let change = UpdateUser { can_connect: Some(!u.can_connect), ..Default::default() };
                                 op = Some(Op::Update { id: u.id, email: u.email.clone(), change });
                             }
                             if (u.has_totp || u.passkeys > 0)
@@ -1082,6 +1108,7 @@ impl AdminPage {
                 passkeys: (i % 3) as u32,
                 created_at: now() - 86_400 * 40,
                 last_login: if i % 5 == 4 { None } else { Some(now() - 3600 * (i as i64 * 7 + 1)) },
+                can_connect: i % 7 != 3,
             })
             .collect()));
         let oses = ["Windows 11 Pro", "macOS 15", "Linux (Debian 12)", "Android", "FreeBSD"];
@@ -1113,6 +1140,7 @@ impl AdminPage {
                 perms: rdesk_proto::Perms::ALL,
                 narrowed: false,
                 everyone_profile: 1,
+                opens_sessions: true,
             })
             .collect();
         a.releases = Some(Releases {

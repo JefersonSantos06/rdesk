@@ -115,6 +115,7 @@ fn admin_view(st: &Shared, u: &crate::db::User) -> AdminUser {
         passkeys: st.db.passkeys(u.id).map(|p| p.len() as u32).unwrap_or(0),
         created_at: u.created_at,
         last_login: u.last_login,
+        can_connect: u.can_connect,
     }
 }
 
@@ -152,6 +153,19 @@ pub async fn admin_update_user(
             let touched = st.db.revoke_user(id)?;
             st.wake(&touched);
         }
+    }
+    if let Some(on) = req.can_connect {
+        st.db.set_can_connect(id, on)?;
+        if !on {
+            // Sessions they have open on other computers end now.
+            let touched = st.db.revoke_user(id)?;
+            st.wake(&touched);
+        }
+        st.db.audit(
+            Some(me.user.id),
+            "user-can-connect",
+            &format!("{} {}", u.email, if on { "may open sessions" } else { "only reached" }),
+        );
     }
     if req.reset_second_factor {
         st.db.reset_second_factor(id)?;

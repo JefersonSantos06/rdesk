@@ -68,6 +68,11 @@ Future<void> signOut() => RustLib.instance.api.crateApiAppSignOut();
 Future<List<Computer>> computers() =>
     RustLib.instance.api.crateApiAppComputers();
 
+/// Why this phone may not open sessions on other computers, if it may not: the account (as
+/// the server last said), or this phone set to only be accessed by who manages it.
+Future<String?> connectLimit() =>
+    RustLib.instance.api.crateApiAppConnectLimit();
+
 Future<List<SavedComputer>> savedComputers() =>
     RustLib.instance.api.crateApiAppSavedComputers();
 
@@ -111,6 +116,9 @@ class Account {
   final bool isAdmin;
   final PlatformInt64 daysLeft;
 
+  /// May open sessions on other computers (an administrator can turn it off).
+  final bool canConnect;
+
   const Account({
     required this.key,
     required this.server,
@@ -119,6 +127,7 @@ class Account {
     required this.name,
     required this.isAdmin,
     required this.daysLeft,
+    required this.canConnect,
   });
 
   @override
@@ -129,7 +138,8 @@ class Account {
       email.hashCode ^
       name.hashCode ^
       isAdmin.hashCode ^
-      daysLeft.hashCode;
+      daysLeft.hashCode ^
+      canConnect.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -142,7 +152,8 @@ class Account {
           email == other.email &&
           name == other.name &&
           isAdmin == other.isAdmin &&
-          daysLeft == other.daysLeft;
+          daysLeft == other.daysLeft &&
+          canConnect == other.canConnect;
 }
 
 /// A computer on the server that this account may see.

@@ -11,7 +11,7 @@ fn session(server: &str, name: &str, user: i64, email: &str, days: i64) -> Sessi
         server: server.into(),
         token: format!("token-{email}"),
         expires_at: now + days * 86_400,
-        user: UserInfo { id: user, email: email.into(), name: String::new(), is_admin: false },
+        user: UserInfo { id: user, email: email.into(), name: String::new(), is_admin: false, can_connect: true },
         relay_url: format!("{server}/"),
         server_name: name.into(),
     }

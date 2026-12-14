@@ -55,7 +55,21 @@ pub struct UserInfo {
     pub email: String,
     pub name: String,
     pub is_admin: bool,
+    /// May open sessions on other computers (off: only their own computers are reached,
+    /// by others). Older servers do not send it: allowed.
+    #[serde(default = "yes")]
+    pub can_connect: bool,
 }
+
+fn yes() -> bool {
+    true
+}
+
+/// The server's refusal of a ticket for an account that may not open sessions (the app
+/// treats it as final).
+pub const NO_CONNECT_ACCOUNT: &str = "your account cannot open sessions on other computers";
+/// Likewise, for a request from a computer whose app may only be reached.
+pub const NO_CONNECT_COMPUTER: &str = "the app on this computer cannot open sessions on other computers";
 
 /// `GET /api/admin/users` (system admins only).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,6 +84,9 @@ pub struct AdminUser {
     pub passkeys: u32,
     pub created_at: i64,
     pub last_login: Option<i64>,
+    /// See [`UserInfo::can_connect`].
+    #[serde(default = "yes")]
+    pub can_connect: bool,
 }
 
 /// `POST /api/admin/users`: allow an e-mail to log in.
@@ -91,6 +108,9 @@ pub struct UpdateUser {
     /// their next sign-in sets up a new one (a lost phone). Older servers ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reset_second_factor: bool,
+    /// See [`UserInfo::can_connect`]. Older servers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_connect: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,6 +322,10 @@ pub struct Machine {
     /// With [`Visibility::Everyone`]: the access profile everyone gets.
     #[serde(default = "default_profile")]
     pub everyone_profile: i64,
+    /// The app on it may open sessions on other computers (off: it is only reached). Set by
+    /// who manages it; its own settings can also turn it off. Older servers: allowed.
+    #[serde(default = "yes")]
+    pub opens_sessions: bool,
 }
 
 fn default_profile() -> i64 {
@@ -517,6 +541,9 @@ pub struct UpdateMachine {
     /// The profile everyone gets with [`Visibility::Everyone`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub everyone_profile: Option<i64>,
+    /// See [`Machine::opens_sessions`]. Older servers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opens_sessions: Option<bool>,
 }
 
 /// `GET`/`PUT /api/machines/{id}/shares`.

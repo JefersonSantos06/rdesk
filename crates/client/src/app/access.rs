@@ -113,8 +113,12 @@ impl Plan {
             api.set_shares(self.id, s).await?;
         }
         if self.visibility.is_some() || self.everyone_profile.is_some() {
-            let change =
-                UpdateMachine { name: None, visibility: self.visibility, everyone_profile: self.everyone_profile };
+            let change = UpdateMachine {
+                name: None,
+                visibility: self.visibility,
+                everyone_profile: self.everyone_profile,
+                ..Default::default()
+            };
             api.update_machine(self.id, &change).await?;
         }
         if let Some(m) = self.managers {

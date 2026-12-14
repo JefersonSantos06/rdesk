@@ -10,8 +10,9 @@ use axum::http::{StatusCode, header};
 use base64::Engine as _;
 use rdesk_proto::api::{
     AgentSync, AgentSyncReply, GroupRef, HEADER_HERE, HERE_MAX_AGE, Here, HereProof, HistoryEntry, Machine, Managers,
-    RegisterMachine, Registered, Revocation, SetManagers, SetShares, ShareLine, ShareRole, ShareSpec, ShareTo, Shares,
-    TicketRequest, TicketResponse, UpdateMachine, UserRef, Visibility, register_message,
+    NO_CONNECT_ACCOUNT, NO_CONNECT_COMPUTER, RegisterMachine, Registered, Revocation, SetManagers, SetShares,
+    ShareLine, ShareRole, ShareSpec, ShareTo, Shares, TicketRequest, TicketResponse, UpdateMachine, UserRef,
+    Visibility, register_message,
 };
 use rdesk_proto::ticket::{SignedTicket, TICKET_MAX_SECS, TicketClaims};
 
@@ -73,6 +74,7 @@ pub fn view(st: &Shared, m: &MachineRow, viewer: Option<i64>) -> Result<Machine,
         perms,
         narrowed,
         everyone_profile: m.everyone_profile,
+        opens_sessions: m.opens_sessions,
     })
 }
 
@@ -166,6 +168,13 @@ impl Presence {
     pub fn on(&self, user: &User, m: &MachineRow) -> Option<Here> {
         let p = self.0.as_ref().ok()?.as_ref()?;
         (p.user_id == user.id && hex::encode(p.endpoint) == m.endpoint_id).then_some(p.scope)
+    }
+
+    /// The host ID of the computer the request comes from, when a valid proof for `user`
+    /// came along (any scope).
+    pub fn from_computer(&self, user: &User) -> Option<String> {
+        let p = self.0.as_ref().ok()?.as_ref()?;
+        (p.user_id == user.id).then(|| hex::encode(p.endpoint))
     }
 
     /// A refusal, with why a proof that came along did not count.
@@ -303,6 +312,21 @@ pub async fn update(
         st.db.set_everyone_profile(id, p).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
         let touched = st.db.revoke_lost(before)?;
         st.wake(&touched);
+    }
+    if let Some(on) = req.opens_sessions {
+        st.db.set_opens_sessions(id, on)?;
+        // Its host keeps a copy (sessions over the local network follow it too).
+        st.wake(&[id]);
+        st.db.audit(
+            Some(s.user.id),
+            "machine-opens-sessions",
+            &format!(
+                "{} → {}{}",
+                m.name,
+                if on { "may open sessions" } else { "only reached" },
+                at_the_computer(by_presence)
+            ),
+        );
     }
     if let Some(v) = req.visibility {
         let before = st.db.snapshot(Some(&[id]))?;
@@ -489,10 +513,20 @@ pub async fn history(
 pub async fn ticket(
     State(st): State<Shared>,
     Authed(s): Authed,
+    here: Presence,
     Path(id): Path<i64>,
     Json(req): Json<TicketRequest>,
 ) -> Result<Json<TicketResponse>, Error> {
     let m = st.db.machine(id)?.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such computer"))?;
+    // Only being reached, for the account or the computer asking (the stricter wins).
+    if !s.user.can_connect {
+        return Err(err(StatusCode::FORBIDDEN, format!("{NO_CONNECT_ACCOUNT} (an administrator turned it off)")));
+    }
+    if let Some(from) = here.from_computer(&s.user)
+        && st.db.machine_by_endpoint(&from)?.is_some_and(|c| !c.opens_sessions)
+    {
+        return Err(err(StatusCode::FORBIDDEN, format!("{NO_CONNECT_COMPUTER} (who manages it turned it off)")));
+    }
     let grant = st.db.access_of(s.user.id, &m)?;
     if grant.is_none() {
         return Err(err(StatusCode::FORBIDDEN, "you do not have access to this computer"));
