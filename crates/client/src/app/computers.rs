@@ -326,6 +326,8 @@ enum Open {
     Screen,
     Files,
     Terminal,
+    /// Only the keyboard and mouse, no picture.
+    InputOnly,
 }
 
 /// Computers saved on this device to reach without the server, by name.
@@ -828,6 +830,9 @@ impl Computers {
             Open::Terminal => {
                 cmd.arg("--terminal");
             }
+            Open::InputOnly => {
+                cmd.arg("--input-only");
+            }
         }
         cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(stderr);
         #[cfg(windows)]
@@ -858,7 +863,7 @@ impl Computers {
     fn raise(&mut self, target: &str, label: &str, how: Open) {
         use std::io::Write as _;
         let what = match how {
-            Open::Screen => crate::conn::Raise::Window,
+            Open::Screen | Open::InputOnly => crate::conn::Raise::Window,
             Open::Files => crate::conn::Raise::Files,
             Open::Terminal => crate::conn::Raise::Terminal,
         };
@@ -1408,12 +1413,17 @@ impl Computers {
     fn menu_items(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, it: &Item, connect: bool) {
         ui.set_min_width(200.0);
         if connect {
-            let (can, files, terminal) = match it {
-                Item::Server(m) => (m.can_access, m.can_access && m.access.files, m.can_access && m.access.terminal),
-                Item::Local(_) => (true, true, true),
+            let (can, files, terminal, input) = match it {
+                Item::Server(m) => (
+                    m.can_access,
+                    m.can_access && m.access.files,
+                    m.can_access && m.access.terminal,
+                    m.can_access && m.access.input,
+                ),
+                Item::Local(_) => (true, true, true, true),
             };
             let free = self.limit.is_none();
-            let (can, files, terminal) = (can && free, files && free, terminal && free);
+            let (can, files, terminal, input) = (can && free, files && free, terminal && free, input && free);
             // The computer you are on: only its terminal.
             let this = self.is_this_item(it);
             if !this
@@ -1430,6 +1440,15 @@ impl Computers {
                     .clicked()
             {
                 self.open_item(it, Open::Files);
+                ui.close();
+            }
+            if !this
+                && ui
+                    .add_enabled(input, egui::Button::new(ui::with_icon(icons::KEYBOARD, input_only_label())))
+                    .on_hover_text(input_only_hint())
+                    .clicked()
+            {
+                self.open_item(it, Open::InputOnly);
                 ui.close();
             }
             if ui
@@ -1647,6 +1666,16 @@ impl Computers {
                     .clicked()
             {
                 self.open(m, Open::Files);
+            }
+            if free
+                && !this
+                && m.can_access
+                && m.access.input
+                && ui::secondary(ui, ui::with_icon(icons::KEYBOARD, input_only_label()))
+                    .on_hover_text(input_only_hint())
+                    .clicked()
+            {
+                self.open(m, Open::InputOnly);
             }
             if free
                 && m.can_access
@@ -1946,6 +1975,14 @@ impl Computers {
             }
             if !this && free && ui::secondary(ui, ui::with_icon(icons::FOLDER, t!("Files", "Arquivos"))).clicked() {
                 self.open_item(&it, Open::Files);
+            }
+            if !this
+                && free
+                && ui::secondary(ui, ui::with_icon(icons::KEYBOARD, input_only_label()))
+                    .on_hover_text(input_only_hint())
+                    .clicked()
+            {
+                self.open_item(&it, Open::InputOnly);
             }
             if free && ui::secondary(ui, ui::with_icon(icons::TERMINAL_WINDOW, t!("Terminal", "Terminal"))).clicked() {
                 self.open_item(&it, Open::Terminal);
@@ -2790,6 +2827,18 @@ fn status_dot(ui: &mut egui::Ui, s: Status) {
 }
 
 /// A "⋯" button with a menu.
+/// A session with only this keyboard and mouse ([`Open::InputOnly`]).
+fn input_only_label() -> &'static str {
+    t!("Keyboard and mouse only", "Só teclado e mouse")
+}
+
+fn input_only_hint() -> &'static str {
+    t!(
+        "No picture: drive a computer whose screen you can see with this keyboard and mouse, like a KVM switch",
+        "Sem imagem: controle um computador cuja tela você está vendo com este teclado e mouse, como um KVM"
+    )
+}
+
 fn more_menu(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     let r = ui.menu_button(RichText::new(icons::DOTS_THREE).size(size::ICON + 1.0), add);
     r.response.on_hover_text(t!("More actions", "Mais ações"));

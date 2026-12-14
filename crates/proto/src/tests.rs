@@ -23,6 +23,7 @@ fn arb_input() -> impl Strategy<Value = InputEvent> {
         (arb_key(), any::<bool>()).prop_map(|(key, down)| InputEvent::Key { key, down }),
         ".{0,64}".prop_map(|text| InputEvent::Text { text }),
         Just(InputEvent::ReleaseAll),
+        (any::<i16>(), any::<i16>()).prop_map(|(dx, dy)| InputEvent::MouseMoveBy { dx, dy }),
     ]
 }
 
@@ -137,6 +138,32 @@ async fn garbage_payload_is_decode_error() {
     let mut r: &[u8] = &buf;
     let e = read_msg::<_, InputEvent>(&mut r, 1024).await.unwrap_err();
     assert!(matches!(e, CodecError::Decode(_)), "{e:?}");
+}
+
+/// Moving by an offset is a new event at the end: the ones before keep their numbers, and a
+/// host from before it cannot read it (so it is sent only to hosts that list the feature).
+#[test]
+fn relative_moves_come_after_the_older_events() {
+    for m in [InputEvent::MouseMoveBy { dx: -3, dy: 120 }, InputEvent::MouseMoveBy { dx: i16::MIN, dy: i16::MAX }] {
+        assert_eq!(roundtrip(&m), m);
+    }
+    assert_eq!(&encode(&InputEvent::ReleaseAll).unwrap()[4..], &[5]);
+    assert_eq!(encode(&InputEvent::MouseMoveBy { dx: 1, dy: 0 }).unwrap()[4], 6);
+    #[derive(serde::Deserialize, Debug)]
+    #[allow(dead_code)]
+    enum OldInputEvent {
+        MouseMove { x: u16, y: u16 },
+        MouseButton { button: crate::MouseButton, down: bool },
+        Scroll { dx: f32, dy: f32 },
+        Key { key: Key, down: bool },
+        Text { text: String },
+        ReleaseAll,
+    }
+    let bytes = encode(&InputEvent::MouseMoveBy { dx: 5, dy: -5 }).unwrap();
+    assert!(decode::<OldInputEvent>(&bytes[4..]).is_err());
+    let ext = ExtHost::Hello { rev: EXT_REV, features: vec![Feature::RelativeMouse] };
+    assert_eq!(roundtrip(&ext), ext);
+    const { assert!(EXT_REV >= 7) };
 }
 
 #[test]

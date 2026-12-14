@@ -7,11 +7,15 @@ import 'rust/api/session.dart';
 /// One session shared by the picture, files and terminal pages: the Rust session, its
 /// events as a broadcast stream, and what is known so far.
 class SessionHub extends ChangeNotifier {
-  SessionHub(this.target, {required this.video, required int maxWidth, required int maxHeight})
+  SessionHub(this.target,
+      {required this.video, required int maxWidth, required int maxHeight, this.inputOnly = false})
       : session = RdSession(
           target: target,
-          options: SessionOptions(maxWidth: maxWidth, maxHeight: maxHeight, video: video),
+          options: SessionOptions(maxWidth: maxWidth, maxHeight: maxHeight, video: video, inputOnly: inputOnly),
         );
+
+  /// Only the keyboard and mouse: no picture (the phone is a touchpad).
+  final bool inputOnly;
 
   final Target target;
   final RdSession session;
@@ -41,6 +45,11 @@ class SessionHub extends ChangeNotifier {
 
   /// The computer is a phone that takes several fingers (a pinch, two-finger gestures).
   bool multitouchSupported = false;
+
+  /// The computer moves its pointer by offsets (keyboard and mouse only needs it), and
+  /// whether its answer came yet.
+  bool relativeMouseSupported = false;
+  bool extensionsKnown = false;
   bool closed = false;
 
   /// Connect (call once).
@@ -79,12 +88,15 @@ class SessionHub extends ChangeNotifier {
         connected = false;
       case EventKind.reconnecting:
         connected = false;
+        extensionsKnown = false;
         status = e.text;
       case EventKind.extensions:
         cursorSupported = e.cursorSupported;
         scalingSupported = e.scalingSupported;
         navSupported = e.navSupported;
         multitouchSupported = e.multitouchSupported;
+        relativeMouseSupported = e.relativeMouseSupported;
+        extensionsKnown = true;
       case EventKind.closed:
         closed = true;
       default:

@@ -77,13 +77,24 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver i
   /// The tools button while it is being dragged.
   Offset? _toolsDrag;
 
+  /// Keyboard and mouse only: no picture, the phone is a touchpad and keyboard for a
+  /// screen the person can see.
+  bool get _pad => widget.open == Open.inputOnly;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     final view = WidgetsBinding.instance.platformDispatcher.views.first;
     final long = (math.max(view.physicalSize.width, view.physicalSize.height)).round();
-    _hub = SessionHub(widget.target, video: widget.open == Open.screen, maxWidth: long, maxHeight: long);
+    _hub = SessionHub(widget.target,
+        video: widget.open == Open.screen, maxWidth: long, maxHeight: long, inputOnly: _pad);
+    if (_pad) {
+      _touch
+        ..mode = TouchMode.touchpad
+        ..relative = true;
+      _keysBar = true;
+    }
     _hub.addListener(_changed);
     _kb.addListener(_onKeyboardText);
     _kbFocus.addListener(_changed);
@@ -103,7 +114,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver i
     WakelockPlus.enable();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     _applyTurn();
-    if (widget.open != Open.screen) {
+    if (widget.open == Open.files || widget.open == Open.terminal) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _openPanel(widget.open));
     }
   }
@@ -227,8 +238,34 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver i
 
   Duration get _now => _clock.elapsed;
 
+  /// Keyboard and mouse only: the computer's pointer is wherever it is, so the phone only
+  /// ever moves it by offsets.
   @override
-  void pointer(Offset remote) => _hub.session.pointer(x: remote.dx, y: remote.dy);
+  void pointer(Offset remote) {
+    if (!_pad) _hub.session.pointer(x: remote.dx, y: remote.dy);
+  }
+
+  @override
+  void pointerBy(Offset delta) {
+    if (_pad && _padReady) _hub.session.moveBy(dx: delta.dx, dy: delta.dy);
+  }
+
+  /// The computer takes moves by an offset (an older rdesk there does not).
+  bool get _padReady => _canInput && _hub.relativeMouseSupported;
+
+  /// Why keyboard and mouse only cannot work with this computer, if it cannot.
+  String? get _padRefusal {
+    final name = _hub.hostname.isEmpty ? widget.target.name : _hub.hostname;
+    if (_hub.access != null && !_canInput) {
+      return t('Your access to $name does not include the keyboard and mouse.',
+          'Seu acesso a $name não inclui o teclado e o mouse.');
+    }
+    if (_hub.extensionsKnown && !_hub.relativeMouseSupported) {
+      return t('The rdesk on $name is too old for keyboard and mouse only: update it there.',
+          'O rdesk em $name é antigo demais para só teclado e mouse: atualize-o lá.');
+    }
+    return null;
+  }
 
   @override
   void button(PointerButton b, bool down) => _hub.session.button(
@@ -257,6 +294,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver i
         HapticFeedback.lightImpact();
         return;
     }
+    if (_pad) return; // no picture to mark
     final r = _Ripple(screen, secondary: kind == TouchFeedback.rightClick);
     _ripples.add(r);
     Timer(const Duration(milliseconds: 400), () {
@@ -283,7 +321,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver i
   bool _fingersOn = true;
   final Map<int, (int, Offset)> _fingers = {};
 
-  bool get _fingersMode => _fingersOn && _canInput && _hub.multitouchSupported;
+  bool get _fingersMode => !_pad && _fingersOn && _canInput && _hub.multitouchSupported;
 
   /// A finger touched, moved (`at`) or lifted (`at` null): tell the phone where they all are.
   void _finger(int pointer, Offset? at) {
@@ -335,19 +373,29 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver i
   /// A mouse plugged into the phone points straight at the picture, as on a computer.
   void _mouse(PointerEvent e) {
     if (!_canInput) return;
+    if (_pad) {
+      // No picture to point at: the mouse moves the computer's pointer as its own.
+      if (e.delta != Offset.zero) pointerBy(e.delta * MediaQuery.devicePixelRatioOf(context));
+      _mouseButtonsTo(e.buttons);
+      return;
+    }
     final remote = _touch.toRemote(e.localPosition);
     _touch.cursor = remote;
     pointer(remote);
-    final changed = e.buttons ^ _mouseButtons;
+    _mouseButtonsTo(e.buttons);
+    setState(() {});
+  }
+
+  void _mouseButtonsTo(int buttons) {
+    final changed = buttons ^ _mouseButtons;
     for (final (bit, b) in const [
       (kPrimaryMouseButton, PointerButton.left),
       (kSecondaryMouseButton, PointerButton.right),
       (kMiddleMouseButton, PointerButton.middle),
     ]) {
-      if (changed & bit != 0) button(b, e.buttons & bit != 0);
+      if (changed & bit != 0) button(b, buttons & bit != 0);
     }
-    _mouseButtons = e.buttons;
-    setState(() {});
+    _mouseButtons = buttons;
   }
 
   void _onWheel(PointerSignalEvent e) {
@@ -500,7 +548,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver i
     final page = what == Open.files ? FilesPage(hub: _hub) : TerminalPage(hub: _hub);
     await Navigator.of(context).push(MaterialPageRoute(builder: (_) => page));
     // Back from a files- or terminal-only start: nothing more to do here.
-    if (!_hub.video && mounted) Navigator.of(context).pop();
+    if (!_hub.video && !_pad && mounted) Navigator.of(context).pop();
   }
 
   Future<void> _sendClipboard() async {
@@ -541,19 +589,20 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver i
       if (phone) ('nav_home', Icons.circle_outlined, t('Home', 'Início'), false),
       if (phone) ('nav_recents', Icons.crop_square, t('Recent apps', 'Recentes'), false),
       if (phone) ('nav_notifications', Icons.notifications_outlined, t('Notifications', 'Notificações'), false),
-      if (_canInput && _hub.multitouchSupported)
+      if (!_pad && _canInput && _hub.multitouchSupported)
         ('fingers', Icons.pan_tool_outlined, t('Touches go to the phone', 'Toques vão para o celular'), _fingersOn),
       if (_canInput) ('keyboard', Icons.keyboard, t('Keyboard', 'Teclado'), _kbFocus.hasFocus && _keyboardOpen),
       if (_canInput) ('keys', Icons.keyboard_command_key, t('Keys', 'Teclas'), _keysBar),
-      (
-        'mode',
-        _touch.mode == TouchMode.touchpad ? Icons.mouse_outlined : Icons.touch_app_outlined,
-        _modeLabel,
-        false,
-      ),
+      if (!_pad)
+        (
+          'mode',
+          _touch.mode == TouchMode.touchpad ? Icons.mouse_outlined : Icons.touch_app_outlined,
+          _modeLabel,
+          false,
+        ),
       ('help', Icons.help_outline, t('Gestures', 'Gestos'), false),
-      if (_hub.monitors.length > 1) ('monitor', Icons.monitor, t('Screen', 'Tela'), false),
-      ('quality', Icons.tune, t('Quality', 'Qualidade'), false),
+      if (!_pad && _hub.monitors.length > 1) ('monitor', Icons.monitor, t('Screen', 'Tela'), false),
+      if (!_pad) ('quality', Icons.tune, t('Quality', 'Qualidade'), false),
       (
         'turn',
         switch (_turn) {
@@ -584,7 +633,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver i
                 [
                   '${s.rttMs} ms',
                   if (s.route.isNotEmpty) s.route,
-                  '${s.fps.round()} ${t('fps', 'qps')}',
+                  if (!_pad) '${s.fps.round()} ${t('fps', 'qps')}',
                 ].join(' · '),
                 style: theme.textTheme.bodySmall,
               ),
@@ -761,14 +810,16 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver i
                       onPointerCancel: _onCancel,
                       onPointerHover: _onHover,
                       onPointerSignal: _onWheel,
-                      child: CustomPaint(
-                        painter: _ScreenPainter(
-                          image: _image,
-                          shown: _touch.shown,
-                          cursor: showCursor ? _touch.toScreen(_touch.cursor) : null,
-                          loupe: _image == null ? null : _touch.loupe,
-                        ),
-                      ),
+                      child: _pad
+                          ? _padSurface(theme)
+                          : CustomPaint(
+                              painter: _ScreenPainter(
+                                image: _image,
+                                shown: _touch.shown,
+                                cursor: showCursor ? _touch.toScreen(_touch.cursor) : null,
+                                loupe: _image == null ? null : _touch.loupe,
+                              ),
+                            ),
                     ),
                   ),
                   // The hidden field that brings up the phone keyboard.
@@ -803,12 +854,14 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver i
                       height: 48,
                       child: IgnorePointer(child: _RippleRing(secondary: r.secondary)),
                     ),
-                  if (!_hub.video) _overlay(theme, _pictureOff(theme)),
+                  if (!_hub.video && !_pad) _overlay(theme, _pictureOff(theme)),
                   if (_hub.video && (!_hub.connected || _image == null)) _overlay(theme, _statusCard(theme)),
+                  if (_pad && (!_hub.connected || _padRefusal != null)) _overlay(theme, _statusCard(theme)),
                   _toolsButton(size),
                 ]);
               }),
             ),
+            if (_pad && _padReady) _padButtons(),
             if (keysBar) _buildKeysBar(theme),
           ]),
         ),
@@ -875,6 +928,65 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver i
     );
   }
 
+  /// Keyboard and mouse only: the touchpad itself, with how to use it.
+  Widget _padSurface(ThemeData theme) {
+    final name = _hub.hostname.isEmpty ? widget.target.name : _hub.hostname;
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 12, 12, 6),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1D2128),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: Colors.white12),
+      ),
+      alignment: Alignment.center,
+      padding: const EdgeInsets.all(24),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        const Icon(Icons.mouse_outlined, color: Colors.white38, size: 40),
+        const SizedBox(height: 12),
+        Text(name, style: theme.textTheme.titleMedium?.copyWith(color: Colors.white70)),
+        const SizedBox(height: 8),
+        Text(
+          t('One finger moves the pointer · tap to click · two fingers tap for the right button or slide to scroll · tap then slide to drag',
+              'Um dedo move o ponteiro · toque para clicar · dois dedos: toque para o botão direito ou deslize para rolar · toque e deslize para arrastar'),
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodySmall?.copyWith(color: Colors.white38),
+        ),
+      ]),
+    );
+  }
+
+  /// The touchpad's two buttons, held as long as the finger stays on them.
+  Widget _padButtons() {
+    Widget pad(PointerButton b, String label) => Expanded(
+          child: Listener(
+            onPointerDown: (_) {
+              HapticFeedback.selectionClick();
+              button(b, true);
+            },
+            onPointerUp: (_) => button(b, false),
+            onPointerCancel: (_) => button(b, false),
+            child: Container(
+              height: 56,
+              margin: const EdgeInsets.symmetric(horizontal: 4),
+              decoration: BoxDecoration(
+                color: const Color(0xFF262B33),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: Colors.white12),
+              ),
+              alignment: Alignment.center,
+              child: Text(label, style: const TextStyle(color: Colors.white54)),
+            ),
+          ),
+        );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+      child: Row(children: [
+        pad(PointerButton.left, t('Left', 'Esquerdo')),
+        pad(PointerButton.right, t('Right', 'Direito')),
+      ]),
+    );
+  }
+
   Widget _overlay(ThemeData theme, Widget child) => Positioned.fill(
         child: Container(color: Colors.black54, alignment: Alignment.center, padding: const EdgeInsets.all(24), child: child),
       );
@@ -891,7 +1003,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver i
       );
 
   Widget _statusCard(ThemeData theme) {
-    final fatal = _hub.fatal;
+    final fatal = _hub.fatal ?? (_pad && _hub.connected ? _padRefusal : null);
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(20),

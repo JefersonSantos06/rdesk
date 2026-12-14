@@ -40,6 +40,9 @@ pub struct SessionOptions {
     pub max_height: u32,
     /// Start with the picture (false: a terminal-only session).
     pub video: bool,
+    /// Only the keyboard and mouse, no picture: the phone is a touchpad and a keyboard for
+    /// the computer ([`RdSession::move_by`]). The host captures nothing.
+    pub input_only: bool,
 }
 
 /// What happened in the session, for the app to show. One flat struct (the fields used
@@ -76,6 +79,9 @@ pub struct SessionEvent {
     pub nav_supported: bool,
     /// The host takes several fingers at once ([`RdSession::touch`]).
     pub multitouch_supported: bool,
+    /// The host moves its pointer by offsets ([`RdSession::move_by`]): keyboard and mouse
+    /// only works with it.
+    pub relative_mouse_supported: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -189,6 +195,28 @@ struct Shared {
     password: Mutex<Option<PasswordReply>>,
     terminals: Mutex<HashMap<u32, mpsc::UnboundedSender<TermClient>>>,
     next_terminal: AtomicU32,
+    /// Pointer movement smaller than a pixel, waiting for more ([`RdSession::move_by`]).
+    motion: Mutex<(f64, f64)>,
+}
+
+/// Add (`dx`, `dy`) to what is waiting in `acc`; the whole pixels go now, in pieces that fit
+/// the event.
+fn whole_pixels(acc: &mut (f64, f64), dx: f64, dy: f64) -> Vec<(i16, i16)> {
+    if dx.is_finite() && dy.is_finite() {
+        acc.0 += dx;
+        acc.1 += dy;
+    }
+    let (mut x, mut y) = (acc.0.trunc(), acc.1.trunc());
+    acc.0 -= x;
+    acc.1 -= y;
+    let mut out = Vec::new();
+    while x != 0.0 || y != 0.0 {
+        let (sx, sy) = (x.clamp(i16::MIN.into(), i16::MAX.into()), y.clamp(i16::MIN.into(), i16::MAX.into()));
+        out.push((sx as i16, sy as i16));
+        x -= sx;
+        y -= sy;
+    }
+    out
 }
 
 fn key_named(name: &str) -> Option<Key> {
@@ -256,6 +284,7 @@ impl RdSession {
         entry.identity = None;
         let net = via.as_ref().map(Session::network).unwrap_or_default();
         let (w, h) = (self.options.max_width, self.options.max_height);
+        let pad = self.options.input_only;
         let opts = ConnectOpts {
             name: self.target.name.clone(),
             ask_password_in_ui: true,
@@ -266,14 +295,16 @@ impl RdSession {
             transport: cfg.transport.clone(),
             net,
             clipboard: true,
-            video: self.options.video,
+            // Keyboard and mouse only: no picture to fit, follow or adapt.
+            video: self.options.video && !pad,
             extensions: Extensions {
-                max_size: (w > 0 && h > 0).then_some((w, h)),
-                cursor: true,
+                max_size: (w > 0 && h > 0 && !pad).then_some((w, h)),
+                cursor: !pad,
                 clipboard_in_app: true,
                 // 16 MB of tiles, and a picture that follows the phone's link.
                 cache_slots: 1024,
-                auto_quality: true,
+                auto_quality: !pad,
+                audio: false,
                 ..Extensions::default()
             },
             device_key: self.device_key.lock().unwrap().clone(),
@@ -321,6 +352,16 @@ impl RdSession {
             Button::Middle => MouseButton::Middle,
         };
         self.send(Cmd::Input(InputEvent::MouseButton { button, down }));
+    }
+
+    /// Move the pointer by (`dx`, `dy`) pixels of the computer from where it is (keyboard and
+    /// mouse only, when [`SessionEvent::relative_mouse_supported`]); fractions add up.
+    #[frb(sync)]
+    pub fn move_by(&self, dx: f64, dy: f64) {
+        let steps = whole_pixels(&mut self.shared.motion.lock().unwrap(), dx, dy);
+        for (dx, dy) in steps {
+            self.send(Cmd::Input(InputEvent::MouseMoveBy { dx, dy }));
+        }
     }
 
     /// Scroll in notches (positive: up / right; fractions are fine).
@@ -602,6 +643,7 @@ fn forward(shared: &Arc<Shared>, sink: &Arc<StreamSink<SessionEvent>>, e: UiEven
             scaling_supported: f.contains(&rdesk_proto::Feature::MaxSize),
             nav_supported: f.contains(&rdesk_proto::Feature::Nav),
             multitouch_supported: f.contains(&rdesk_proto::Feature::MultiTouch),
+            relative_mouse_supported: f.contains(&rdesk_proto::Feature::RelativeMouse),
             ..Default::default()
         },
         UiEvent::Cursor { x, y, visible } => {
@@ -671,4 +713,19 @@ fn forward(shared: &Arc<Shared>, sink: &Arc<StreamSink<SessionEvent>>, e: UiEven
 
 fn monitor(m: &rdesk_proto::MonitorInfo) -> Monitor {
     Monitor { id: m.id, name: m.name.clone(), width: m.width, height: m.height, primary: m.primary }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::whole_pixels;
+
+    #[test]
+    fn touchpad_moves_add_up_to_whole_pixels() {
+        let mut acc = (0.0, 0.0);
+        assert!(whole_pixels(&mut acc, 0.6, -0.3).is_empty());
+        assert_eq!(whole_pixels(&mut acc, 0.6, -0.9), [(1, -1)]);
+        assert!(whole_pixels(&mut acc, f64::INFINITY, 0.0).is_empty());
+        let big = whole_pixels(&mut acc, 40000.0, 0.0);
+        assert_eq!(big.iter().map(|p| i64::from(p.0)).sum::<i64>(), 40000);
+    }
 }

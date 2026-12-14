@@ -573,6 +573,10 @@ pub enum Feature {
     /// stays open on the host for a while, and the same session takes it back with
     /// [`TermClient::Reattach`], with the output it missed.
     KeptTerminal,
+    /// The pointer moves by an offset ([`InputEvent::MouseMoveBy`]), for sessions with no
+    /// picture to aim at: keyboard and mouse only (from a computer next to it, or a phone
+    /// used as a touchpad). Hosts without it would end the input stream on that event.
+    RelativeMouse,
 }
 
 /// What [`ExtClient::Power`] asks for.
@@ -587,8 +591,8 @@ pub enum PowerAction {
 /// Revision of the extensions protocol (1: picture size limit and pointer position;
 /// 2: second frame format, automatic quality, pointer image; 3: phones' system buttons and
 /// typing as text; 4: lock keys; 5: locking the computer; 6: the session's permissions;
-/// 7: terminals that outlive a dropped link).
-pub const EXT_REV: u16 = 7;
+/// 7: terminals that outlive a dropped link; 8: moving the pointer by an offset).
+pub const EXT_REV: u16 = 8;
 
 /// The client's side of a terminal stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -709,6 +713,13 @@ pub enum InputEvent {
     },
     /// Release every key and button the host believes is held.
     ReleaseAll,
+    /// Move the pointer by this much from where it is, in pixels as the client's own pointer
+    /// would have moved (the host adds no acceleration of its own); it stays on the host's
+    /// screens. Only to hosts that listed [`Feature::RelativeMouse`].
+    MouseMoveBy {
+        dx: i16,
+        dy: i16,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -12,7 +12,8 @@ import 'settings_page.dart';
 import 'update.dart';
 
 /// What to open in a session.
-enum Open { screen, files, terminal }
+/// What a session opens on; `inputOnly`: only the keyboard and mouse, the phone as a touchpad.
+enum Open { screen, files, terminal, inputOnly }
 
 /// The computers this account may reach on the server, and the ones saved on the phone.
 class ComputersPage extends StatefulWidget {
@@ -111,6 +112,17 @@ class _ComputersPageState extends State<ComputersPage> {
                 _open(_targetOf(c), Open.screen);
               },
             ),
+          if (c.canControl)
+            ListTile(
+              leading: const Icon(Icons.mouse_outlined),
+              title: Text(t('Keyboard and mouse only', 'Só teclado e mouse')),
+              subtitle: Text(t('No picture: the phone is a touchpad for a screen you can see',
+                  'Sem imagem: o celular é um touchpad para uma tela que você está vendo')),
+              onTap: () {
+                Navigator.pop(ctx);
+                _open(_targetOf(c), Open.inputOnly);
+              },
+            ),
           if (c.canFiles)
             ListTile(
               leading: const Icon(Icons.folder_outlined),
@@ -200,6 +212,7 @@ class _ComputersPageState extends State<ComputersPage> {
           ),
           for (final (icon, label, what) in [
             (Icons.desktop_windows_outlined, t('Connect', 'Conectar'), Open.screen),
+            (Icons.mouse_outlined, t('Keyboard and mouse only', 'Só teclado e mouse'), Open.inputOnly),
             (Icons.folder_outlined, t('Files', 'Arquivos'), Open.files),
             (Icons.terminal, t('Terminal', 'Terminal'), Open.terminal),
           ])

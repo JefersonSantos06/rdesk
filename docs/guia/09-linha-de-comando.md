@@ -59,6 +59,7 @@ computador da rede local.
 rdesk connect "PC da sala"              # abre a janela da sessão
 rdesk connect "PC da sala" --files      # já no painel de arquivos
 rdesk connect "PC da sala" --terminal   # já com um terminal
+rdesk connect "PC da sala" --input-only # só o teclado e o mouse, sem imagem (KVM por software)
 rdesk connect <ID>@192.168.0.20         # rede local, sem servidor
 
 rdesk send "PC da sala" relatorio.pdf fotos.zip              # envia para Downloads/rdesk de lá

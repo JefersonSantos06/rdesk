@@ -28,6 +28,9 @@ const NOTICE_EVERY: Duration = Duration::from_secs(10);
 pub enum InputCmd {
     /// Map normalized coordinates onto this rectangle from now on.
     Monitor(InputRect),
+    /// Every screen of this computer, in the coordinates of [`Backend::mouse_abs`]: where a
+    /// pointer moved by an offset ([`InputEvent::MouseMoveBy`]) may go.
+    Screens(Vec<InputRect>),
     Event(InputEvent),
     /// Where the pointer is on the current monitor (see [`Pointer`]).
     Pointer(tokio::sync::oneshot::Sender<Pointer>),
@@ -283,6 +286,9 @@ impl Backend for Retrying {
     fn touch(&mut self, fingers: &[(u8, i32, i32)]) -> Result<()> {
         self.get()?.touch(fingers)
     }
+    fn mouse_rel(&mut self, dx: i32, dy: i32) -> Result<bool> {
+        self.get()?.mouse_rel(dx, dy)
+    }
     fn caps_lock(&mut self) -> Option<bool> {
         self.get().ok()?.caps_lock()
     }
@@ -306,6 +312,12 @@ pub trait Backend {
     /// The pointer in the same absolute coordinates as [`Backend::mouse_abs`], if known.
     fn pointer(&mut self) -> Option<(i32, i32)> {
         None
+    }
+    /// Move the pointer by an offset itself (true), where the system has its own way that
+    /// works without knowing where the pointer is (Wayland's portal). False: the input thread
+    /// does it with [`Backend::pointer`] and [`Backend::mouse_abs`], kept on the screens.
+    fn mouse_rel(&mut self, _dx: i32, _dy: i32) -> Result<bool> {
+        Ok(false)
     }
     /// Block (or unblock) the local keyboard and mouse.
     fn block_local(&mut self, _on: bool) -> Result<()> {
@@ -344,15 +356,25 @@ pub fn locks_supported() -> bool {
 #[derive(Default)]
 struct State {
     rect: Option<InputRect>,
+    /// Every screen, for moves by an offset ([`InputCmd::Screens`]).
+    screens: Vec<InputRect>,
+    /// Where the last move by an offset put the pointer, and when: the next one starts from
+    /// there while they keep coming (the system may not have moved it yet when asked, and
+    /// every move would lose some), and from where the pointer is after a pause.
+    moved_to: Option<((i32, i32), Instant)>,
     keys: BTreeSet<Key>,
     buttons: Vec<MouseButton>,
     scroll_acc: (f32, f32),
 }
 
+/// Moves by an offset this close together start from where the last one put the pointer.
+const MOVES_TOGETHER: Duration = Duration::from_millis(250);
+
 impl State {
     fn handle(&mut self, b: &mut dyn Backend, cmd: InputCmd) -> Result<()> {
         match cmd {
             InputCmd::Monitor(r) => self.rect = Some(r),
+            InputCmd::Screens(list) => self.screens = list,
             InputCmd::BlockLocal(on, reply) => {
                 let _ = reply.send(b.block_local(on));
             }
@@ -389,7 +411,9 @@ impl State {
                         let (px, py) = map_point(r, x, y);
                         b.mouse_abs(px, py)?;
                     }
+                    self.moved_to = None;
                 }
+                InputEvent::MouseMoveBy { dx, dy } => self.move_by(b, dx.into(), dy.into())?,
                 InputEvent::MouseButton { button, down } => {
                     if down {
                         if !self.buttons.contains(&button) {
@@ -429,6 +453,24 @@ impl State {
         Ok(())
     }
 
+    /// Move the pointer by (`dx`, `dy`), kept on the screens.
+    fn move_by(&mut self, b: &mut dyn Backend, dx: i32, dy: i32) -> Result<()> {
+        if (dx, dy) == (0, 0) || b.mouse_rel(dx, dy)? {
+            return Ok(());
+        }
+        let recent = self.moved_to.filter(|(_, at)| at.elapsed() < MOVES_TOGETHER).map(|(p, _)| p);
+        let screens: Vec<InputRect> =
+            if self.screens.is_empty() { self.rect.into_iter().collect() } else { self.screens.clone() };
+        // Where it is (or, if this system cannot say, the middle of the shown screen).
+        let Some(from) = recent.or_else(|| b.pointer()).or_else(|| screens.first().map(|r| middle(*r))) else {
+            return Ok(());
+        };
+        let to = keep_on_screens(&screens, from, (from.0.saturating_add(dx), from.1.saturating_add(dy)));
+        b.mouse_abs(to.0, to.1)?;
+        self.moved_to = Some((to, Instant::now()));
+        Ok(())
+    }
+
     /// Press `key` once if the client wants it `want` and it is `now` here; not while the
     /// client holds it down itself (the keys menu, an older client).
     fn match_lock(&mut self, b: &mut dyn Backend, key: Key, want: Option<bool>, now: Option<bool>) -> Result<()> {
@@ -459,6 +501,32 @@ impl State {
         }
         self.scroll_acc = (0.0, 0.0);
     }
+}
+
+fn middle(r: InputRect) -> (i32, i32) {
+    (r.x + (r.w / 2) as i32, r.y + (r.h / 2) as i32)
+}
+
+fn contains(r: &InputRect, (x, y): (i32, i32)) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.w as i32 && y < r.y + r.h as i32
+}
+
+/// Where a pointer going from `from` to `to` ends up: `to` if that is on a screen; otherwise
+/// as far as it gets on the screen it was on (or the nearest one), as a real mouse stops at
+/// the edge. No screens known: wherever it goes.
+pub fn keep_on_screens(screens: &[InputRect], from: (i32, i32), to: (i32, i32)) -> (i32, i32) {
+    if screens.is_empty() || screens.iter().any(|r| contains(r, to)) {
+        return to;
+    }
+    let clamp = |r: &InputRect, (x, y): (i32, i32)| {
+        (x.clamp(r.x, r.x + r.w.max(1) as i32 - 1), y.clamp(r.y, r.y + r.h.max(1) as i32 - 1))
+    };
+    let distance = |r: &InputRect| {
+        let (cx, cy) = clamp(r, from);
+        (cx - from.0).unsigned_abs() as u64 + (cy - from.1).unsigned_abs() as u64
+    };
+    let on = screens.iter().find(|r| contains(r, from)).or_else(|| screens.iter().min_by_key(|r| distance(r)));
+    on.map_or(to, |r| clamp(r, to))
 }
 
 /// Normalized 0..=65535 → absolute coordinates inside `r`.
@@ -941,6 +1009,121 @@ mod tests {
         assert!(!is_press(&InputCmd::Event(InputEvent::MouseButton { button: MouseButton::Left, down: false })));
         assert!(is_press(&InputCmd::Event(InputEvent::Key { key: Key::KeyA, down: true })));
         assert!(!is_press(&InputCmd::Event(InputEvent::MouseMove { x: 1, y: 1 })));
+    }
+
+    #[test]
+    fn moves_by_an_offset_stay_on_the_screens() {
+        // Two screens side by side, the right one shorter and lower.
+        let left = InputRect { x: 0, y: 0, w: 1920, h: 1080 };
+        let right = InputRect { x: 1920, y: 200, w: 1280, h: 720 };
+        let screens = [left, right];
+        // Across to the other screen, and back.
+        assert_eq!(keep_on_screens(&screens, (1900, 500), (1950, 510)), (1950, 510));
+        assert_eq!(keep_on_screens(&screens, (1950, 510), (1900, 500)), (1900, 500));
+        // Off the left edge, the top, the corner: it stops at the edge.
+        assert_eq!(keep_on_screens(&screens, (10, 500), (-40, 520)), (0, 520));
+        assert_eq!(keep_on_screens(&screens, (500, 5), (530, -100)), (530, 0));
+        assert_eq!(keep_on_screens(&screens, (3100, 850), (3300, 1000)), (3199, 919));
+        // Along the right screen's top edge toward where the left one is taller: it stays.
+        assert_eq!(keep_on_screens(&screens, (2000, 200), (1990, 150)), (1990, 200));
+        // From nowhere known: onto the nearest screen.
+        assert_eq!(keep_on_screens(&screens, (5000, 300), (5010, 300)), (3199, 300));
+        assert_eq!(keep_on_screens(&[], (5, 5), (-5, -5)), (-5, -5));
+    }
+
+    /// A pointer the system moves where it is told, and tells where it is.
+    #[derive(Default)]
+    struct Pointing {
+        rec: Rec,
+        at: Option<(i32, i32)>,
+        asked: u32,
+    }
+
+    impl Backend for Pointing {
+        fn key(&mut self, key: Key, down: bool) -> Result<()> {
+            self.rec.key(key, down)
+        }
+        fn mouse_abs(&mut self, x: i32, y: i32) -> Result<()> {
+            if self.at.is_some() {
+                self.at = Some((x, y));
+            }
+            self.rec.mouse_abs(x, y)
+        }
+        fn button(&mut self, b: MouseButton, down: bool) -> Result<()> {
+            self.rec.button(b, down)
+        }
+        fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
+            self.rec.scroll(dx, dy)
+        }
+        fn text(&mut self, s: &str) -> Result<()> {
+            self.rec.text(s)
+        }
+        fn pointer(&mut self) -> Option<(i32, i32)> {
+            self.asked += 1;
+            self.at
+        }
+    }
+
+    #[test]
+    fn moves_by_an_offset_start_where_the_pointer_is() {
+        let screen = InputRect { x: 0, y: 0, w: 1000, h: 800 };
+        let mut b = Pointing { at: Some((100, 100)), ..Default::default() };
+        let mut s = State::default();
+        s.handle(&mut b, InputCmd::Screens(vec![screen])).unwrap();
+        let by = |dx, dy| InputCmd::Event(InputEvent::MouseMoveBy { dx, dy });
+        s.handle(&mut b, by(10, -5)).unwrap();
+        s.handle(&mut b, by(10, -5)).unwrap();
+        s.handle(&mut b, by(0, 0)).unwrap();
+        s.handle(&mut b, by(-500, -500)).unwrap();
+        assert_eq!(b.rec.0.lock().unwrap().clone(), ["move 110 95", "move 120 90", "move 0 0"]);
+        // Asked once: the next ones went on from where the last one put it.
+        assert_eq!(b.asked, 1);
+
+        // Someone moved it at the computer, and the moves paused: from where it is now.
+        b.at = Some((600, 600));
+        s.moved_to = s.moved_to.map(|(p, at)| (p, at - MOVES_TOGETHER));
+        s.handle(&mut b, by(1, 1)).unwrap();
+        assert_eq!(b.rec.0.lock().unwrap().last().unwrap(), "move 601 601");
+
+        // A system that cannot say where it is: from the middle of the screen.
+        let mut b = Pointing::default();
+        let mut s = State::default();
+        s.handle(&mut b, InputCmd::Monitor(screen)).unwrap();
+        s.handle(&mut b, by(3, 4)).unwrap();
+        assert_eq!(b.rec.0.lock().unwrap().clone(), ["move 503 404"]);
+    }
+
+    /// A system that moves the pointer by an offset itself (Wayland's portal).
+    struct Relative(Rec);
+
+    impl Backend for Relative {
+        fn key(&mut self, key: Key, down: bool) -> Result<()> {
+            self.0.key(key, down)
+        }
+        fn mouse_abs(&mut self, x: i32, y: i32) -> Result<()> {
+            self.0.mouse_abs(x, y)
+        }
+        fn button(&mut self, b: MouseButton, down: bool) -> Result<()> {
+            self.0.button(b, down)
+        }
+        fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
+            self.0.scroll(dx, dy)
+        }
+        fn text(&mut self, s: &str) -> Result<()> {
+            self.0.text(s)
+        }
+        fn mouse_rel(&mut self, dx: i32, dy: i32) -> Result<bool> {
+            self.0.0.lock().unwrap().push(format!("by {dx} {dy}"));
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn systems_that_move_by_an_offset_do_it_themselves() {
+        let rec = Rec::default();
+        let mut s = State::default();
+        s.handle(&mut Relative(rec.clone()), InputCmd::Event(InputEvent::MouseMoveBy { dx: -7, dy: 3 })).unwrap();
+        assert_eq!(rec.0.lock().unwrap().clone(), ["by -7 3"]);
     }
 
     #[test]

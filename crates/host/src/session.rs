@@ -109,6 +109,11 @@ pub fn infos(monitors: &[MonitorDesc]) -> Vec<MonitorInfo> {
     monitors.iter().map(|m| m.info.clone()).collect()
 }
 
+/// Where the pointer may go when moved by an offset.
+fn screens(monitors: &[MonitorDesc]) -> Vec<crate::capture::InputRect> {
+    monitors.iter().map(|m| m.input_rect).collect()
+}
+
 pub async fn run(
     conn: transport::Connection,
     mut ctrl_w: transport::SendStream,
@@ -154,6 +159,7 @@ pub async fn run(
     if let Some(m) = &initial {
         injector.send(InputCmd::Monitor(m.input_rect));
     }
+    injector.send(InputCmd::Screens(screens(&monitors)));
     let initial_id = initial.as_ref().map(|m| m.info.id).unwrap_or(0);
     let monitors = Arc::new(tokio::sync::Mutex::new(monitors));
 
@@ -234,6 +240,7 @@ pub async fn run(
                             && let Ok(fresh) = capturer.monitors().await
                         {
                             *list = fresh;
+                            injector.send(InputCmd::Screens(screens(&list)));
                         }
                         if let Some(m) = list.iter().find(|m| m.info.id == id) {
                             injector.send(InputCmd::Monitor(m.input_rect));
@@ -777,6 +784,10 @@ where
     // Locking the computer, now or when the session ends.
     if rev >= 5 && can_lock {
         features.push(Feature::Lock);
+    }
+    // Moving the pointer by an offset: keyboard and mouse with no picture.
+    if rev >= 8 && input {
+        features.push(Feature::RelativeMouse);
     }
     write_msg(w, &ExtHost::Hello { rev: rev.min(EXT_REV), features }).await?;
     // What the session may do, in detail, for clients that know it.

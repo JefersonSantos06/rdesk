@@ -37,7 +37,7 @@ de onde veio. Também em *Configurações → Conta → Trocar servidor*.
 
 ## Usar
 
-Toque num computador para conectar. Tocar e segurar mostra as opções: **Arquivos**, **Terminal** e copiar o ID.
+Toque num computador para conectar. Tocar e segurar mostra as opções: **Só teclado e mouse**, **Arquivos**, **Terminal** e copiar o ID.
 
 Na primeira vez, o app mostra os gestos. Eles também ficam no botão flutuante (**Gestos**) e em *Configurações → Controle remoto*.
 
@@ -77,6 +77,21 @@ Você toca na tela do computador onde quer, como numa tela sensível ao toque:
 | Tocar com três dedos | abrir ou fechar o teclado |
 
 Um mouse ligado no celular (Bluetooth ou USB-C) funciona como no computador.
+
+### Só teclado e mouse (o celular como touchpad)
+
+Para um computador cuja tela você já está vendo (na TV, num projetor, ali na mesa): tocar e segurar nele → **Só teclado e mouse**. Não vem imagem nem som; a tela do celular inteira vira um touchpad, com os botões esquerdo e direito embaixo e a barra de teclas aberta.
+
+| Gesto | O que faz |
+|---|---|
+| Deslizar um dedo | move o ponteiro de lá, de onde ele estiver |
+| Tocar | clique |
+| Tocar com dois dedos | botão direito |
+| Deslizar dois dedos | rolar |
+| Tocar, tocar de novo e deslizar | arrastar (ou segure o botão **Esquerdo** e deslize) |
+| Tocar com três dedos | abrir ou fechar o teclado |
+
+O teclado do celular, a barra de teclas, **Atalhos** e **Enviar copiado** funcionam como numa sessão com imagem; um mouse ligado no celular move o ponteiro de lá. É preciso ter a permissão de teclado e mouse naquele computador e uma versão do rdesk lá com esta opção; senão o app diz o que falta.
 
 ### O botão flutuante
 

@@ -13,6 +13,9 @@
 ///
 /// In both: pinch zooms the view, two fingers tapped together are the right button, two
 /// taps of two fingers zoom in or back out, and three fingers tapped show the keyboard.
+///
+/// With no picture ([TouchEngine.relative], keyboard and mouse only) it is a touchpad whose
+/// pointer is on the computer's own screen: moves go as offsets, and there is nothing to zoom.
 library;
 
 import 'dart:math' as math;
@@ -29,6 +32,9 @@ enum TouchFeedback { click, doubleClick, rightClick, dragStart, aim }
 abstract class TouchActions {
   /// Move the remote pointer to `remote` (0..1 across the monitor on each axis).
   void pointer(Offset remote);
+
+  /// Move the remote pointer by `delta`, in the computer's pixels ([TouchEngine.relative]).
+  void pointerBy(Offset delta);
   void button(PointerButton button, bool down);
 
   /// Wheel notches, positive = up / right (fractions are fine).
@@ -69,6 +75,10 @@ const _slowSpeed = 0.04, _fastSpeed = 1.2, _slowGain = 0.5, _fastGain = 2.8;
 /// A fling below this speed (logical pixels per millisecond) stops; it slows down with
 /// this time constant.
 const _flingMin = 0.25, _flingStop = 0.03, _flingDecay = 325.0;
+
+/// With no picture: the computer's pixels per logical pixel of the phone (a phone is about
+/// a quarter as wide as a computer's screen).
+const _relativeGain = 2.5;
 
 /// Direct mode, dragging at the edge of a zoomed view: the view follows.
 const _edge = 32.0, _edgeStep = 8.0;
@@ -120,6 +130,10 @@ class TouchEngine {
 
   /// Touchpad pointer speed, 0.5..2.
   double sensitivity = 1;
+
+  /// No picture (keyboard and mouse only): always a touchpad, moving the pointer by offsets
+  /// ([TouchActions.pointerBy]); two fingers only scroll and tap.
+  bool relative = false;
 
   /// The session may use the keyboard and mouse (else gestures only zoom and move the view).
   bool input = true;
@@ -273,6 +287,10 @@ class TouchEngine {
     _speed = _speed == 0 ? v : _speed * 0.5 + v * 0.5;
     final x = ((_speed - _slowSpeed) / (_fastSpeed - _slowSpeed)).clamp(0.0, 1.0);
     final gain = (_slowGain + (_fastGain - _slowGain) * x * x * (3 - 2 * x)) * sensitivity;
+    if (relative) {
+      actions.pointerBy(delta * gain * _relativeGain);
+      return;
+    }
     final r = shown;
     if (r.isEmpty) return;
     cursor = Offset(
@@ -306,6 +324,7 @@ class TouchEngine {
   }
 
   void _toggleZoom(Offset at) {
+    if (relative) return;
     if (zoom < 1.5) {
       zoomAround(at, _zoomStep);
     } else {
@@ -498,7 +517,7 @@ class TouchEngine {
     final c = (pts[0] + pts[1]) / 2;
     _track.add(t, c);
     if (_multi == _Multi.undecided) {
-      if ((dist / _startDist - 1).abs() > 0.08) {
+      if (!relative && (dist / _startDist - 1).abs() > 0.08) {
         _multi = _Multi.zoom;
       } else if ((c - _startCentroid).distance > 10) {
         _multi = _Multi.pan;

@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -780226221;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 971631697;
 
 // Section: executor
 
@@ -378,6 +378,49 @@ fn wire__crate__api__session__RdSession_list_dir_impl(
                 let api_that_guard = api_that_guard.unwrap();
                 let output_ok = Ok::<_, ()>({
                     crate::api::session::RdSession::list_dir(&*api_that_guard, api_path);
+                })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__session__RdSession_move_by_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "RdSession_move_by",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_)
+            };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_that =
+                <RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RdSession>>>::sse_decode(
+                    &mut deserializer,
+                );
+            let api_dx = <f64>::sse_decode(&mut deserializer);
+            let api_dy = <f64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let mut api_that_guard = None;
+                let decode_indices_ = flutter_rust_bridge::for_generated::lockable_compute_decode_order(vec![
+                    flutter_rust_bridge::for_generated::LockableOrderInfo::new(&api_that, 0, false),
+                ]);
+                for i in decode_indices_ {
+                    match i {
+                        0 => api_that_guard = Some(api_that.lockable_decode_sync_ref()),
+                        _ => unreachable!(),
+                    }
+                }
+                let api_that_guard = api_that_guard.unwrap();
+                let output_ok = Ok::<_, ()>({
+                    crate::api::session::RdSession::move_by(&*api_that_guard, api_dx, api_dy);
                 })?;
                 std::result::Result::Ok(output_ok)
             })())
@@ -2930,6 +2973,7 @@ impl SseDecode for crate::api::session::SessionEvent {
         let mut var_scalingSupported = <bool>::sse_decode(deserializer);
         let mut var_navSupported = <bool>::sse_decode(deserializer);
         let mut var_multitouchSupported = <bool>::sse_decode(deserializer);
+        let mut var_relativeMouseSupported = <bool>::sse_decode(deserializer);
         return crate::api::session::SessionEvent {
             kind: var_kind,
             text: var_text,
@@ -2950,6 +2994,7 @@ impl SseDecode for crate::api::session::SessionEvent {
             scaling_supported: var_scalingSupported,
             nav_supported: var_navSupported,
             multitouch_supported: var_multitouchSupported,
+            relative_mouse_supported: var_relativeMouseSupported,
         };
     }
 }
@@ -2960,10 +3005,12 @@ impl SseDecode for crate::api::session::SessionOptions {
         let mut var_maxWidth = <u32>::sse_decode(deserializer);
         let mut var_maxHeight = <u32>::sse_decode(deserializer);
         let mut var_video = <bool>::sse_decode(deserializer);
+        let mut var_inputOnly = <bool>::sse_decode(deserializer);
         return crate::api::session::SessionOptions {
             max_width: var_maxWidth,
             max_height: var_maxHeight,
             video: var_video,
+            input_only: var_inputOnly,
         };
     }
 }
@@ -3046,47 +3093,47 @@ fn pde_ffi_dispatcher_primary_impl(
 ) {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        9 => wire__crate__api__session__RdSession_nav_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__session__RdSession_send_clipboard_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__session__RdSession_start_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__session__RdSession_use_device_key_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__app__account_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__app__accounts_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__app__app_version_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__app__begin_sign_in_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__app__check_update_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__host__clear_host_password_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__app__computers_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__app__connect_limit_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__device_key__device_key_fingerprint_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__device_key__device_key_line_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__host__disconnect_host_session_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__app__download_update_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__session__event_kind_default_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__app__finish_sign_in_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__app__forget_computer_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__app__forget_password_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__app__has_password_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__host__host_view_default_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__app__init_app_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__app__last_server_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__app__local_only_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__host__register_this_phone_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__app__remove_account_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__app__remove_computer_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__app__save_computer_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__app__saved_computers_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__session__session_event_default_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__host__set_ask_first_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__host__set_host_password_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__app__set_local_only_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__app__sign_out_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__app__start_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__host__start_host_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__host__stop_host_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__host__unregister_this_phone_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__app__use_account_impl(port, ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__host__watch_host_impl(port, ptr, rust_vec_len, data_len),
+        10 => wire__crate__api__session__RdSession_nav_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__session__RdSession_send_clipboard_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__session__RdSession_start_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__session__RdSession_use_device_key_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__app__account_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__app__accounts_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__app__app_version_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__app__begin_sign_in_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__app__check_update_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__host__clear_host_password_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__app__computers_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__app__connect_limit_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__device_key__device_key_fingerprint_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__device_key__device_key_line_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__host__disconnect_host_session_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__app__download_update_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__session__event_kind_default_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__app__finish_sign_in_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__app__forget_computer_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__app__forget_password_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__app__has_password_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__host__host_view_default_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__app__init_app_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__app__last_server_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__app__local_only_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__host__register_this_phone_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__app__remove_account_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__app__remove_computer_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__app__save_computer_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__app__saved_computers_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__session__session_event_default_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__host__set_ask_first_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__host__set_host_password_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__app__set_local_only_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__app__sign_out_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__app__start_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__host__start_host_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__host__stop_host_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__host__unregister_this_phone_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__app__use_account_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__host__watch_host_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3107,25 +3154,26 @@ fn pde_ffi_dispatcher_sync_impl(
         6 => wire__crate__api__session__RdSession_full_frame_impl(ptr, rust_vec_len, data_len),
         7 => wire__crate__api__session__RdSession_key_impl(ptr, rust_vec_len, data_len),
         8 => wire__crate__api__session__RdSession_list_dir_impl(ptr, rust_vec_len, data_len),
-        10 => wire__crate__api__session__RdSession_new_impl(ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__session__RdSession_open_terminal_impl(ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__session__RdSession_pointer_impl(ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__session__RdSession_reconnect_impl(ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__session__RdSession_release_all_impl(ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__session__RdSession_scroll_impl(ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__session__RdSession_select_monitor_impl(ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__session__RdSession_set_max_size_impl(ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__session__RdSession_set_quality_impl(ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__session__RdSession_show_screen_impl(ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__session__RdSession_take_frame_impl(ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__session__RdSession_terminal_close_impl(ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__session__RdSession_terminal_input_impl(ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__session__RdSession_terminal_resize_impl(ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__session__RdSession_text_impl(ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__session__RdSession_touch_impl(ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__session__RdSession_upload_impl(ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__host__generate_host_password_impl(ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__host__host_status_impl(ptr, rust_vec_len, data_len),
+        9 => wire__crate__api__session__RdSession_move_by_impl(ptr, rust_vec_len, data_len),
+        11 => wire__crate__api__session__RdSession_new_impl(ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__session__RdSession_open_terminal_impl(ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__session__RdSession_pointer_impl(ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__session__RdSession_reconnect_impl(ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__session__RdSession_release_all_impl(ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__session__RdSession_scroll_impl(ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__session__RdSession_select_monitor_impl(ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__session__RdSession_set_max_size_impl(ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__session__RdSession_set_quality_impl(ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__session__RdSession_show_screen_impl(ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__session__RdSession_take_frame_impl(ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__session__RdSession_terminal_close_impl(ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__session__RdSession_terminal_input_impl(ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__session__RdSession_terminal_resize_impl(ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__session__RdSession_text_impl(ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__session__RdSession_touch_impl(ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__session__RdSession_upload_impl(ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__host__generate_host_password_impl(ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__host__host_status_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3437,6 +3485,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::session::SessionEvent {
             self.scaling_supported.into_into_dart().into_dart(),
             self.nav_supported.into_into_dart().into_dart(),
             self.multitouch_supported.into_into_dart().into_dart(),
+            self.relative_mouse_supported.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3454,6 +3503,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::session::SessionOptions {
             self.max_width.into_into_dart().into_dart(),
             self.max_height.into_into_dart().into_dart(),
             self.video.into_into_dart().into_dart(),
+            self.input_only.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3973,6 +4023,7 @@ impl SseEncode for crate::api::session::SessionEvent {
         <bool>::sse_encode(self.scaling_supported, serializer);
         <bool>::sse_encode(self.nav_supported, serializer);
         <bool>::sse_encode(self.multitouch_supported, serializer);
+        <bool>::sse_encode(self.relative_mouse_supported, serializer);
     }
 }
 
@@ -3982,6 +4033,7 @@ impl SseEncode for crate::api::session::SessionOptions {
         <u32>::sse_encode(self.max_width, serializer);
         <u32>::sse_encode(self.max_height, serializer);
         <bool>::sse_encode(self.video, serializer);
+        <bool>::sse_encode(self.input_only, serializer);
     }
 }
 

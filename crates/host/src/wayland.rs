@@ -21,8 +21,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use ashpd::desktop::PersistMode;
 use ashpd::desktop::remote_desktop::{
     Axis, DeviceType, KeyState, NotifyKeyboardKeycodeOptions, NotifyKeyboardKeysymOptions,
-    NotifyPointerAxisDiscreteOptions, NotifyPointerButtonOptions, NotifyPointerMotionAbsoluteOptions, RemoteDesktop,
-    SelectDevicesOptions, StartOptions,
+    NotifyPointerAxisDiscreteOptions, NotifyPointerButtonOptions, NotifyPointerMotionAbsoluteOptions,
+    NotifyPointerMotionOptions, RemoteDesktop, SelectDevicesOptions, StartOptions,
 };
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{CreateSessionOptions, Session};
@@ -572,6 +572,15 @@ impl crate::input::Backend for Input {
                 .notify_pointer_motion_absolute(&p.session, node, rx, ry, NotifyPointerMotionAbsoluteOptions::default())
                 .await
         })
+    }
+
+    /// The portal moves it by an offset itself, with no picture needed to know where it is.
+    fn mouse_rel(&mut self, dx: i32, dy: i32) -> Result<bool> {
+        let (dx, dy) = (f64::from(dx), f64::from(dy));
+        self.call(async |p| {
+            p.remote.notify_pointer_motion(&p.session, dx, dy, NotifyPointerMotionOptions::default()).await
+        })?;
+        Ok(true)
     }
 
     fn button(&mut self, b: MouseButton, down: bool) -> Result<()> {

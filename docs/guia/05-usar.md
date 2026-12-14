@@ -178,6 +178,25 @@ para trocar.
 O painel **Info** mostra o computador, o sistema, o seu nível de acesso, a **rota**
 (direta ou relay), a latência, os quadros por segundo e a velocidade.
 
+### Só teclado e mouse
+
+Para usar o teclado e o mouse deste computador em outro cuja tela você já está vendo (um
+Mac ao lado do PC, por exemplo), sem abrir a imagem: no painel do computador ou no botão
+direito, **Só teclado e mouse**.
+
+- Abre uma janela pequena, sem imagem e sem som. Clique em **Usar em …**: o ponteiro some
+  daqui e o mouse e o teclado passam a mexer lá. No Windows vão junto a tecla Windows e o
+  Alt+Tab.
+- Para trazê-los de volta: **Ctrl+Alt+Esc** (num Mac, Ctrl+Option+Esc). A janela mostra o
+  atalho enquanto estiver capturando; trocar de janela também os devolve.
+- Ctrl+Alt+Del e **Desconectar** ficam na janela. A área de transferência continua
+  sincronizada.
+- O computador de lá não captura a tela nem o som: só aplica o teclado e o mouse, com a
+  permissão de teclado e mouse e os limites que ele mesmo põe. Um rdesk lá de antes desta
+  opção recusa com um aviso, e um acesso só de visualizar também.
+- O ponteiro de lá anda o quanto o seu andaria aqui, sem aceleração a mais, e não sai das
+  telas de lá.
+
 ## Quando a conexão cai
 
 - Quedas curtas: a imagem só pausa e volta sozinha.

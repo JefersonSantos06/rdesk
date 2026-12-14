@@ -21,6 +21,14 @@ class Rec implements TouchActions {
     _add('move');
   }
 
+  Offset moved = Offset.zero;
+
+  @override
+  void pointerBy(Offset delta) {
+    moved += delta;
+    _add('move');
+  }
+
   @override
   void button(PointerButton button, bool down) => _add('${button.name} ${down ? 'down' : 'up'}');
 
@@ -368,6 +376,54 @@ void main() {
         ..wait(200);
       expect(p.e.pan.dx, lessThan(pan.dx - 50));
       expect(p.rec.buttons, ['left down']);
+    });
+  });
+
+  group('no picture (keyboard and mouse only)', () {
+    Phone pad() {
+      final p = Phone();
+      p.e
+        ..relative = true
+        ..layout(const Size(400, 800), Rect.zero);
+      return p;
+    }
+
+    test('one finger moves the pointer by offsets', () {
+      final p = pad()
+        ..down(1, center)
+        ..slide(1, center, center + const Offset(60, -30));
+      p.up(1, center + const Offset(60, -30));
+      p.wait(500);
+      expect(p.rec.moved.dx, greaterThan(60), reason: 'the computer is bigger than the phone');
+      expect(p.rec.moved.dy, lessThan(0));
+      expect(p.rec.pointerAt, isNull, reason: 'no picture to point at');
+      expect(p.rec.buttons, isEmpty);
+    });
+
+    test('taps click, two fingers tapped right click, and tap then slide drags', () {
+      final p = pad()
+        ..tap(center)
+        ..wait(400);
+      expect(p.rec.buttons, ['left down', 'left up']);
+      p
+        ..two(const Offset(180, 400), const Offset(220, 400))
+        ..wait(400);
+      expect(p.rec.buttons.sublist(2), ['right down', 'right up']);
+      p
+        ..tap(center)
+        ..wait(100)
+        ..down(1, center)
+        ..slide(1, center, center + const Offset(80, 0))
+        ..up(1, center + const Offset(80, 0))
+        ..wait(400);
+      expect(p.rec.buttons.sublist(4), ['left down', 'left up']);
+    });
+
+    test('two fingers scroll, and spreading them zooms nothing', () {
+      final p = pad()..two(const Offset(180, 500), const Offset(220, 500), by: const Offset(0, -120));
+      expect(p.rec.scrollY, lessThan(-2));
+      p.two(const Offset(150, 400), const Offset(250, 400), spread: 100);
+      expect(p.e.zoom, 1);
     });
   });
 

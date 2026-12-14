@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `ev`, `forward`, `key_named`, `monitor`, `norm`, `remember_quality`, `send`, `terminal`, `text`
+// These functions are ignored because they are not marked as `pub`: `ev`, `forward`, `key_named`, `monitor`, `norm`, `remember_quality`, `send`, `terminal`, `text`, `whole_pixels`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Shared`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `drop`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
@@ -33,6 +33,10 @@ abstract class RdSession implements RustOpaqueInterface {
   void key({required String code, required bool down});
 
   void listDir({required String path});
+
+  /// Move the pointer by (`dx`, `dy`) pixels of the computer from where it is (keyboard and
+  /// mouse only, when [`SessionEvent::relative_mouse_supported`]); fractions add up.
+  void moveBy({required double dx, required double dy});
 
   /// Press a phone host's system button (when [`SessionEvent::nav_supported`]).
   Future<void> nav({required NavButton button});
@@ -316,6 +320,10 @@ class SessionEvent {
   /// The host takes several fingers at once ([`RdSession::touch`]).
   final bool multitouchSupported;
 
+  /// The host moves its pointer by offsets ([`RdSession::move_by`]): keyboard and mouse
+  /// only works with it.
+  final bool relativeMouseSupported;
+
   const SessionEvent({
     required this.kind,
     required this.text,
@@ -336,6 +344,7 @@ class SessionEvent {
     required this.scalingSupported,
     required this.navSupported,
     required this.multitouchSupported,
+    required this.relativeMouseSupported,
   });
 
   static Future<SessionEvent> default_() =>
@@ -361,7 +370,8 @@ class SessionEvent {
       cursorSupported.hashCode ^
       scalingSupported.hashCode ^
       navSupported.hashCode ^
-      multitouchSupported.hashCode;
+      multitouchSupported.hashCode ^
+      relativeMouseSupported.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -386,7 +396,8 @@ class SessionEvent {
           cursorSupported == other.cursorSupported &&
           scalingSupported == other.scalingSupported &&
           navSupported == other.navSupported &&
-          multitouchSupported == other.multitouchSupported;
+          multitouchSupported == other.multitouchSupported &&
+          relativeMouseSupported == other.relativeMouseSupported;
 }
 
 class SessionOptions {
@@ -397,14 +408,23 @@ class SessionOptions {
   /// Start with the picture (false: a terminal-only session).
   final bool video;
 
+  /// Only the keyboard and mouse, no picture: the phone is a touchpad and a keyboard for
+  /// the computer ([`RdSession::move_by`]). The host captures nothing.
+  final bool inputOnly;
+
   const SessionOptions({
     required this.maxWidth,
     required this.maxHeight,
     required this.video,
+    required this.inputOnly,
   });
 
   @override
-  int get hashCode => maxWidth.hashCode ^ maxHeight.hashCode ^ video.hashCode;
+  int get hashCode =>
+      maxWidth.hashCode ^
+      maxHeight.hashCode ^
+      video.hashCode ^
+      inputOnly.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -413,7 +433,8 @@ class SessionOptions {
           runtimeType == other.runtimeType &&
           maxWidth == other.maxWidth &&
           maxHeight == other.maxHeight &&
-          video == other.video;
+          video == other.video &&
+          inputOnly == other.inputOnly;
 }
 
 class Stats {

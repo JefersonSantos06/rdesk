@@ -608,6 +608,10 @@ struct ConnectArgs {
     /// Open a terminal on it right away.
     #[arg(long)]
     terminal: bool,
+    /// Only this keyboard and mouse, no picture: for a computer whose screen you can see
+    /// (like a KVM switch). Click the window to give them, Ctrl+Alt+Esc to take them back.
+    #[arg(long, conflicts_with_all = ["headless", "files", "terminal"])]
+    input_only: bool,
     /// Started by the app: bring the window forward (and open files or a terminal) when the
     /// app writes `show`, `files` or `terminal` to standard input.
     #[arg(long, hide = true)]
@@ -1964,6 +1968,14 @@ fn connect(a: ConnectArgs) -> Result<()> {
     // The session window speaks the app's language.
     rdesk_common::i18n::init_from_config();
     let swap = a.swap_cmd_ctrl || t.cfg.swap_cmd_ctrl || (cfg!(target_os = "macos") && !a.no_swap_cmd_ctrl);
+    if a.input_only {
+        return rdesk_client::input_only::run(rdesk_client::input_only::InputOnlyOpts {
+            connect: opts,
+            swap_cmd_ctrl: swap,
+            control_stdin: a.controlled,
+            account: t.account,
+        });
+    }
     let download_dir = directories::UserDirs::new()
         .and_then(|u| u.download_dir().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
