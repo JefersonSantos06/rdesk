@@ -36,6 +36,8 @@ pub struct Shared {
     pub files_as_user: bool,
     /// For "… opened a terminal" in the activity and on the session bar.
     pub reporter: crate::control::Reporter,
+    /// Terminals that wait for their session to come back after a dropped link.
+    pub shells: Arc<crate::shells::Shells>,
 }
 
 /// How a session ended: whether (and when) to lock the computer afterwards.
@@ -378,6 +380,7 @@ pub async fn run(
             None
         };
         let (activity, lock_on_end) = (activity.clone(), lock_on_end.clone());
+        let (shells, session_id) = (shared.shells.clone(), auth.session_id);
         tasks.spawn(async move {
             loop {
                 let (mut w, r) = match conn.accept_bi().await {
@@ -393,6 +396,7 @@ pub async fn run(
                 let (injector, settings_tx) = (injector.clone(), settings_tx.clone());
                 let (report_rx, capturer) = (report_rx.clone(), capturer.clone());
                 let (clipboard, clip_images) = (clipboard.clone(), clip_images.clone());
+                let shells = shells.clone();
                 tokio::spawn(async move {
                     let res: Result<()> = async {
                         match expect_msg::<_, StreamOpen>(&mut r, MAX_SMALL_MSG).await? {
@@ -429,6 +433,22 @@ pub async fn run(
                             }
                             StreamOpen::Terminal => {
                                 let first = expect_msg::<_, TermClient>(&mut r, MAX_SMALL_MSG).await?;
+                                let count = |d: i32, admin: bool| reporter.terminal(d, admin);
+                                // Back to a shell kept from before the link dropped.
+                                if let TermClient::Reattach { id, seen, cols, rows } = first {
+                                    return shells
+                                        .reattach(
+                                            session_id,
+                                            id,
+                                            seen,
+                                            (cols, rows),
+                                            admin_refused,
+                                            &count,
+                                            &mut r,
+                                            &mut w,
+                                        )
+                                        .await;
+                                }
                                 let admin = first.start().is_some_and(|s| s.2);
                                 if admin && let Some(why) = admin_refused {
                                     write_msg(&mut w, &rdesk_proto::TermHost::Error(why.into())).await?;
@@ -440,6 +460,25 @@ pub async fn run(
                                     t!("a terminal", "um terminal")
                                 };
                                 reporter.event(tf!("{who} opened {what}", "{who} abriu {what}"), false);
+                                if let TermClient::StartKept { cols, rows, admin } = first {
+                                    let plain = if admin {
+                                        TermClient::StartAdmin { cols, rows }
+                                    } else {
+                                        TermClient::Start { cols, rows }
+                                    };
+                                    let backend = if files_as_user {
+                                        terminal_backend_as_user(plain).await
+                                    } else {
+                                        Ok(crate::shells::Backend::local(plain))
+                                    };
+                                    return match backend {
+                                        Ok(b) => shells.start(session_id, admin, b, &count, &mut r, &mut w).await,
+                                        Err(e) => {
+                                            write_msg(&mut w, &rdesk_proto::TermHost::Error(format!("{e:#}"))).await?;
+                                            Ok(())
+                                        }
+                                    };
+                                }
                                 reporter.terminal(1, admin);
                                 let r2 = if files_as_user {
                                     terminal_as_user(first, &mut r, &mut w).await
@@ -701,6 +740,9 @@ where
     if rev >= 2 && clipboard.is_some() && ClipboardSync::supports_images() {
         features.push(Feature::ClipboardImage);
     }
+    if rev >= 7 && perms.has(Perm::Terminal) {
+        features.push(Feature::KeptTerminal);
+    }
     if rev >= 2 && perms.has(Perm::Tunnel) {
         features.push(Feature::Tunnel);
     }
@@ -943,7 +985,7 @@ where
 }
 
 #[cfg(windows)]
-use crate::win::files::{list_as_user, serve_as_user, terminal_as_user};
+use crate::win::files::{list_as_user, serve_as_user, terminal_as_user, terminal_backend_as_user};
 
 #[cfg(not(windows))]
 async fn list_as_user(_: &str) -> Result<(String, Vec<rdesk_proto::DirEntry>), String> {
@@ -957,6 +999,11 @@ async fn serve_as_user<R, W>(_: FileReq, _: &mut R, _: &mut W, _: Option<&std::p
 
 #[cfg(not(windows))]
 async fn terminal_as_user<R, W>(_: TermClient, _: &mut R, _: &mut W) -> Result<()> {
+    Err(anyhow!("not available"))
+}
+
+#[cfg(not(windows))]
+async fn terminal_backend_as_user(_: TermClient) -> Result<crate::shells::Backend> {
     Err(anyhow!("not available"))
 }
 

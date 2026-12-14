@@ -132,7 +132,7 @@ where
                 TermClient::Resize { cols, rows } => {
                     let _ = master.lock().unwrap().resize(size(cols, rows));
                 }
-                TermClient::Start { .. } | TermClient::StartAdmin { .. } => {}
+                _ => {}
             }
         }
         anyhow::Ok(())

@@ -2061,7 +2061,8 @@ async fn cli_tunnel(target: String, forward: Vec<String>, a: AuthArgs) -> Result
 
 #[cfg(feature = "client")]
 async fn cli_shell(target: String, admin: bool, a: AuthArgs) -> Result<()> {
-    use rdesk_proto::{TermClient, TermHost};
+    use rdesk_client::terminal::TermEvent;
+    use rdesk_proto::TermClient;
     use std::io::Read as _;
     let t = resolve_target(&target, &a).await?;
     let s = cli_session(&t).await?;
@@ -2097,19 +2098,19 @@ async fn cli_shell(target: String, admin: bool, a: AuthArgs) -> Result<()> {
     let mut ended = Ok(0u32);
     while let Some(m) = link.rx.recv().await {
         match m {
-            TermHost::Output(b) => {
+            TermEvent::Output(b) => {
                 out.write_all(&b)?;
                 out.flush()?;
             }
-            TermHost::Started { .. } => {}
-            TermHost::Exited(code) => {
+            TermEvent::Exited(code) => {
                 ended = Ok(code);
                 break;
             }
-            TermHost::Error(e) => {
+            TermEvent::Error(e) => {
                 ended = Err(e);
                 break;
             }
+            TermEvent::Started { .. } | TermEvent::Reconnecting | TermEvent::Reattached { .. } => {}
         }
     }
     drop(raw);

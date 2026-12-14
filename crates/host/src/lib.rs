@@ -26,6 +26,7 @@ pub mod scale;
 pub mod scroll;
 pub mod server;
 pub mod session;
+pub mod shells;
 pub mod sync;
 pub mod terminal;
 pub mod tilecache;

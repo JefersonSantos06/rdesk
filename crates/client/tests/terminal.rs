@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rdesk_client::conn::{self, PasswordAnswer, UiEvent};
+use rdesk_client::terminal::TermEvent;
 use rdesk_common::auth;
 use rdesk_common::config::{AuthPref, HostConfig, HostEntry, NetworkConfig, TransportTuning};
 use rdesk_common::transport::{self, Role};
 use rdesk_host::{HostHandle, HostState, Reporter, RunOpts};
-use rdesk_proto::{TermClient, TermHost};
+use rdesk_proto::TermClient;
 
 const PASSWORD: &str = "correct horse battery staple";
 
@@ -63,8 +64,8 @@ async fn shell_runs_a_command() {
     // As administrator: refused unless this host has those rights (tests run unelevated).
     let mut admin = rdesk_client::terminal::open(c.conn.clone(), 100, 30, true, || {}).await.unwrap();
     match tokio::time::timeout(Duration::from_secs(45), admin.rx.recv()).await.unwrap() {
-        Some(TermHost::Error(e)) => assert!(e.contains("administrator"), "{e}"),
-        Some(TermHost::Started { user, .. }) => assert!(user.ends_with("(administrator)"), "{user}"),
+        Some(TermEvent::Error(e)) => assert!(e.contains("administrator"), "{e}"),
+        Some(TermEvent::Started { user, .. }) => assert!(user.ends_with("(administrator)"), "{user}"),
         other => panic!("unexpected {other:?}"),
     }
     drop(admin);
@@ -86,13 +87,14 @@ async fn shell_runs_a_command() {
         };
     while !started {
         match next(&mut link, "starting", &output).await.expect("the terminal closed") {
-            TermHost::Started { .. } => started = true,
-            TermHost::Error(e) => panic!("the terminal did not start: {e}"),
-            TermHost::Output(b) => {
+            TermEvent::Started { .. } => started = true,
+            TermEvent::Error(e) => panic!("the terminal did not start: {e}"),
+            TermEvent::Output(b) => {
                 answer(&link, &b);
                 output.push_str(&String::from_utf8_lossy(&b));
             }
-            TermHost::Exited(c) => panic!("the shell exited at once ({c})"),
+            TermEvent::Exited(c) => panic!("the shell exited at once ({c})"),
+            other => panic!("unexpected {other:?}"),
         }
     }
     // The command's output, not the echo of what was typed: a shell prints both words on one
@@ -110,7 +112,7 @@ async fn shell_runs_a_command() {
     while !ran(&output) {
         assert!(start.elapsed() < Duration::from_secs(60), "no output from the command: {output:?}");
         match next(&mut link, "running the command", &output).await.expect("the terminal closed") {
-            TermHost::Output(b) => {
+            TermEvent::Output(b) => {
                 answer(&link, &b);
                 output.push_str(&String::from_utf8_lossy(&b));
             }
@@ -121,8 +123,8 @@ async fn shell_runs_a_command() {
     while exited.is_none() {
         match next(&mut link, "exiting", &output).await.expect("the terminal closed before saying how the shell ended")
         {
-            TermHost::Exited(code) => exited = Some(code),
-            TermHost::Output(b) => answer(&link, &b),
+            TermEvent::Exited(code) => exited = Some(code),
+            TermEvent::Output(b) => answer(&link, &b),
             other => panic!("unexpected {other:?}"),
         }
     }

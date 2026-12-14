@@ -72,6 +72,22 @@ where
     }
 }
 
+/// [`terminal_as_user`] for a kept shell ([`crate::shells`]): the helper's pipes, `first`
+/// (`Start` or `StartAdmin`) already sent. Closing its input ends it.
+pub async fn terminal_backend_as_user(first: TermClient) -> Result<crate::shells::Backend> {
+    let admin = first.start().is_some_and(|s| s.2);
+    let mut sp = helper(&["terminal"], true, admin)?;
+    let mut to = tokio::fs::File::from_std(sp.stdin.take().expect("piped stdin"));
+    let from = tokio::fs::File::from_std(sp.stdout.take().expect("piped stdout"));
+    rdesk_proto::write_msg(&mut to, &first).await?;
+    to.flush().await?;
+    Ok(crate::shells::Backend {
+        from: Box::new(from),
+        to: Box::new(to),
+        done: Box::pin(async move { reap(&sp).await }),
+    })
+}
+
 /// Start `rdesk host file-helper <args>` as the signed-in user (with their administrator
 /// rights if `admin`), send it `head`, then relay one stream to it.
 async fn relay_as_user<R, W>(args: &[&str], head: Vec<u8>, admin: bool, r: &mut R, w: &mut W) -> Result<()>

@@ -659,6 +659,8 @@ async fn reconnect_loop(
     let mut quality: Option<(u8, u8)> = None;
     let mut failures = 0u32;
     let mut password_hint: Option<String> = None;
+    // Each connection while it is up, for the terminals that outlive a dropped link.
+    let links = tokio::sync::watch::Sender::new(None);
     loop {
         notify(UiEvent::Status(if failures == 0 { Status::Connecting } else { Status::Reconnecting }));
         let started = Instant::now();
@@ -675,6 +677,7 @@ async fn reconnect_loop(
             &mut cmd_rx,
             &view,
             &notify,
+            &links,
         )
         .await;
         match end {
@@ -886,6 +889,7 @@ async fn once(
     cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
     view: &SharedView,
     notify: &Notify,
+    links: &Links,
 ) -> End {
     // Only being reached here: not even on the local network.
     if let Some(why) = rdesk_common::account::this_computer_limit() {
@@ -1039,6 +1043,7 @@ async fn once(
         clipboard,
         access.input,
         opts.audio.clone(),
+        links,
     )
     .await;
     if let Some(a) = &opts.audio {
@@ -1112,6 +1117,48 @@ fn session_end(conn: &Connection) -> End {
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     conn: &Connection,
+    ctrl_w: SendStream,
+    ctrl_r: RecvStream,
+    monitor: &mut Option<u32>,
+    video: &mut bool,
+    ext: &mut Extensions,
+    quality: &mut Option<(u8, u8)>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Cmd>,
+    view: &SharedView,
+    notify: &Notify,
+    clipboard_on: bool,
+    input_allowed: bool,
+    audio: Option<AudioSink>,
+    links: &Links,
+) -> Result<bool> {
+    links.send_replace(Some((crate::terminal::next_link(), conn.clone())));
+    let r = run_session_on(
+        conn,
+        ctrl_w,
+        ctrl_r,
+        monitor,
+        video,
+        ext,
+        quality,
+        cmd_rx,
+        view,
+        notify,
+        clipboard_on,
+        input_allowed,
+        audio,
+        links,
+    )
+    .await;
+    links.send_replace(None);
+    r
+}
+
+/// Where the session's connection is while it is up.
+type Links = tokio::sync::watch::Sender<Option<(u64, Connection)>>;
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session_on(
+    conn: &Connection,
     mut ctrl_w: SendStream,
     mut ctrl_r: RecvStream,
     monitor: &mut Option<u32>,
@@ -1124,6 +1171,7 @@ async fn run_session(
     clipboard_on: bool,
     input_allowed: bool,
     audio: Option<AudioSink>,
+    links: &Links,
 ) -> Result<bool> {
     let mut input = conn.open_uni().await?;
     let _ = input.set_priority(20);
@@ -1347,6 +1395,7 @@ async fn run_session(
     // The extensions stream (picture size, pointer), for clients that ask for it.
     let (ext_tx, ext_rx) = mpsc::unbounded_channel::<ExtClient>();
     let (feat_tx, feat_rx) = tokio::sync::watch::channel::<Option<Vec<Feature>>>(None);
+    let ext_ready_wanted = ext_ready.is_some();
     if let Some(ready) = ext_ready {
         tasks.spawn(extensions(
             conn.clone(),
@@ -1375,6 +1424,8 @@ async fn run_session(
     }
     // The computer's sound, while wanted.
     let (audio_on_tx, audio_on_rx) = tokio::sync::watch::channel(ext.audio);
+    // Without the extensions stream, nothing will say what the host has.
+    let term_features = ext_ready_wanted.then(|| feat_rx.clone());
     if let Some(sink) = audio {
         tasks.spawn(audio_stream(conn.clone(), feat_rx, audio_on_rx, sink));
     }
@@ -1463,10 +1514,27 @@ async fn run_session(
                         spawn_pull(conn.clone(), remote, local_dir, transfer_id, notify.clone());
                     }
                     Cmd::OpenTerminal { cols, rows, admin } => {
-                        let (conn, notify) = (conn.clone(), notify.clone());
+                        let (conn, notify, links) = (conn.clone(), notify.clone(), links.subscribe());
+                        let features = term_features.clone();
                         tokio::spawn(async move {
                             let wake = notify.clone();
-                            let r = crate::terminal::open(conn, cols, rows, admin, move || wake(UiEvent::Wake)).await;
+                            let wake = move || wake(UiEvent::Wake);
+                            // A host that keeps shells across a dropped link says so first.
+                            let kept = match features {
+                                Some(mut f) => {
+                                    let has = tokio::time::timeout(Duration::from_secs(5), f.wait_for(Option::is_some))
+                                        .await
+                                        .ok()
+                                        .and_then(|r| r.ok().map(|f| f.as_ref().is_some_and(|f| f.contains(&Feature::KeptTerminal))));
+                                    has.unwrap_or(false)
+                                }
+                                None => false,
+                            };
+                            let r = if kept {
+                                crate::terminal::open_kept(links, cols, rows, admin, wake).await
+                            } else {
+                                crate::terminal::open(conn, cols, rows, admin, wake).await
+                            };
                             notify(UiEvent::Terminal {
                                 admin,
                                 result: r

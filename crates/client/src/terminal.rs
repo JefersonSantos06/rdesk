@@ -6,10 +6,10 @@ use std::num::NonZeroU16;
 
 use egui::{Color32, FontId, Key, Modifiers, text::LayoutJob};
 use rdesk_common::{t, tf};
-use rdesk_proto::{TermClient, TermHost};
+use rdesk_proto::TermClient;
 use tokio::sync::mpsc;
 
-pub use rdesk_core::terminal::{TermSlot, TerminalLink, answers, open};
+pub use rdesk_core::terminal::{TermEvent, TermSlot, TerminalLink, answers, open, open_kept};
 
 /// What a key sends to a terminal (xterm). `app_cursor`: the program asked for the
 /// "application" arrow keys (full-screen programs like vim, less).
@@ -73,6 +73,11 @@ pub fn key_bytes(key: Key, mods: Modifiers, app_cursor: bool) -> Option<Vec<u8>>
     })
 }
 
+/// The tab's line while the link is down.
+fn reconnecting_status() -> String {
+    t!("Reconnecting…", "Reconectando…").into()
+}
+
 /// The 16 basic colors (xterm's), then the 6×6×6 cube and the grays.
 fn indexed(i: u8) -> Color32 {
     const BASE: [(u8, u8, u8); 16] = [
@@ -131,6 +136,11 @@ pub struct TermView {
     /// "PowerShell as ana", "Exited (code 0)", an error…
     pub status: String,
     pub ended: bool,
+    /// The link dropped: the shell waits on the host, this terminal comes back with the
+    /// connection, and keys typed meanwhile are not sent.
+    pub reconnecting: bool,
+    /// What the shell is ("PowerShell as ana"), to show again once back.
+    label: String,
     size: (u16, u16),
     font: FontId,
     /// The keyboard goes here (it had the focus when last drawn).
@@ -149,6 +159,8 @@ impl TermView {
             link: Some(link),
             status: t!("Starting…", "Iniciando…").into(),
             ended: false,
+            reconnecting: false,
+            label: String::new(),
             size: (cols, rows),
             font: FontId::monospace(14.0),
             focused: false,
@@ -168,6 +180,8 @@ impl TermView {
             link: None,
             status: status.into(),
             ended: false,
+            reconnecting: false,
+            label: status.into(),
             size: (cols, rows),
             font: FontId::monospace(14.0),
             focused: false,
@@ -186,6 +200,13 @@ impl TermView {
     #[cfg(test)]
     pub(crate) fn scroll_back(&mut self, rows: usize) {
         self.parser.screen_mut().set_scrollback(rows);
+    }
+
+    /// Mark it waiting for the link, as when the connection drops (the ui gallery).
+    #[cfg(test)]
+    pub(crate) fn lose_link(&mut self) {
+        self.reconnecting = true;
+        self.status = reconnecting_status();
     }
 
     /// Mark it ended, as when its shell exits (the ui gallery).
@@ -212,7 +233,7 @@ impl TermView {
         let mut changed = false;
         loop {
             match link.rx.try_recv() {
-                Ok(TermHost::Output(bytes)) => {
+                Ok(TermEvent::Output(bytes)) => {
                     self.parser.process(&bytes);
                     let reply = answers(&bytes, self.parser.screen().cursor_position());
                     if !reply.is_empty() {
@@ -220,18 +241,39 @@ impl TermView {
                     }
                     changed = true;
                 }
-                Ok(TermHost::Started { shell, user }) => {
-                    self.status = if user.is_empty() { shell } else { tf!("{shell} as {user}", "{shell} como {user}") };
+                Ok(TermEvent::Started { shell, user }) => {
+                    self.label = if user.is_empty() { shell } else { tf!("{shell} as {user}", "{shell} como {user}") };
+                    self.status = self.label.clone();
                     changed = true;
                 }
-                Ok(TermHost::Exited(code)) => {
+                Ok(TermEvent::Exited(code)) => {
                     self.status = tf!("Ended (code {code})", "Encerrado (código {code})");
                     self.ended = true;
+                    self.reconnecting = false;
                     changed = true;
                 }
-                Ok(TermHost::Error(e)) => {
+                Ok(TermEvent::Error(e)) => {
                     self.status = e;
                     self.ended = true;
+                    self.reconnecting = false;
+                    changed = true;
+                }
+                Ok(TermEvent::Reconnecting) => {
+                    self.reconnecting = true;
+                    self.status = reconnecting_status();
+                    changed = true;
+                }
+                Ok(TermEvent::Reattached { lost }) => {
+                    self.reconnecting = false;
+                    self.status = if lost > 0 {
+                        tf!(
+                            "{} · some output from while the link was down did not fit",
+                            "{} · parte da saída de enquanto a conexão caiu não coube",
+                            self.label
+                        )
+                    } else {
+                        self.label.clone()
+                    };
                     changed = true;
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
@@ -299,9 +341,10 @@ impl TermView {
         }
     }
 
-    /// Send typed bytes: back to the live screen, the selection gone.
+    /// Send typed bytes: back to the live screen, the selection gone. Nothing goes while
+    /// the link is down (the tab says so).
     fn input(&mut self, bytes: Vec<u8>) {
-        if bytes.is_empty() {
+        if bytes.is_empty() || self.reconnecting {
             return;
         }
         self.parser.screen_mut().set_scrollback(0);

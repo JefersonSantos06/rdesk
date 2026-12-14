@@ -179,6 +179,14 @@ enum EventKind {
   terminalOpened,
   terminalOutput,
   terminalExited,
+
+  /// The link dropped: the terminal (`id`) waits for the connection, its shell still open
+  /// on the computer; keys sent meanwhile are dropped.
+  terminalReconnecting,
+
+  /// The terminal (`id`) is back; its missed output came first as `TerminalOutput`. `x`:
+  /// bytes of it that no longer fit what the computer keeps.
+  terminalReattached,
   closed;
 
   static Future<EventKind> default_() =>
@@ -280,7 +288,7 @@ class SessionEvent {
   /// The password may be remembered on the phone.
   final bool canRemember;
 
-  /// Pointer (0..=65535) or transfer progress (bytes).
+  /// Pointer (0..=65535), transfer progress (bytes), terminal output lost while away.
   final PlatformInt64 x;
   final PlatformInt64 y;
   final bool visible;

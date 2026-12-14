@@ -569,6 +569,10 @@ pub enum Feature {
     /// The computer can be locked now or when the session ends ([`ExtClient::Lock`],
     /// [`ExtClient::LockOnEnd`]).
     Lock,
+    /// Terminals outlive a dropped link: opened with [`TermClient::StartKept`], the shell
+    /// stays open on the host for a while, and the same session takes it back with
+    /// [`TermClient::Reattach`], with the output it missed.
+    KeptTerminal,
 }
 
 /// What [`ExtClient::Power`] asks for.
@@ -582,8 +586,9 @@ pub enum PowerAction {
 
 /// Revision of the extensions protocol (1: picture size limit and pointer position;
 /// 2: second frame format, automatic quality, pointer image; 3: phones' system buttons and
-/// typing as text; 4: lock keys; 5: locking the computer; 6: the session's permissions).
-pub const EXT_REV: u16 = 6;
+/// typing as text; 4: lock keys; 5: locking the computer; 6: the session's permissions;
+/// 7: terminals that outlive a dropped link).
+pub const EXT_REV: u16 = 7;
 
 /// The client's side of a terminal stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -605,14 +610,35 @@ pub enum TermClient {
         cols: u16,
         rows: u16,
     },
+    /// First message instead of `Start`, to a host that listed [`Feature::KeptTerminal`]:
+    /// the shell stays open for a while when the stream drops ([`TermHost::Kept`] gives its
+    /// id), for [`TermClient::Reattach`].
+    StartKept {
+        cols: u16,
+        rows: u16,
+        admin: bool,
+    },
+    /// First message: back to a kept shell of this session after the link dropped. `seen`:
+    /// how many bytes of its output the client already has. Answered with
+    /// [`TermHost::Reattached`] and the output it missed ([`TermHost::Replay`]), or `Error`.
+    Reattach {
+        id: u64,
+        seen: u64,
+        cols: u16,
+        rows: u16,
+    },
+    /// The user closed a kept terminal: its shell ends now instead of waiting for the link.
+    Close,
 }
 
 impl TermClient {
-    /// A first message: the size, and whether it asks for administrator rights.
+    /// A first message that starts a shell: the size, and whether it asks for administrator
+    /// rights.
     pub fn start(&self) -> Option<(u16, u16, bool)> {
         match *self {
             TermClient::Start { cols, rows } => Some((cols, rows, false)),
             TermClient::StartAdmin { cols, rows } => Some((cols, rows, true)),
+            TermClient::StartKept { cols, rows, admin } => Some((cols, rows, admin)),
             _ => None,
         }
     }
@@ -631,6 +657,21 @@ pub enum TermHost {
     Exited(u32),
     /// It could not start (or stopped for this reason).
     Error(String),
+    /// After `Started`, to [`TermClient::StartKept`]: the kept shell's id.
+    Kept {
+        id: u64,
+    },
+    /// Answer to [`TermClient::Reattach`]: the shell (as in `Started`), and where the output
+    /// that follows in [`TermHost::Replay`] starts (in bytes since the shell started; more
+    /// than the client's `seen` when what came in between no longer fit the host's backlog).
+    Reattached {
+        shell: String,
+        user: String,
+        from: u64,
+    },
+    /// Output the client missed while the link was down (drawn, not answered: questions in
+    /// it, like where the cursor is, were asked long ago).
+    Replay(Vec<u8>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

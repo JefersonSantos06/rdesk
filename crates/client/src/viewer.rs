@@ -1913,7 +1913,13 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         let on = s.id == self.shell_active;
-                        let color = if s.live() { p.text } else { p.muted };
+                        let color = if s.view.reconnecting {
+                            p.warning
+                        } else if s.live() {
+                            p.text
+                        } else {
+                            p.muted
+                        };
                         let icon = if s.admin {
                             RichText::new(icons::SHIELD_CHECK).color(p.warning)
                         } else {
@@ -1986,6 +1992,16 @@ impl App {
                 }
                 ui::caption(ui, &s.view.status);
             });
+            if s.view.reconnecting {
+                ui.add_space(space::XS);
+                let text = t!(
+                    "The link dropped. The shell stays open on that computer and comes back here with the \
+                     connection; what you type until then is not sent.",
+                    "A conexão caiu. O shell continua aberto nesse computador e volta aqui com a conexão; o que \
+                     você digitar até lá não é enviado."
+                );
+                ui::banner(ui, Tone::Warning, text, None);
+            }
             if s.view.ended {
                 ui.add_space(space::XS);
                 let action = connected.then_some(t!("Open a new terminal", "Abrir um novo terminal"));
@@ -3442,6 +3458,12 @@ pub(crate) fn gallery() -> Vec<crate::app::gallery::Screen> {
             let mut a = App::sample().with_shells();
             a.shell_active = 2;
             a.sample.scrollback = 12;
+            a
+        }),
+        s("session-terminal-reconnecting", || {
+            let mut a = App::sample().with_shells();
+            a.shells[0].view.lose_link();
+            a.connected = false;
             a
         }),
         s("session-terminal-ended", || {

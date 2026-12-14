@@ -2555,7 +2555,9 @@ impl SseDecode for crate::api::session::EventKind {
             16 => crate::api::session::EventKind::TerminalOpened,
             17 => crate::api::session::EventKind::TerminalOutput,
             18 => crate::api::session::EventKind::TerminalExited,
-            19 => crate::api::session::EventKind::Closed,
+            19 => crate::api::session::EventKind::TerminalReconnecting,
+            20 => crate::api::session::EventKind::TerminalReattached,
+            21 => crate::api::session::EventKind::Closed,
             _ => unreachable!("Invalid variant for EventKind: {}", inner),
         };
     }
@@ -3237,7 +3239,9 @@ impl flutter_rust_bridge::IntoDart for crate::api::session::EventKind {
             Self::TerminalOpened => 16.into_dart(),
             Self::TerminalOutput => 17.into_dart(),
             Self::TerminalExited => 18.into_dart(),
-            Self::Closed => 19.into_dart(),
+            Self::TerminalReconnecting => 19.into_dart(),
+            Self::TerminalReattached => 20.into_dart(),
+            Self::Closed => 21.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -3631,7 +3635,9 @@ impl SseEncode for crate::api::session::EventKind {
                 crate::api::session::EventKind::TerminalOpened => 16,
                 crate::api::session::EventKind::TerminalOutput => 17,
                 crate::api::session::EventKind::TerminalExited => 18,
-                crate::api::session::EventKind::Closed => 19,
+                crate::api::session::EventKind::TerminalReconnecting => 19,
+                crate::api::session::EventKind::TerminalReattached => 20,
+                crate::api::session::EventKind::Closed => 21,
                 _ => {
                     unimplemented!("");
                 }

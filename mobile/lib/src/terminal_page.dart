@@ -29,6 +29,10 @@ class _TerminalPageState extends State<TerminalPage> {
   bool _alt = false;
   String _title = '';
   String? _ended;
+  // The link dropped: the shell waits on the computer, and keys typed now are not sent.
+  bool _reconnecting = false;
+  // Some output from while the link was down no longer fit what the computer keeps.
+  bool _lost = false;
 
   @override
   void initState() {
@@ -74,14 +78,29 @@ class _TerminalPageState extends State<TerminalPage> {
       case EventKind.terminalOutput:
         if (e.id == _id) _terminal.write(_utf8.decode(e.bytes));
       case EventKind.terminalExited:
-        if (_id == null || e.id == _id) setState(() => _ended = e.text.isEmpty ? t('The shell ended.', 'O shell terminou.') : e.text);
+        if (_id == null || e.id == _id) {
+          setState(() {
+            _reconnecting = false;
+            _ended = e.text.isEmpty ? t('The shell ended.', 'O shell terminou.') : e.text;
+          });
+        }
+      case EventKind.terminalReconnecting:
+        if (e.id == _id) setState(() => _reconnecting = true);
+      case EventKind.terminalReattached:
+        if (e.id == _id) {
+          setState(() {
+            _reconnecting = false;
+            _lost = e.x > 0;
+          });
+          widget.hub.session.terminalResize(id: e.id, cols: _terminal.viewWidth, rows: _terminal.viewHeight);
+        }
       default:
     }
   }
 
   void _input(String data) {
     final id = _id;
-    if (id == null) return;
+    if (id == null || _reconnecting) return;
     var s = data;
     if (_ctrl && s.length == 1) {
       final c = s.toUpperCase().codeUnitAt(0);
@@ -97,7 +116,7 @@ class _TerminalPageState extends State<TerminalPage> {
 
   void _key(String code) {
     final s = terminalSequence(code, alt: _alt);
-    if (s == null) return;
+    if (s == null || _reconnecting) return;
     final id = _id;
     if (id != null) widget.hub.session.terminalInput(id: id, data: utf8.encode(s));
     if (_alt) setState(() => _alt = false);
@@ -131,7 +150,23 @@ class _TerminalPageState extends State<TerminalPage> {
       ),
       body: SafeArea(
         child: Column(children: [
-          if (!hub.connected || _ended != null)
+          if (_reconnecting && _ended == null)
+            MaterialBanner(
+              content: Text(t(
+                'Reconnecting… The shell stays open on the computer and comes back here; what you type until then is not sent.',
+                'Reconectando… O shell continua aberto no computador e volta aqui; o que você digitar até lá não é enviado.',
+              )),
+              actions: [TextButton(onPressed: hub.session.reconnect, child: Text(t('Try now', 'Tentar agora')))],
+            )
+          else if (_lost && _ended == null)
+            MaterialBanner(
+              content: Text(t(
+                'Back. Some output from while the link was down did not fit and is missing.',
+                'De volta. Parte da saída de enquanto a conexão caiu não coube e está faltando.',
+              )),
+              actions: [TextButton(onPressed: () => setState(() => _lost = false), child: Text(t('OK', 'OK')))],
+            )
+          else if (!hub.connected || _ended != null)
             MaterialBanner(
               content: Text(_ended ?? hub.fatal ?? (hub.status.isEmpty ? t('Connecting…', 'Conectando…') : hub.status)),
               actions: [
@@ -142,6 +177,7 @@ class _TerminalPageState extends State<TerminalPage> {
                         _ended = null;
                         _id = null;
                         _asked = false;
+                        _lost = false;
                       });
                       _maybeOpen();
                     },

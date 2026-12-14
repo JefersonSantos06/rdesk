@@ -13,7 +13,8 @@ use rdesk_common::config::{self, ClientConfig, QualityPref, SessionPrefs};
 use rdesk_core::conn::{
     self, Cmd, ConnectOpts, Extensions, Handle, MachineTarget, PasswordAnswer, PasswordReply, UiEvent,
 };
-use rdesk_proto::{InputEvent, Key, MouseButton, TermClient, TermHost};
+use rdesk_core::terminal::TermEvent;
+use rdesk_proto::{InputEvent, Key, MouseButton, TermClient};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
@@ -53,7 +54,7 @@ pub struct SessionEvent {
     pub detail: String,
     /// The password may be remembered on the phone.
     pub can_remember: bool,
-    /// Pointer (0..=65535) or transfer progress (bytes).
+    /// Pointer (0..=65535), transfer progress (bytes), terminal output lost while away.
     pub x: i64,
     pub y: i64,
     pub visible: bool,
@@ -99,6 +100,12 @@ pub enum EventKind {
     TerminalOpened,
     TerminalOutput,
     TerminalExited,
+    /// The link dropped: the terminal (`id`) waits for the connection, its shell still open
+    /// on the computer; keys sent meanwhile are dropped.
+    TerminalReconnecting,
+    /// The terminal (`id`) is back; its missed output came first as `TerminalOutput`. `x`:
+    /// bytes of it that no longer fit what the computer keeps.
+    TerminalReattached,
     Closed,
 }
 
@@ -616,25 +623,34 @@ fn forward(shared: &Arc<Shared>, sink: &Arc<StreamSink<SessionEvent>>, e: UiEven
                     let mut exit = SessionEvent { kind: EventKind::TerminalExited, id, ok: true, ..Default::default() };
                     while let Some(m) = rx.blocking_recv() {
                         let e = match m {
-                            TermHost::Started { shell, user } => SessionEvent {
+                            TermEvent::Started { shell, user } => SessionEvent {
                                 kind: EventKind::TerminalOpened,
                                 id,
                                 text: if user.is_empty() { shell } else { format!("{shell} · {user}") },
                                 ..Default::default()
                             },
-                            TermHost::Output(bytes) => {
+                            TermEvent::Output(bytes) => {
                                 SessionEvent { kind: EventKind::TerminalOutput, id, bytes, ..Default::default() }
                             }
-                            TermHost::Exited(code) => {
+                            TermEvent::Exited(code) => {
                                 exit.text = format!("exit {code}");
                                 exit.ok = code == 0;
                                 break;
                             }
-                            TermHost::Error(e) => {
+                            TermEvent::Error(e) => {
                                 exit.text = e;
                                 exit.ok = false;
                                 break;
                             }
+                            TermEvent::Reconnecting => {
+                                SessionEvent { kind: EventKind::TerminalReconnecting, id, ..Default::default() }
+                            }
+                            TermEvent::Reattached { lost } => SessionEvent {
+                                kind: EventKind::TerminalReattached,
+                                id,
+                                x: lost as i64,
+                                ..Default::default()
+                            },
                         };
                         if sink2.add(e).is_err() {
                             return;

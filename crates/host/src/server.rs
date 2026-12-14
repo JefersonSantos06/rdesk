@@ -43,6 +43,8 @@ const RELAYED: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
 
 struct Current {
     conn: Connection,
+    /// Its kept terminals go with it when it is ended here.
+    session_id: rdesk_proto::SessionId,
     task: tokio::task::JoinHandle<()>,
     /// Who the server's ticket let in.
     user: Option<TicketUser>,
@@ -101,6 +103,7 @@ impl Server {
                 true,
             );
             c.conn.close(close::KICKED, b"your access to this computer was removed");
+            self.shared.shells.close_session(&c.session_id);
             *cur = None;
         }
     }
@@ -346,6 +349,7 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
         cfg: session_cfg,
         files_as_user: files_as_user(),
         reporter: reporter.clone(),
+        shells: crate::shells::Shells::new(auth::RESUME_TTL, crate::shells::BACKLOG),
     });
     match shared.capturer.monitors().await {
         Ok(m) if m.is_empty() && !opts.fake_capture && !crate::capture::screenless() => reporter.event(
@@ -472,11 +476,14 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
         if let Some(cur) = server.current.lock().await.take() {
             reporter.event(t!("Session ended from this computer", "Sessão encerrada neste computador"), false);
             cur.conn.close(close::KICKED, b"the host ended the session");
+            server.shared.shells.close_session(&cur.session_id);
         }
     }
     if let Some(cur) = server.current.lock().await.take() {
         cur.conn.close(close::SHUTDOWN, b"host shutting down");
     }
+    // The host stops, but not always its process (the app's own host): no shell outlives it.
+    server.shared.shells.close_all();
     // Closes what is left gracefully and releases the sockets.
     let _ = tokio::time::timeout(Duration::from_secs(3), ep.close()).await;
     reporter.event(t!("Host stopped", "O host parou"), false);
@@ -687,6 +694,10 @@ impl Server {
             tracing::info!("new session from {peer} replaces the previous one");
             old.conn.close(close::REPLACED, b"replaced by a newer session");
             let _ = tokio::time::timeout(Duration::from_secs(2), old.task).await;
+            // Its terminals wait for it only when this is the same session coming back.
+            if old.session_id != authed.session_id {
+                self.shared.shells.close_session(&old.session_id);
+            }
         }
         let method = match &authed.kind {
             AuthKind::PublicKey { fingerprint } => format!("key {fingerprint}"),
@@ -740,10 +751,19 @@ impl Server {
             );
             let _ = write_msg(&mut w, &HostMsg::Notice { text: text.into() }).await;
         }
+        let session_id = authed.session_id;
         let task = tokio::spawn(async move {
+            let shells = shared.shells.clone();
             match session::run(c2, w, r, authed, shared, monitors).await {
-                Ok(ended) if ended.lock => me.lock_after(ended.how),
-                Ok(_) => {}
+                Ok(ended) => {
+                    // Left on purpose: its terminals end too (after a dropped link they wait).
+                    if ended.how == session::End::Left {
+                        shells.close_session(&session_id);
+                    }
+                    if ended.lock {
+                        me.lock_after(ended.how);
+                    }
+                }
                 Err(e) => tracing::warn!("session error: {e:#}"),
             }
             reporter.session_ended(&info.peer, info.since);
@@ -754,7 +774,7 @@ impl Server {
                 .push(rdesk_proto::api::AccessRecord { ended_at: Some(unix_now()), ..end_record });
             me.sync_now.notify_one();
         });
-        *cur = Some(Current { conn, task, user });
+        *cur = Some(Current { conn, session_id, task, user });
         self.sync_now.notify_one();
         Ok(())
     }
