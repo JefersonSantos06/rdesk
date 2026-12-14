@@ -3,6 +3,7 @@
 
 // ignore_for_file: unused_import, unused_element, unnecessary_import, duplicate_ignore, invalid_use_of_internal_member, annotate_overrides, non_constant_identifier_names, curly_braces_in_flow_control_structures, prefer_const_literals_to_create_immutables, unused_field
 
+import 'api/agents.dart';
 import 'api/app.dart';
 import 'api/device_key.dart';
 import 'api/host.dart';
@@ -76,6 +77,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Account dco_decode_account(dynamic raw);
 
   @protected
+  AgentAccess dco_decode_agent_access(dynamic raw);
+
+  @protected
+  AgentKeyComputer dco_decode_agent_key_computer(dynamic raw);
+
+  @protected
+  AgentKeyInfo dco_decode_agent_key_info(dynamic raw);
+
+  @protected
+  AgentKeys dco_decode_agent_keys(dynamic raw);
+
+  @protected
   bool dco_decode_bool(dynamic raw);
 
   @protected
@@ -127,6 +140,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Frame dco_decode_frame(dynamic raw);
 
   @protected
+  HistoryItem dco_decode_history_item(dynamic raw);
+
+  @protected
   HostView dco_decode_host_view(dynamic raw);
 
   @protected
@@ -142,6 +158,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<String> dco_decode_list_String(dynamic raw);
 
   @protected
+  List<AgentKeyComputer> dco_decode_list_agent_key_computer(dynamic raw);
+
+  @protected
+  List<AgentKeyInfo> dco_decode_list_agent_key_info(dynamic raw);
+
+  @protected
   List<Computer> dco_decode_list_computer(dynamic raw);
 
   @protected
@@ -151,13 +173,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<Finger> dco_decode_list_finger(dynamic raw);
 
   @protected
+  List<HistoryItem> dco_decode_list_history_item(dynamic raw);
+
+  @protected
   List<Monitor> dco_decode_list_monitor(dynamic raw);
+
+  @protected
+  Int64List dco_decode_list_prim_i_64_strict(dynamic raw);
 
   @protected
   List<int> dco_decode_list_prim_u_8_loose(dynamic raw);
 
   @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
+
+  @protected
+  List<ProfileChoice> dco_decode_list_profile_choice(dynamic raw);
 
   @protected
   List<SavedAccount> dco_decode_list_saved_account(dynamic raw);
@@ -191,6 +222,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Update? dco_decode_opt_box_autoadd_update(dynamic raw);
+
+  @protected
+  ProfileChoice dco_decode_profile_choice(dynamic raw);
 
   @protected
   SavedAccount dco_decode_saved_account(dynamic raw);
@@ -272,6 +306,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Account sse_decode_account(SseDeserializer deserializer);
 
   @protected
+  AgentAccess sse_decode_agent_access(SseDeserializer deserializer);
+
+  @protected
+  AgentKeyComputer sse_decode_agent_key_computer(SseDeserializer deserializer);
+
+  @protected
+  AgentKeyInfo sse_decode_agent_key_info(SseDeserializer deserializer);
+
+  @protected
+  AgentKeys sse_decode_agent_keys(SseDeserializer deserializer);
+
+  @protected
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
@@ -325,6 +371,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Frame sse_decode_frame(SseDeserializer deserializer);
 
   @protected
+  HistoryItem sse_decode_history_item(SseDeserializer deserializer);
+
+  @protected
   HostView sse_decode_host_view(SseDeserializer deserializer);
 
   @protected
@@ -340,6 +389,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
+  List<AgentKeyComputer> sse_decode_list_agent_key_computer(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<AgentKeyInfo> sse_decode_list_agent_key_info(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<Computer> sse_decode_list_computer(SseDeserializer deserializer);
 
   @protected
@@ -349,13 +408,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<Finger> sse_decode_list_finger(SseDeserializer deserializer);
 
   @protected
+  List<HistoryItem> sse_decode_list_history_item(SseDeserializer deserializer);
+
+  @protected
   List<Monitor> sse_decode_list_monitor(SseDeserializer deserializer);
+
+  @protected
+  Int64List sse_decode_list_prim_i_64_strict(SseDeserializer deserializer);
 
   @protected
   List<int> sse_decode_list_prim_u_8_loose(SseDeserializer deserializer);
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
+
+  @protected
+  List<ProfileChoice> sse_decode_list_profile_choice(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<SavedAccount> sse_decode_list_saved_account(
@@ -393,6 +463,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Update? sse_decode_opt_box_autoadd_update(SseDeserializer deserializer);
+
+  @protected
+  ProfileChoice sse_decode_profile_choice(SseDeserializer deserializer);
 
   @protected
   SavedAccount sse_decode_saved_account(SseDeserializer deserializer);
@@ -489,6 +562,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_account(Account self, SseSerializer serializer);
 
   @protected
+  void sse_encode_agent_access(AgentAccess self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_agent_key_computer(
+    AgentKeyComputer self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_agent_key_info(AgentKeyInfo self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_agent_keys(AgentKeys self, SseSerializer serializer);
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
@@ -546,6 +634,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_frame(Frame self, SseSerializer serializer);
 
   @protected
+  void sse_encode_history_item(HistoryItem self, SseSerializer serializer);
+
+  @protected
   void sse_encode_host_view(HostView self, SseSerializer serializer);
 
   @protected
@@ -561,6 +652,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_agent_key_computer(
+    List<AgentKeyComputer> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_agent_key_info(
+    List<AgentKeyInfo> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_computer(List<Computer> self, SseSerializer serializer);
 
   @protected
@@ -570,7 +673,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_list_finger(List<Finger> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_history_item(
+    List<HistoryItem> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_monitor(List<Monitor> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_prim_i_64_strict(
+    Int64List self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_prim_u_8_loose(List<int> self, SseSerializer serializer);
@@ -578,6 +693,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_prim_u_8_strict(
     Uint8List self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_profile_choice(
+    List<ProfileChoice> self,
     SseSerializer serializer,
   );
 
@@ -631,6 +752,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     Update? self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_profile_choice(ProfileChoice self, SseSerializer serializer);
 
   @protected
   void sse_encode_saved_account(SavedAccount self, SseSerializer serializer);

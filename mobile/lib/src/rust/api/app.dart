@@ -182,6 +182,9 @@ class Computer {
   final bool canTerminal;
   final bool isMine;
 
+  /// Manages it: may choose whether AI agents reach it, and see its history.
+  final bool canManage;
+
   /// May unregister it: who registered it, its managers, and the server's admins.
   final bool canRemove;
 
@@ -206,6 +209,7 @@ class Computer {
     required this.canFiles,
     required this.canTerminal,
     required this.isMine,
+    required this.canManage,
     required this.canRemove,
     required this.addrs,
     required this.direct,
@@ -227,6 +231,7 @@ class Computer {
       canFiles.hashCode ^
       canTerminal.hashCode ^
       isMine.hashCode ^
+      canManage.hashCode ^
       canRemove.hashCode ^
       addrs.hashCode ^
       direct.hashCode;
@@ -250,6 +255,7 @@ class Computer {
           canFiles == other.canFiles &&
           canTerminal == other.canTerminal &&
           isMine == other.isMine &&
+          canManage == other.canManage &&
           canRemove == other.canRemove &&
           addrs == other.addrs &&
           direct == other.direct;

@@ -199,6 +199,8 @@ pub struct Computer {
     pub can_files: bool,
     pub can_terminal: bool,
     pub is_mine: bool,
+    /// Manages it: may choose whether AI agents reach it, and see its history.
+    pub can_manage: bool,
     /// May unregister it: who registered it, its managers, and the server's admins.
     pub can_remove: bool,
     /// Addresses it reported (tried before the relay).
@@ -238,6 +240,7 @@ pub async fn computers() -> Result<Vec<Computer>> {
             can_files: m.access.files,
             can_terminal: m.access.terminal,
             is_mine: m.is_owner,
+            can_manage: m.is_owner || m.can_manage,
             can_remove: m.is_owner || m.can_manage || admin,
             addrs: m.addrs,
             direct: m.direct,

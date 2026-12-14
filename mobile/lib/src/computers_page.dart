@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'accounts.dart';
+import 'computer_manage.dart';
 import 'i18n.dart';
 import 'rust/api/app.dart' as api;
 import 'rust/api/session.dart';
@@ -141,6 +142,27 @@ class _ComputersPageState extends State<ComputersPage> {
                 _open(_targetOf(c), Open.terminal);
               },
             ),
+          if (c.canManage) ...[
+            ListTile(
+              leading: const Icon(Icons.smart_toy_outlined),
+              title: Text(t('AI agents (MCP)', 'Agentes de IA (MCP)')),
+              subtitle: Text(t('Whether AI agents may reach it, and with what access',
+                  'Se agentes de IA podem acessá-lo, e com que acesso')),
+              onTap: () {
+                Navigator.pop(ctx);
+                Navigator.of(context).push(MaterialPageRoute(builder: (_) => AgentAccessPage(computer: c)));
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.history),
+              title: Text(t('History', 'Histórico')),
+              subtitle: Text(t('Recent sessions, AI agents\' included', 'Sessões recentes, inclusive as de agentes de IA')),
+              onTap: () {
+                Navigator.pop(ctx);
+                Navigator.of(context).push(MaterialPageRoute(builder: (_) => HistoryPage(computer: c)));
+              },
+            ),
+          ],
           ListTile(
             leading: const Icon(Icons.copy),
             title: Text(t('Copy the host ID', 'Copiar o ID do host')),
@@ -337,11 +359,11 @@ class _ComputersPageState extends State<ComputersPage> {
                   title: Text(c.name),
                   subtitle: Text(_statusOf(c)),
                   trailing: c.direct ? Tooltip(message: t('Direct access on', 'Acesso direto ligado'), child: const Icon(Icons.warning_amber, size: 18)) : null,
-                  enabled: c.canAccess && _limit == null,
+                  enabled: (c.canAccess && _limit == null) || c.canManage,
                   onTap: c.canAccess && _limit == null
                       ? () => _open(_targetOf(c), c.canSee ? Open.screen : (c.canFiles ? Open.files : Open.terminal))
-                      : null,
-                  onLongPress: c.canAccess && _limit == null ? () => _actions(c) : null,
+                      : (c.canManage ? () => _actions(c) : null),
+                  onLongPress: (c.canAccess && _limit == null) || c.canManage ? () => _actions(c) : null,
                 ),
             ],
             if (saved.isNotEmpty || _account == null) ...[

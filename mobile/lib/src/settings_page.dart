@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'accounts.dart';
+import 'agent_keys_page.dart';
 import 'device_key.dart';
 import 'help.dart';
 import 'i18n.dart';
@@ -114,6 +115,12 @@ class _SettingsPageState extends State<SettingsPage> {
             title: Text(t('Change server', 'Trocar servidor')),
             subtitle: Text(t('Or add one: each keeps its own e-mail', 'Ou adicione um: cada um tem o seu e-mail')),
             onTap: () => showServerSwitcher(context),
+          ),
+          ListTile(
+            leading: const Icon(Icons.smart_toy_outlined),
+            title: Text(t('AI agents', 'Agentes de IA')),
+            subtitle: Text(t('Agent keys for rdesk mcp', 'Chaves de agente para o rdesk mcp')),
+            onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const AgentKeysPage())),
           ),
           ListTile(leading: const Icon(Icons.logout), title: Text(t('Sign out', 'Sair')), onTap: _signOut),
         ] else
