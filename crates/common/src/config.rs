@@ -292,7 +292,8 @@ impl AllowConfig {
             (Perm::Tunnel, self.tunnel),
             (Perm::Audio, self.audio),
             (Perm::Power, self.restart),
-            (Perm::Privacy, self.privacy),
+            // Blocking its own keyboard and mouse goes with keyboard and mouse, like locking.
+            (Perm::Privacy, self.privacy && self.input),
         ] {
             p.set(perm, on);
         }
@@ -672,6 +673,16 @@ pub fn parse_host_id(s: &str) -> Result<[u8; 32]> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn no_keyboard_and_mouse_means_no_blocking_them_either() {
+        use rdesk_proto::Perm;
+        let c = super::AllowConfig { input: false, ..Default::default() }.ceiling();
+        for p in [Perm::Input, Perm::Clipboard, Perm::Lock, Perm::Privacy] {
+            assert!(!c.has(p), "{p:?}");
+        }
+        assert!(super::AllowConfig::default().ceiling().has(Perm::Privacy));
+    }
 
     #[test]
     fn server_from_the_program_name() {
