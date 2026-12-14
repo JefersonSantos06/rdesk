@@ -138,6 +138,7 @@ pub async fn run(
         auth.kind,
         access.label()
     );
+    transport::log_paths(&conn, "client");
     let _awake = KeepAwake::start();
     let injector = shared.injector.clone();
     injector.event(InputEvent::ReleaseAll);
@@ -574,16 +575,20 @@ pub async fn run(
             Some(Err(e)) => format!("task panicked: {e}"),
             None => "no tasks".into(),
         },
-        e = conn.closed() => format!("connection closed: {e}"),
+        _ = conn.closed() => "connection closed".into(),
     };
     tasks.abort_all();
     injector.event(InputEvent::ReleaseAll);
-    tracing::info!("session {} ended ({reason})", hex(&auth.session_id));
     // The client's own close may come just after its streams end.
     let close = match conn.close_reason() {
         Some(r) => Some(r),
         None => tokio::time::timeout(Duration::from_secs(2), conn.closed()).await.ok(),
     };
+    tracing::info!(
+        "session {} ended ({reason}); connection: {}",
+        hex(&auth.session_id),
+        if close.is_some() { transport::close_summary(&conn) } else { "still open".into() }
+    );
     let how = if ended_idle.load(Ordering::Acquire) {
         End::Left
     } else {

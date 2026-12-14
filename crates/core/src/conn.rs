@@ -935,16 +935,21 @@ async fn once(
     if !opts.entry.addr.trim().is_empty() {
         direct.insert(0, opts.entry.addr.clone());
     }
+    let dialed = Instant::now();
     let c = match transport::connect_with(&ep, opts.id, &direct, &opts.net, Duration::from_secs(8)).await {
         Ok(c) => c,
         Err(e) => {
             let msg = format!("{e:#}");
+            tracing::warn!("could not reach the host after {} ms: {msg}", dialed.elapsed().as_millis());
             // Retrying cannot help without a way to reach it, or when someone else answers.
             let fatal = msg.contains("no way to reach") || msg.starts_with(transport::WRONG_HOST_ID);
             return if fatal { End::Fatal(msg) } else { End::Retry(msg) };
         }
     };
     let conn = c.conn.clone();
+    tracing::info!("reached {} in {} ms", transport::describe_peer(&conn), dialed.elapsed().as_millis());
+    // Every path change goes to the log: a drop is then explained by what happened just before.
+    transport::log_paths(&conn, "host");
     let (mut ctrl_w, mut ctrl_r) = match conn.open_bi().await {
         Ok(s) => s,
         Err(e) => return End::Retry(e.to_string()),
@@ -953,6 +958,7 @@ async fn once(
     let used: PasswordUsed = Arc::new(Mutex::new(None));
     let ui = opts.ask_password_in_ui.then(|| (notify.clone(), password_hint.take()));
     let asker = password_asker(&opts.name, &opts.entry, used.clone(), ui);
+    let resuming = resume.as_ref().map(|r| r.0);
     let mut creds = credentials(&opts.entry, resume.take(), asker).await;
     creds.ticket = ticket_bytes;
     if creds.keys.is_none()
@@ -1006,6 +1012,11 @@ async fn once(
             return End::Retry(t!("authentication timed out", "a autenticação expirou").into());
         }
     };
+    tracing::info!(
+        "{} {} ms after dialing",
+        if resuming == Some(ok.session_id) { "session resumed" } else { "session started" },
+        dialed.elapsed().as_millis()
+    );
     *resume = Some((ok.session_id, ok.resume_token));
     notify(UiEvent::Connected(ok.host.clone()));
     let access = ok.session_access();
@@ -1038,49 +1049,62 @@ async fn once(
             conn.close(close::NORMAL, b"bye");
             End::Quit
         }
-        Ok(false) | Err(_) => match conn.close_reason() {
-            Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::REPLACED => End::Fatal(
+        Ok(false) | Err(_) => {
+            // The streams may end a moment before the connection reports why.
+            if conn.close_reason().is_none() {
+                let _ = tokio::time::timeout(Duration::from_millis(500), conn.closed()).await;
+            }
+            let why = match &r {
+                Err(e) if conn.close_reason().is_none() => format!("{e:#}"),
+                _ => transport::close_summary(&conn),
+            };
+            tracing::warn!("session lost after {} s: {why}", dialed.elapsed().as_secs());
+            session_end(&conn)
+        }
+    }
+}
+
+/// What to do after the connection under a session ended (it did not end by quitting).
+fn session_end(conn: &Connection) -> End {
+    match conn.close_reason() {
+        Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::REPLACED => End::Fatal(
+            t!(
+                "Another rdesk client connected to this host; this session was closed.",
+                "Outro cliente rdesk se conectou a este host; esta sessão foi fechada."
+            )
+            .into(),
+        ),
+        Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::KICKED && &a.reason[..] == b"idle" => {
+            End::Fatal(
                 t!(
-                    "Another rdesk client connected to this host; this session was closed.",
-                    "Outro cliente rdesk se conectou a este host; esta sessão foi fechada."
+                    "The session ended after a while with no activity (a setting of that computer).",
+                    "A sessão terminou depois de um tempo sem atividade (um ajuste daquele computador)."
                 )
                 .into(),
-            ),
-            Some(ConnectionError::ApplicationClosed(a))
-                if a.error_code == close::KICKED && &a.reason[..] == b"idle" =>
-            {
-                End::Fatal(
-                    t!(
-                        "The session ended after a while with no activity (a setting of that computer).",
-                        "A sessão terminou depois de um tempo sem atividade (um ajuste daquele computador)."
-                    )
-                    .into(),
-                )
-            }
-            Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::KICKED => End::Fatal(
-                t!("The session was ended from the host computer.", "A sessão foi encerrada no computador host.")
-                    .into(),
-            ),
-            Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::DENIED => End::Fatal(
-                t!(
-                    "The person at that computer did not allow the connection.",
-                    "A pessoa nesse computador não permitiu a conexão."
-                )
-                .into(),
-            ),
-            Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::BUSY => {
-                let why = String::from_utf8_lossy(&a.reason).into_owned();
-                End::Fatal(tf!(
-                    "That computer is busy ({why}). Try again when the other session ends.",
-                    "Esse computador está ocupado ({why}). Tente de novo quando a outra sessão terminar."
-                ))
-            }
-            Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::SHUTDOWN => {
-                End::Retry(t!("host restarting", "o host está reiniciando").into())
-            }
-            Some(e) => End::Retry(e.to_string()),
-            None => End::Retry(t!("connection lost", "conexão perdida").into()),
-        },
+            )
+        }
+        Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::KICKED => End::Fatal(
+            t!("The session was ended from the host computer.", "A sessão foi encerrada no computador host.").into(),
+        ),
+        Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::DENIED => End::Fatal(
+            t!(
+                "The person at that computer did not allow the connection.",
+                "A pessoa nesse computador não permitiu a conexão."
+            )
+            .into(),
+        ),
+        Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::BUSY => {
+            let why = String::from_utf8_lossy(&a.reason).into_owned();
+            End::Fatal(tf!(
+                "That computer is busy ({why}). Try again when the other session ends.",
+                "Esse computador está ocupado ({why}). Tente de novo quando a outra sessão terminar."
+            ))
+        }
+        Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::SHUTDOWN => {
+            End::Retry(t!("host restarting", "o host está reiniciando").into())
+        }
+        Some(e) => End::Retry(e.to_string()),
+        None => End::Retry(t!("connection lost", "conexão perdida").into()),
     }
 }
 

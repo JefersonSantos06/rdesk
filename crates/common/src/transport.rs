@@ -80,6 +80,27 @@ impl HostIdentity {
     }
 }
 
+/// How often each path of a connection is pinged, the relay's included.
+///
+/// iroh pings a path only every 5 s. While a dead direct path is being given up, the relay
+/// path is all that is left, and its pings are the only packets that keep the connection's
+/// idle timer (6 s) from running out: a 5 s ping against a 6 s timeout leaves no room for a
+/// lost or late one. Pinged as often as the connection, the relay keeps it alive meanwhile.
+pub fn path_keep_alive(t: &TransportTuning) -> Duration {
+    Duration::from_millis(t.keep_alive_ms.clamp(100, 5000))
+}
+
+/// How long a path may stay silent before it is given up, and the traffic moves to another
+/// path (the relay at worst).
+///
+/// Until the path the traffic is on is given up, nothing is sent anywhere else: iroh's
+/// default of 15 s froze the session that long. Half the connection's idle timeout leaves
+/// room to move to the relay before the connection itself gives up. (The relay path keeps
+/// iroh's own, longer, timeout.)
+pub fn path_idle_timeout(t: &TransportTuning) -> Duration {
+    Duration::from_millis((t.idle_timeout_ms.max(1000) / 2).clamp(1500, 15_000))
+}
+
 /// QUIC settings shared by both sides (iroh's defaults otherwise).
 pub fn transport_config(t: &TransportTuning, is_host: bool) -> Result<QuicTransportConfig> {
     let mut mtu = MtuDiscoveryConfig::default();
@@ -87,6 +108,8 @@ pub fn transport_config(t: &TransportTuning, is_host: bool) -> Result<QuicTransp
     let mut b = QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_millis(t.keep_alive_ms.max(100)))
         .max_idle_timeout(Some(IdleTimeout::try_from(Duration::from_millis(t.idle_timeout_ms.max(1000)))?))
+        .default_path_keep_alive_interval(path_keep_alive(t))
+        .default_path_max_idle_timeout(path_idle_timeout(t))
         .mtu_discovery_config(Some(mtu))
         // Video frames are bursts of several hundred KB; give streams room so a
         // frame never stalls on flow control.
@@ -160,15 +183,20 @@ pub async fn bind(key: Option<SecretKey>, net: &NetworkConfig, t: &TransportTuni
     if let Some(k) = key {
         b = b.secret_key(k);
     }
-    if let Role::Host { port } = role {
-        b = b
-            .alpns(vec![rdesk_proto::ALPN.to_vec()])
-            .clear_ip_transports()
-            .bind_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))?
-            .bind_addr_with_opts(
+    let port = host_port(role);
+    if is_host {
+        b = b.alpns(vec![rdesk_proto::ALPN.to_vec()]);
+    }
+    // A host listens on its port; a client on any. Without IPv6, no IPv6 socket at all: then no
+    // IPv6 address is offered for hole punching and no IPv6 path is ever tried.
+    if is_host || !t.ipv6 {
+        b = b.clear_ip_transports().bind_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))?;
+        if t.ipv6 {
+            b = b.bind_addr_with_opts(
                 SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0),
                 BindOpts::default().set_is_required(false),
             )?;
+        }
     }
     b.bind().await.map_err(|e| {
         let text = format!("{e:#} {:?}", std::error::Error::source(&e));
@@ -325,6 +353,105 @@ pub fn path_info(conn: &Connection) -> (Duration, Option<Route>) {
 
 pub fn rtt(conn: &Connection) -> Duration {
     path_info(conn).0
+}
+
+/// Why a connection ended, in words for the log: who closed it, or what gave out.
+pub fn close_summary(conn: &Connection) -> String {
+    match conn.close_reason() {
+        None => "still open".into(),
+        Some(e) => describe_close(&e),
+    }
+}
+
+pub fn describe_close(e: &ConnectionError) -> String {
+    match e {
+        ConnectionError::TimedOut => {
+            "timed out: nothing arrived from the other side, on any path, for the whole idle timeout".into()
+        }
+        ConnectionError::LocallyClosed => "closed on this side".into(),
+        ConnectionError::ApplicationClosed(a) => {
+            let what = match a.error_code {
+                c if c == close::NORMAL => "normal",
+                c if c == close::AUTH_FAILED => "login failed",
+                c if c == close::REPLACED => "replaced by a newer session",
+                c if c == close::PROTOCOL => "protocol error",
+                c if c == close::SHUTDOWN => "shutting down",
+                c if c == close::KICKED => "ended over there",
+                c if c == close::DENIED => "denied",
+                c if c == close::BUSY => "busy",
+                _ => "unknown code",
+            };
+            format!(
+                "closed by the other side ({what}, code {}): {:?}",
+                a.error_code,
+                String::from_utf8_lossy(&a.reason)
+            )
+        }
+        ConnectionError::ConnectionClosed(c) => format!("the other side's QUIC closed it: {c}"),
+        ConnectionError::TransportError(t) => format!("QUIC closed it on this side: {t}"),
+        ConnectionError::Reset => "reset by the other side (it no longer knows this connection: restarted?)".into(),
+        e => e.to_string(),
+    }
+}
+
+/// One path for the log: relay or IP address, and its round-trip time.
+fn describe_path(remote: &iroh::TransportAddr, rtt: Duration) -> String {
+    let kind = match remote {
+        iroh::TransportAddr::Relay(_) => "the relay".to_string(),
+        iroh::TransportAddr::Ip(SocketAddr::V4(a)) => format!("IPv4 {a}"),
+        iroh::TransportAddr::Ip(SocketAddr::V6(a)) => format!("IPv6 {a}"),
+        other => format!("{other:?}"),
+    };
+    format!("{kind} (rtt {} ms)", rtt.as_millis())
+}
+
+/// Log every path change of `conn` until it closes (opened, chosen for the traffic, closed
+/// with its loss count), then why it closed. `peer` names the other side in the lines.
+///
+/// A dropped session is then explained by its log alone: whether the traffic had just moved
+/// to a new path, which one, and whether the connection then timed out or was closed.
+pub fn log_paths(conn: &Connection, peer: &'static str) {
+    use iroh::endpoint::PathEvent;
+    use n0_future::StreamExt;
+    let mut events = conn.path_events();
+    let conn = conn.clone();
+    let id = conn.stable_id();
+    let rtt = |conn: &Connection, addr: &iroh::TransportAddr| {
+        conn.paths().iter().find(|p| p.remote_addr() == addr).map(|p| p.rtt()).unwrap_or_default()
+    };
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let at = || format!("{:.1} s", started.elapsed().as_secs_f32());
+        loop {
+            let ev = tokio::select! {
+                ev = events.next() => ev,
+                _ = conn.closed() => None,
+            };
+            let Some(ev) = ev else { break };
+            match ev {
+                PathEvent::Opened { remote_addr, .. } => tracing::info!(
+                    "[conn {id:x}] {}: path to the {peer} opened: {}",
+                    at(),
+                    describe_path(&remote_addr, rtt(&conn, &remote_addr))
+                ),
+                PathEvent::Selected { remote_addr, .. } => tracing::info!(
+                    "[conn {id:x}] {}: traffic to the {peer} now goes over {}",
+                    at(),
+                    describe_path(&remote_addr, rtt(&conn, &remote_addr))
+                ),
+                PathEvent::Closed { remote_addr, last_stats, .. } => tracing::info!(
+                    "[conn {id:x}] {}: path to the {peer} closed: {} ({} packets sent, {} lost)",
+                    at(),
+                    describe_path(&remote_addr, last_stats.rtt),
+                    last_stats.sent_packets,
+                    last_stats.lost_packets
+                ),
+                _ => {}
+            }
+        }
+        let why = conn.closed().await;
+        tracing::info!("[conn {id:x}] {}: connection to the {peer} ended: {}", at(), describe_close(&why));
+    });
 }
 
 /// A short description of who is on the other end, for logs.

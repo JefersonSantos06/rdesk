@@ -147,11 +147,20 @@ pub struct TransportTuning {
     /// Upper bound for path MTU discovery (UDP payload bytes). 1452 fits a 1500-byte link.
     pub max_udp_payload: u16,
     pub congestion: Congestion,
+    /// Direct paths over IPv6 too. Off: only IPv4 (and the relay), for networks whose IPv6
+    /// route answers hole punching and then loses the traffic.
+    pub ipv6: bool,
 }
 
 impl Default for TransportTuning {
     fn default() -> Self {
-        Self { keep_alive_ms: 1000, idle_timeout_ms: 6000, max_udp_payload: 1452, congestion: Congestion::Cubic }
+        Self {
+            keep_alive_ms: 1000,
+            idle_timeout_ms: 6000,
+            max_udp_payload: 1452,
+            congestion: Congestion::Cubic,
+            ipv6: true,
+        }
     }
 }
 

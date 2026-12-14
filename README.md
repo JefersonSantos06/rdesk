@@ -184,6 +184,7 @@ allow_on_timeout = true    # ninguém respondeu: deixa entrar
 keep_alive_ms = 1000
 idle_timeout_ms = 6000
 congestion = "cubic"     # ou "bbr"
+ipv6 = true              # false: caminho direto só por IPv4 (e o relay), se o IPv6 entre as redes perde pacotes
 ```
 
 ### Sem servidor (rede local e Tailscale)

@@ -6827,6 +6827,7 @@ dependencies = [
  "iroh-mdns-address-lookup",
  "iroh-relay",
  "jpeg-encoder",
+ "n0-future",
  "ndk",
  "noq-proto",
  "opaque-ke",

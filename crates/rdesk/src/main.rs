@@ -803,11 +803,20 @@ fn service_cmd(cmd: ServiceCmd) -> Result<()> {
     }
 }
 
+/// What the logs keep by default: rdesk's own lines and, from iroh, only its rare structured
+/// events (hole punching rounds, paths opened, selected and abandoned with the reason,
+/// connections closed with the reason), so that a dropped session can be explained from its
+/// log alone.
+const DEFAULT_LOG: &str = "warn,rdesk=info,rdesk_host=info,rdesk_client=info,rdesk_core=info,rdesk_common=info,\
+    iroh::_events=debug,iroh::socket::transports::relay=off";
+
 fn init_logging(verbose: u8) {
     use tracing_subscriber::EnvFilter;
     let default = match verbose {
-        0 => "warn,rdesk=info,rdesk_host=info,rdesk_client=info,rdesk_common=info,iroh::socket::transports::relay=off",
-        1 => "info,rdesk=debug,rdesk_host=debug,rdesk_client=debug,rdesk_common=debug",
+        0 => DEFAULT_LOG,
+        1 => {
+            "info,rdesk=debug,rdesk_host=debug,rdesk_client=debug,rdesk_core=debug,rdesk_common=debug,iroh::_events=debug"
+        }
         _ => "debug",
     };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
@@ -833,9 +842,9 @@ fn init_file_logging(verbose: u8, dir: Result<PathBuf>, name: &str) {
         return init_logging(verbose);
     };
     let default = if verbose == 0 {
-        "warn,rdesk=info,rdesk_host=info,rdesk_client=info,rdesk_common=info,iroh::socket::transports::relay=off"
+        DEFAULT_LOG
     } else {
-        "info,rdesk=debug,rdesk_host=debug,rdesk_client=debug,rdesk_common=debug"
+        "info,rdesk=debug,rdesk_host=debug,rdesk_client=debug,rdesk_core=debug,rdesk_common=debug,iroh::_events=debug"
     };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
     tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_writer(std::sync::Mutex::new(file)).init();
