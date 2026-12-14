@@ -7,24 +7,39 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `agent_of`, `api`, `history_item`, `now`, `too_old`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These functions are ignored because they are not marked as `pub`: `agent_of`, `api`, `history_item`, `need_some`, `now`, `too_old`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
 
-/// The account's agent keys, and the computers a new one may name.
+/// The account's agent keys, and the computers and groups a key may name.
 Future<AgentKeys> agentKeys() => RustLib.instance.api.crateApiAgentsAgentKeys();
 
 /// The longest a key may last, in days.
 int agentKeyMaxDays() => RustLib.instance.api.crateApiAgentsAgentKeyMaxDays();
 
-/// Make a key for `machine_ids` lasting `days`. Returns its text, shown only now.
+/// Make a key for `machine_ids` and `group_ids` lasting `days`. Returns its text, shown only
+/// now.
 Future<String> createAgentKey({
   required String name,
   required Int64List machineIds,
+  required Int64List groupIds,
   required int days,
 }) => RustLib.instance.api.crateApiAgentsCreateAgentKey(
   name: name,
   machineIds: machineIds,
+  groupIds: groupIds,
   days: days,
+);
+
+/// Change key `id`'s computers and groups (the key itself stays the same). Where it no
+/// longer reaches, its agents' sessions end.
+Future<void> updateAgentKey({
+  required PlatformInt64 id,
+  required Int64List machineIds,
+  required Int64List groupIds,
+}) => RustLib.instance.api.crateApiAgentsUpdateAgentKey(
+  id: id,
+  machineIds: machineIds,
+  groupIds: groupIds,
 );
 
 /// How to give a key to Claude Code (rdesk installed on the computer the agent runs on).
@@ -125,6 +140,33 @@ class AgentKeyComputer {
           agents == other.agents;
 }
 
+/// A group a key may cover: one this account is a member of.
+class AgentKeyGroup {
+  final PlatformInt64 groupId;
+  final String name;
+
+  /// How many computers are shared with it (for this account).
+  final int computers;
+
+  const AgentKeyGroup({
+    required this.groupId,
+    required this.name,
+    required this.computers,
+  });
+
+  @override
+  int get hashCode => groupId.hashCode ^ name.hashCode ^ computers.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AgentKeyGroup &&
+          runtimeType == other.runtimeType &&
+          groupId == other.groupId &&
+          name == other.name &&
+          computers == other.computers;
+}
+
 /// One of the account's agent keys (its secret is never shown again).
 class AgentKeyInfo {
   final PlatformInt64 id;
@@ -133,8 +175,23 @@ class AgentKeyInfo {
   /// The first characters of the secret, to recognize it.
   final String prefix;
 
-  /// The names of the computers it may reach.
+  /// The names of the computers chosen one by one.
   final List<String> computers;
+
+  /// The ids of those computers (to edit the key).
+  final Int64List computerIds;
+
+  /// The names of the groups it covers.
+  final List<String> groups;
+
+  /// The ids of those groups (to edit the key).
+  final Int64List groupIds;
+
+  /// How many computers its groups bring now, besides [`AgentKeyInfo::computers`].
+  final int viaGroups;
+
+  /// Its computers and groups can be changed (older servers: no).
+  final bool editable;
   final PlatformInt64 createdAt;
   final PlatformInt64 expiresAt;
   final PlatformInt64? lastUsed;
@@ -151,6 +208,11 @@ class AgentKeyInfo {
     required this.name,
     required this.prefix,
     required this.computers,
+    required this.computerIds,
+    required this.groups,
+    required this.groupIds,
+    required this.viaGroups,
+    required this.editable,
     required this.createdAt,
     required this.expiresAt,
     this.lastUsed,
@@ -165,6 +227,11 @@ class AgentKeyInfo {
       name.hashCode ^
       prefix.hashCode ^
       computers.hashCode ^
+      computerIds.hashCode ^
+      groups.hashCode ^
+      groupIds.hashCode ^
+      viaGroups.hashCode ^
+      editable.hashCode ^
       createdAt.hashCode ^
       expiresAt.hashCode ^
       lastUsed.hashCode ^
@@ -181,6 +248,11 @@ class AgentKeyInfo {
           name == other.name &&
           prefix == other.prefix &&
           computers == other.computers &&
+          computerIds == other.computerIds &&
+          groups == other.groups &&
+          groupIds == other.groupIds &&
+          viaGroups == other.viaGroups &&
+          editable == other.editable &&
           createdAt == other.createdAt &&
           expiresAt == other.expiresAt &&
           lastUsed == other.lastUsed &&
@@ -192,11 +264,16 @@ class AgentKeyInfo {
 class AgentKeys {
   final List<AgentKeyInfo> keys;
   final List<AgentKeyComputer> computers;
+  final List<AgentKeyGroup> groups;
 
-  const AgentKeys({required this.keys, required this.computers});
+  const AgentKeys({
+    required this.keys,
+    required this.computers,
+    required this.groups,
+  });
 
   @override
-  int get hashCode => keys.hashCode ^ computers.hashCode;
+  int get hashCode => keys.hashCode ^ computers.hashCode ^ groups.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -204,7 +281,8 @@ class AgentKeys {
       other is AgentKeys &&
           runtimeType == other.runtimeType &&
           keys == other.keys &&
-          computers == other.computers;
+          computers == other.computers &&
+          groups == other.groups;
 }
 
 /// One past (or current) session on a computer.

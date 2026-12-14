@@ -5,8 +5,12 @@
 //!   accept agents in its own settings, and refuses them otherwise, whatever this server
 //!   says.
 //! * **Agent keys.** A user creates one in the app: a name, the computers it may reach (ones
-//!   they may reach themselves), an expiry. The secret is shown once; only its hash is kept.
-//!   `rdesk mcp` presents it as its bearer token here and as its relay token.
+//!   they may reach themselves) and groups it covers (ones they are a member of), an expiry.
+//!   The secret is shown once; only its hash is kept. `rdesk mcp` presents it as its bearer
+//!   token here and as its relay token. Its computers and groups can be changed later.
+//! * **Groups.** A key reaches every computer shared with one of its groups, worked out at
+//!   each request, for as long as its owner is a member: a computer shared with the group
+//!   later counts without editing the key.
 //! * **Least privilege.** On a computer an agent gets what its user may do there, narrowed
 //!   by the computer's agent profile and by [`Perms::AGENT_MAX`] (never the clipboard, sound,
 //!   restarting, locking, the black screen or blocking the keyboard there). Its tickets
@@ -14,7 +18,12 @@
 //!   one, and hosts from before agents refuse them.
 //! * **Revocation.** Revoking a key, or changing a computer's agent profile, records a
 //!   revocation under `-key id` ([`AgentMark::revocation_id`]): the hosts end the agent's
-//!   sessions. Its user losing access ends them too (the ticket carries the user's id).
+//!   sessions. Its user losing access ends them too (the ticket carries the user's id). A
+//!   computer the key stops covering (taken off its list, its group unbound, unshared from
+//!   the group, its owner leaving the group) ends them there: access snapshots
+//!   ([`Db::snapshot`]) list each covering key as the user `-key id` ([`COVERED`]), so every
+//!   change already followed by [`Db::revoke_lost`] revokes the key where it lost the
+//!   computer.
 //! * **Audit.** Keys made and revoked, every ticket, and the actions the agent reports go
 //!   to the audit log as "agent <name> of <user>"; the host logs what it does as well.
 
@@ -27,7 +36,8 @@ use base64::Engine as _;
 use rdesk_proto::Perms;
 use rdesk_proto::api::{
     AGENT_KEY_MAX_DAYS, AGENT_TICKET_SECS, AGENTS_REV, AgentComputer, AgentKey, AgentLog, AgentWho, CreatedAgentKey,
-    MachineRef, NewAgentKey, TicketRequest, TicketResponse, UserRef, agent_key_text, parse_agent_key,
+    EditAgentKey, GroupRef, MachineRef, NewAgentKey, TicketRequest, TicketResponse, UserRef, agent_key_text,
+    parse_agent_key,
 };
 use rdesk_proto::ticket::{AgentMark, SignedTicket, TicketClaims};
 use rusqlite::{OptionalExtension, params};
@@ -73,26 +83,32 @@ impl AgentKeyRow {
     }
 }
 
+/// How an access snapshot lists a key that covers a computer (as the user `-key id`): losing
+/// it there revokes the key's tickets there.
+pub const COVERED: Grant = Grant { perms: Perms::AGENT_MAX, ask: false, until: None };
+
 /// The secret part of a key's text (the whole text when it is only the secret).
 fn secret_of(key: &str) -> String {
     parse_agent_key(key).map(|(_, s)| s).unwrap_or_else(|| key.trim().to_string())
 }
 
 impl Db {
-    /// A new key for `machines`; returns it and its secret (only its hash is stored).
+    /// A new key for `machines` and `groups`; returns it and its secret (only its hash is
+    /// stored).
     pub fn create_agent_key(
         &self,
         user_id: i64,
         name: &str,
         machines: &[i64],
+        groups: &[i64],
         days: u32,
     ) -> Result<(AgentKeyRow, String)> {
         let name = clean_name(name)?;
         if !(1..=AGENT_KEY_MAX_DAYS).contains(&days) {
             bail!("a key lasts from 1 to {AGENT_KEY_MAX_DAYS} days");
         }
-        if machines.is_empty() {
-            bail!("choose the computers this agent may reach");
+        if machines.is_empty() && groups.is_empty() {
+            bail!("choose the computers or groups this agent may reach");
         }
         let secret = random_token();
         let prefix: String = secret.chars().take(6).collect();
@@ -110,9 +126,81 @@ impl Db {
                 params![id, m],
             )?;
         }
+        for g in groups {
+            tx.execute("INSERT OR IGNORE INTO agent_key_groups (key_id, group_id) VALUES (?1, ?2)", params![id, g])?;
+        }
         tx.commit()?;
         drop(conn);
         Ok((self.agent_key(id)?.expect("just added"), secret))
+    }
+
+    /// Replace a key's computers and groups (its secret, name and expiry stay). The caller
+    /// revokes where it no longer reaches ([`Db::snapshot`] before, [`Db::revoke_lost`] after).
+    pub fn set_agent_key_scope(&self, key_id: i64, machines: &[i64], groups: &[i64]) -> Result<()> {
+        if machines.is_empty() && groups.is_empty() {
+            bail!("choose the computers or groups this agent may reach");
+        }
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM agent_key_machines WHERE key_id = ?1", [key_id])?;
+        tx.execute("DELETE FROM agent_key_groups WHERE key_id = ?1", [key_id])?;
+        for m in machines {
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_key_machines (key_id, machine_id) VALUES (?1, ?2)",
+                params![key_id, m],
+            )?;
+        }
+        for g in groups {
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_key_groups (key_id, group_id) VALUES (?1, ?2)",
+                params![key_id, g],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The groups a key covers (whether or not its owner is still a member).
+    pub fn agent_key_groups(&self, key_id: i64) -> Result<Vec<i64>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT group_id FROM agent_key_groups WHERE key_id = ?1 ORDER BY group_id")?;
+            st.query_map([key_id], |r| r.get(0))?.collect()
+        })
+    }
+
+    /// Every computer a key covers now: those chosen one by one, and those shared with its
+    /// groups that its owner is a member of.
+    pub fn agent_key_covers(&self, key_id: i64) -> Result<Vec<i64>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT machine_id FROM agent_key_machines WHERE key_id = ?1
+                 UNION
+                 SELECT s.machine_id FROM agent_key_groups kg
+                   JOIN agent_keys k ON k.id = kg.key_id
+                   JOIN group_members gm ON gm.group_id = kg.group_id AND gm.user_id = k.user_id
+                   JOIN machine_shares s ON s.group_id = kg.group_id
+                  WHERE kg.key_id = ?1
+                 ORDER BY 1",
+            )?;
+            st.query_map([key_id], |r| r.get(0))?.collect()
+        })
+    }
+
+    /// The keys (not revoked) that cover `machine` now, one by one or through a group.
+    pub fn agent_keys_covering(&self, machine: i64) -> Result<Vec<i64>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT a.key_id FROM agent_key_machines a JOIN agent_keys k ON k.id = a.key_id
+                  WHERE a.machine_id = ?1 AND k.revoked = 0
+                 UNION
+                 SELECT kg.key_id FROM machine_shares s
+                   JOIN agent_key_groups kg ON kg.group_id = s.group_id
+                   JOIN agent_keys k ON k.id = kg.key_id AND k.revoked = 0
+                   JOIN group_members gm ON gm.group_id = kg.group_id AND gm.user_id = k.user_id
+                  WHERE s.machine_id = ?1",
+            )?;
+            st.query_map([machine], |r| r.get(0))?.collect()
+        })
     }
 
     pub fn agent_key(&self, id: i64) -> Result<Option<AgentKeyRow>> {
@@ -170,18 +258,14 @@ impl Db {
 
     /// Revoke a key: it stops working, and its sessions end. Returns the machines to wake.
     pub fn revoke_agent_key(&self, id: i64) -> Result<Vec<i64>> {
+        let machines = self.agent_key_covers(id)?;
         self.with(|c| c.execute("UPDATE agent_keys SET revoked = 1 WHERE id = ?1", [id]))?;
-        let machines = self.agent_key_machines(id)?;
         self.revoke_agent_on(id, &machines)
     }
 
     /// End every agent's sessions on `machine` (its agent access changed).
     pub fn revoke_agents_on(&self, machine: i64) -> Result<()> {
-        let keys: Vec<i64> = self.with(|c| {
-            let mut st = c.prepare("SELECT key_id FROM agent_key_machines WHERE machine_id = ?1")?;
-            st.query_map([machine], |r| r.get(0))?.collect()
-        })?;
-        for k in keys {
+        for k in self.agent_keys_covering(machine)? {
             self.revoke_agent_on(k, &[machine])?;
         }
         Ok(())
@@ -212,7 +296,7 @@ impl Db {
         if !user.can_connect || user.disabled {
             return Ok(Err(format!("{} (an administrator turned it off)", rdesk_proto::api::NO_CONNECT_ACCOUNT)));
         }
-        if !self.agent_key_machines(key.id)?.contains(&m.id) {
+        if !self.agent_key_covers(key.id)?.contains(&m.id) {
             return Ok(Err("this agent key is not for this computer".into()));
         }
         if m.agent_profile == 0 {
@@ -282,10 +366,19 @@ impl axum::extract::FromRequestParts<Shared> for AgentAuth {
 }
 
 fn key_view(st: &Shared, k: &AgentKeyRow) -> Result<AgentKey, Error> {
+    let chosen = st.db.agent_key_machines(k.id)?;
     let mut machines = Vec::new();
-    for id in st.db.agent_key_machines(k.id)? {
+    let mut via_groups = Vec::new();
+    for id in st.db.agent_key_covers(k.id)? {
         if let Some(m) = st.db.machine(id)? {
-            machines.push(MachineRef { id, name: m.name });
+            let r = MachineRef { id, name: m.name };
+            if chosen.contains(&id) { machines.push(r) } else { via_groups.push(r) }
+        }
+    }
+    let mut groups = Vec::new();
+    for id in st.db.agent_key_groups(k.id)? {
+        if let Some(g) = st.db.group(id)? {
+            groups.push(GroupRef { id, name: g.name });
         }
     }
     Ok(AgentKey {
@@ -297,7 +390,40 @@ fn key_view(st: &Shared, k: &AgentKeyRow) -> Result<AgentKey, Error> {
         expires_at: k.expires_at,
         last_used: k.last_used,
         revoked: k.revoked,
+        groups,
+        via_groups,
+        editable: true,
     })
+}
+
+/// The computers and groups a user may put on a key: computers they may reach, groups they
+/// are a member of. Returns their names, for the audit log.
+fn check_scope(st: &Shared, user: &User, machines: &[i64], groups: &[i64]) -> Result<Vec<String>, Error> {
+    if !user.can_connect {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            format!("{} (an administrator turned it off)", rdesk_proto::api::NO_CONNECT_ACCOUNT),
+        ));
+    }
+    if machines.is_empty() && groups.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "choose the computers or groups this agent may reach"));
+    }
+    let mut names = Vec::new();
+    for id in machines {
+        let m = st.db.machine(*id)?.ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("no computer {id}")))?;
+        if !st.db.can_access(user.id, &m)? {
+            return Err(err(StatusCode::FORBIDDEN, format!("you do not have access to {}", m.name)));
+        }
+        names.push(m.name);
+    }
+    for id in groups {
+        let g = st.db.group(*id)?.ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("no group {id}")))?;
+        if !g.is_member(user.id) {
+            return Err(err(StatusCode::FORBIDDEN, format!("you are not a member of the group {}", g.name)));
+        }
+        names.push(format!("group {}", g.name));
+    }
+    Ok(names)
 }
 
 /// `GET /api/agent-keys`: the user's own keys.
@@ -312,20 +438,11 @@ pub async fn create_key(
     Authed(s): Authed,
     Json(req): Json<NewAgentKey>,
 ) -> Result<Json<CreatedAgentKey>, Error> {
-    if !s.user.can_connect {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            format!("{} (an administrator turned it off)", rdesk_proto::api::NO_CONNECT_ACCOUNT),
-        ));
-    }
-    for id in &req.machines {
-        let m = st.db.machine(*id)?.ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("no computer {id}")))?;
-        if !st.db.can_access(s.user.id, &m)? {
-            return Err(err(StatusCode::FORBIDDEN, format!("you do not have access to {}", m.name)));
-        }
-    }
-    let (k, secret) = st.db.create_agent_key(s.user.id, &req.name, &req.machines, req.expires_in_days)?;
-    let names = key_view(&st, &k)?.machines.into_iter().map(|m| m.name).collect::<Vec<_>>().join(", ");
+    let names = check_scope(&st, &s.user, &req.machines, &req.groups)?.join(", ");
+    let (k, secret) = st
+        .db
+        .create_agent_key(s.user.id, &req.name, &req.machines, &req.groups, req.expires_in_days)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     st.db.audit(Some(s.user.id), "agent-key-created", &format!("{} ({}…) for {names}", k.name, k.prefix));
     let key = agent_key_text(st.public.as_str(), &secret);
     Ok(Json(CreatedAgentKey { key, info: key_view(&st, &k)? }))
@@ -339,6 +456,31 @@ pub async fn revoke_key(State(st): State<Shared>, Authed(s): Authed, Path(id): P
     st.wake(&touched);
     st.db.audit(Some(s.user.id), "agent-key-revoked", &k.name);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /api/agent-keys/{id}`: change one of one's keys' computers and groups (same secret).
+/// Where it no longer reaches, its sessions end.
+pub async fn update_key(
+    State(st): State<Shared>,
+    Authed(s): Authed,
+    Path(id): Path<i64>,
+    Json(req): Json<EditAgentKey>,
+) -> Result<Json<AgentKey>, Error> {
+    let k = st.db.agent_key(id)?.filter(|k| k.user_id == s.user.id);
+    let k = k.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such key"))?;
+    if !k.usable() {
+        return Err(err(StatusCode::BAD_REQUEST, "this agent key expired or was revoked"));
+    }
+    // A group stays only while its owner is a member (it would not count otherwise).
+    let names = check_scope(&st, &s.user, &req.machines, &req.groups)?.join(", ");
+    let before = st.db.snapshot(Some(&st.db.agent_key_covers(k.id)?))?;
+    st.db
+        .set_agent_key_scope(k.id, &req.machines, &req.groups)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let touched = st.db.revoke_lost(before)?;
+    st.wake(&touched);
+    st.db.audit(Some(s.user.id), "agent-key-changed", &format!("{} ({}…) for {names}", k.name, k.prefix));
+    Ok(Json(key_view(&st, &k)?))
 }
 
 /// `GET /api/mcp/me`.
@@ -363,7 +505,7 @@ fn online(st: &Shared, m: &MachineRow) -> bool {
 /// `GET /api/mcp/machines`: the key's computers, with what the agent may do on each now.
 pub async fn machines(State(st): State<Shared>, a: AgentAuth) -> Result<Json<Vec<AgentComputer>>, Error> {
     let mut out = Vec::new();
-    for id in st.db.agent_key_machines(a.key.id)? {
+    for id in st.db.agent_key_covers(a.key.id)? {
         let Some(m) = st.db.machine(id)? else { continue };
         let (perms, ask, blocked) = match st.db.agent_grant(&a.key, &a.user, &m)? {
             Ok(g) => (g.perms, g.ask, None),
@@ -443,7 +585,7 @@ pub async fn ticket(
 /// `POST /api/mcp/log`: an action the agent took, for the audit log (the host logs what
 /// it sees as well).
 pub async fn log(State(st): State<Shared>, a: AgentAuth, Json(req): Json<AgentLog>) -> Result<StatusCode, Error> {
-    if !st.db.agent_key_machines(a.key.id)?.contains(&req.machine) {
+    if !st.db.agent_key_covers(a.key.id)?.contains(&req.machine) {
         return Err(err(StatusCode::FORBIDDEN, "this agent key is not for this computer"));
     }
     let name = st.db.machine(req.machine)?.map(|m| m.name).unwrap_or_default();
@@ -463,7 +605,7 @@ mod tests {
         let db = Db::memory().unwrap();
         let ana = db.add_user("ana@example.com", false).unwrap();
         let (m, _) = db.register_machine(ana.id, &hex::encode([1u8; 32]), "VM", "linux", Visibility::Private).unwrap();
-        let (k, secret) = db.create_agent_key(ana.id, "CI", &[m.id], 30).unwrap();
+        let (k, secret) = db.create_agent_key(ana.id, "CI", &[m.id], &[], 30).unwrap();
         assert_eq!(db.agent_key_by_token(&agent_key_text("https://x", &secret)).unwrap().unwrap().id, k.id);
         assert!(db.agent_token_ok(&secret));
 
@@ -514,5 +656,100 @@ mod tests {
         let k = db.agent_key(k.id).unwrap().unwrap();
         assert!(!k.usable() && !db.agent_token_ok(&secret));
         assert!(db.agent_grant(&k, &ana, &m).unwrap().is_err());
+    }
+
+    /// How many times the key's tickets were voided on `machine`.
+    fn ended(db: &Db, machine: i64, key: i64) -> i64 {
+        db.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM revocations WHERE machine_id = ?1 AND user_id = ?2",
+                params![machine, -key],
+                |r| r.get(0),
+            )
+        })
+        .unwrap()
+    }
+
+    /// What the server does around a change: snapshot, change, revoke what was lost.
+    fn changing(db: &Db, machines: &[i64], f: impl FnOnce()) {
+        let before = db.snapshot(Some(machines)).unwrap();
+        f();
+        db.revoke_lost(before).unwrap();
+    }
+
+    #[test]
+    fn a_key_reaches_its_computers_and_its_groups_computers_and_loses_them_at_once() {
+        let db = Db::memory().unwrap();
+        let ana = db.add_user("ana@example.com", false).unwrap();
+        let bia = db.add_user("bia@example.com", false).unwrap();
+        let reg = |owner: i64, n: u8, name: &str| {
+            let (m, _) = db.register_machine(owner, &hex::encode([n; 32]), name, "linux", Visibility::Private).unwrap();
+            db.set_agent_profile(m.id, PROFILE_CONTROL).unwrap();
+            m.id
+        };
+        let desk = reg(ana.id, 1, "Desk");
+        let (vm, ci) = (reg(bia.id, 2, "VM"), reg(bia.id, 3, "CI"));
+        let lab = db.create_group("Lab", bia.id).unwrap();
+        db.set_member(lab, ana.id, rdesk_proto::GroupPerms::NONE).unwrap();
+        db.set_visibility(vm, Visibility::Shared).unwrap();
+        db.set_group_share(vm, lab, PROFILE_CONTROL, None).unwrap();
+
+        // Its computer, and what is shared with its group.
+        let (k, _) = db.create_agent_key(ana.id, "CI", &[desk], &[lab], 30).unwrap();
+        assert_eq!(db.agent_key_covers(k.id).unwrap(), vec![desk, vm]);
+        assert_eq!(db.agent_key_groups(k.id).unwrap(), vec![lab]);
+        let grant = |m: i64| db.agent_grant(&k, &ana, &db.machine(m).unwrap().unwrap()).unwrap();
+        // Covered (the host has yet to say it accepts agents), and not covered.
+        assert!(grant(vm).unwrap_err().contains("updated"));
+        assert!(grant(ci).unwrap_err().contains("not for this computer"));
+
+        // Shared with the group later: it counts, without editing the key.
+        db.set_visibility(ci, Visibility::Shared).unwrap();
+        changing(&db, &[ci], || db.set_group_share(ci, lab, PROFILE_CONTROL, None).unwrap());
+        assert_eq!(db.agent_key_covers(k.id).unwrap(), vec![desk, vm, ci]);
+        assert!(grant(ci).unwrap_err().contains("updated"));
+        assert_eq!(db.agent_keys_covering(ci).unwrap(), vec![k.id]);
+
+        // Unshared from the group: it stops counting, and the agent's sessions there end.
+        changing(&db, &[ci], || assert!(db.remove_group_share(ci, lab).unwrap()));
+        assert_eq!(db.agent_key_covers(k.id).unwrap(), vec![desk, vm]);
+        assert_eq!(ended(&db, ci, k.id), 1);
+        assert_eq!((ended(&db, desk, k.id), ended(&db, vm, k.id)), (0, 0));
+
+        // Taken off its list (same secret): it ends there, and only there.
+        changing(&db, &db.agent_key_covers(k.id).unwrap(), || db.set_agent_key_scope(k.id, &[], &[lab]).unwrap());
+        assert_eq!(db.agent_key_covers(k.id).unwrap(), vec![vm]);
+        assert_eq!((ended(&db, desk, k.id), ended(&db, vm, k.id)), (1, 0));
+        // Nothing left at all is refused.
+        assert!(db.set_agent_key_scope(k.id, &[], &[]).is_err());
+
+        // Its owner leaves the group: the group's computers stop counting.
+        changing(&db, &[vm], || db.remove_member(lab, ana.id).unwrap());
+        assert!(db.agent_key_covers(k.id).unwrap().is_empty());
+        assert!(grant(vm).unwrap_err().contains("not for this computer"));
+        assert_eq!(ended(&db, vm, k.id), 1);
+        // Back in, the group counts again (the key still names it).
+        db.set_member(lab, ana.id, rdesk_proto::GroupPerms::NONE).unwrap();
+        assert_eq!(db.agent_key_covers(k.id).unwrap(), vec![vm]);
+
+        // The group unbound from the key.
+        changing(&db, &[vm], || db.set_agent_key_scope(k.id, &[desk], &[]).unwrap());
+        assert_eq!(db.agent_key_covers(k.id).unwrap(), vec![desk]);
+        assert_eq!(ended(&db, vm, k.id), 2);
+
+        // A group's whole key coverage, on the group's deletion.
+        db.set_agent_key_scope(k.id, &[], &[lab]).unwrap();
+        changing(&db, &[vm], || db.delete_group(lab).unwrap());
+        assert!(db.agent_key_covers(k.id).unwrap().is_empty());
+        assert_eq!(ended(&db, vm, k.id), 3);
+
+        // Revoking reaches what it covered through groups too.
+        let lab2 = db.create_group("Lab 2", ana.id).unwrap();
+        db.set_group_share(vm, lab2, PROFILE_CONTROL, None).unwrap();
+        db.set_agent_key_scope(k.id, &[desk], &[lab2]).unwrap();
+        let mut woke = db.revoke_agent_key(k.id).unwrap();
+        woke.sort();
+        assert_eq!(woke, vec![desk, vm]);
+        assert!(db.agent_keys_covering(vm).unwrap().is_empty(), "a revoked key covers nothing");
     }
 }

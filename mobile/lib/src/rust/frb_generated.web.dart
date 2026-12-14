@@ -85,6 +85,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AgentKeyComputer dco_decode_agent_key_computer(dynamic raw);
 
   @protected
+  AgentKeyGroup dco_decode_agent_key_group(dynamic raw);
+
+  @protected
   AgentKeyInfo dco_decode_agent_key_info(dynamic raw);
 
   @protected
@@ -161,6 +164,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<AgentKeyComputer> dco_decode_list_agent_key_computer(dynamic raw);
+
+  @protected
+  List<AgentKeyGroup> dco_decode_list_agent_key_group(dynamic raw);
 
   @protected
   List<AgentKeyInfo> dco_decode_list_agent_key_info(dynamic raw);
@@ -314,6 +320,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AgentKeyComputer sse_decode_agent_key_computer(SseDeserializer deserializer);
 
   @protected
+  AgentKeyGroup sse_decode_agent_key_group(SseDeserializer deserializer);
+
+  @protected
   AgentKeyInfo sse_decode_agent_key_info(SseDeserializer deserializer);
 
   @protected
@@ -392,6 +401,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<AgentKeyComputer> sse_decode_list_agent_key_computer(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<AgentKeyGroup> sse_decode_list_agent_key_group(
     SseDeserializer deserializer,
   );
 
@@ -573,6 +587,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_agent_key_group(AgentKeyGroup self, SseSerializer serializer);
+
+  @protected
   void sse_encode_agent_key_info(AgentKeyInfo self, SseSerializer serializer);
 
   @protected
@@ -656,6 +673,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_agent_key_computer(
     List<AgentKeyComputer> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_agent_key_group(
+    List<AgentKeyGroup> self,
     SseSerializer serializer,
   );
 

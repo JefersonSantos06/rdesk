@@ -1,7 +1,8 @@
 //! `rdesk mcp` end to end: a real rdesk-server, a registered host that allows AI agents, and
 //! the MCP server driven over standard input and output as an agent's client would. It
 //! starts, lists its tools, runs a command on the computer whose switch is on, is refused on
-//! one whose switch is off, and is refused everywhere once its key is revoked.
+//! one whose switch is off, loses a computer taken off its key (and gets it back), and is
+//! refused everywhere once its key is revoked.
 #![cfg(all(feature = "host", feature = "client"))]
 
 use std::process::Stdio;
@@ -9,7 +10,7 @@ use std::time::Duration;
 
 use rdesk_common::account::{Api, Session};
 use rdesk_common::config::{self, AgentsConfig, HostConfig};
-use rdesk_proto::api::{NewAgentKey, PROFILE_CONTROL, UpdateMachine, UserInfo, Visibility};
+use rdesk_proto::api::{EditAgentKey, NewAgentKey, PROFILE_CONTROL, UpdateMachine, UserInfo, Visibility};
 use rdesk_server::config::{ServerConfig, Tls};
 use rdesk_server::db::Db;
 use serde_json::{Value, json};
@@ -137,6 +138,7 @@ async fn an_agent_reaches_only_what_it_was_given() {
             name: "CI".into(),
             machines: vec![vm.machine_id, other.id],
             expires_in_days: 1,
+            groups: vec![],
         })
         .await
         .unwrap();
@@ -208,6 +210,26 @@ async fn an_agent_reaches_only_what_it_was_given() {
     let (err, out) = c.call("run_command", json!({ "computer": "Laptop", "command": "echo no" })).await;
     assert!(err, "{out}");
     assert!(out.contains("off"), "{out}");
+
+    // The VM taken off the key (same key): refused there, and its session ends.
+    let both = EditAgentKey { machines: vec![vm.machine_id, other.id], groups: vec![] };
+    let k = api
+        .update_agent_key(created.info.id, &EditAgentKey { machines: vec![other.id], groups: vec![] })
+        .await
+        .unwrap();
+    assert_eq!(k.machines.len(), 1);
+    let (err, out) = c.call("run_command", json!({ "computer": "VM", "command": "echo gone" })).await;
+    assert!(err, "{out}");
+    assert!(out.contains("does not reach"), "{out}");
+    wait_for("the VM's agent session to end once off the key", || async {
+        api.machines().await.unwrap().iter().any(|m| m.id == vm.machine_id && !m.in_session)
+    })
+    .await;
+    // Put back: it works again, with the same key.
+    api.update_agent_key(created.info.id, &both).await.unwrap();
+    let (err, out) = c.call("run_command", json!({ "computer": "VM", "command": "echo back" })).await;
+    assert!(!err, "{out}");
+    assert!(out.contains("back"), "{out}");
 
     // Revoked: refused at once, and the VM's session ends.
     api.revoke_agent_key(created.info.id).await.unwrap();

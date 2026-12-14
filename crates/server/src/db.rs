@@ -235,6 +235,15 @@ const SCHEMA: &[&str] = &[
         PRIMARY KEY (key_id, machine_id)
     );
     "#,
+    // v11: an agent key may cover groups: every computer shared with the group counts, for
+    // as long as the key's owner is a member.
+    r#"
+    CREATE TABLE agent_key_groups (
+        key_id INTEGER NOT NULL REFERENCES agent_keys(id) ON DELETE CASCADE,
+        group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        PRIMARY KEY (key_id, group_id)
+    );
+    "#,
 ];
 
 pub fn now() -> i64 {

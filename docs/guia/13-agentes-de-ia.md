@@ -46,13 +46,18 @@ O agente nunca recebe mais do que o perfil escolhido, nem mais do que **a pessoa
 
 ## 3. Criar a chave de agente
 
-Em *Configurações → Agentes de IA*, clique em **Nova chave…**:
+Em *Configurações → Agentes de IA* (no app ou no celular), clique em **Nova chave…**:
 
 - **Nome**: aparece no computador e nos registros (ex.: "testes do Claude Code").
 - **Válida por**: de 1 a 365 dias.
 - **Computadores**: os que ela pode acessar. Cada um mostra se os agentes estão ligados nele.
+- **Grupos** (opcional): os grupos da página *Grupos* de que você é membro. A chave alcança todo computador compartilhado com o grupo, inclusive os que forem compartilhados depois, sem editar a chave. Se você sair do grupo, os computadores dele deixam de contar.
+
+Escolha pelo menos um computador ou um grupo. Cada computador ainda precisa dos passos 1 e 2, seja escolhido um a um ou vindo de um grupo.
 
 A chave (`rdagent_…`) aparece **uma vez só**. Copie-a. O servidor guarda só um resumo (hash) dela, então ninguém consegue vê-la de novo, nem um admin. Trate-a como uma senha. **Revogar** corta o acesso na hora e encerra as sessões que estiverem abertas com ela.
+
+**Editar…** troca os computadores e os grupos de uma chave sem trocar a chave: o agente continua com a mesma configuração. Onde ela deixar de alcançar, as sessões abertas terminam na hora. O nome e a validade não mudam; para isso, crie outra chave. Um servidor antigo não oferece *Editar…*.
 
 ## 4. Dar a chave ao agente
 
@@ -117,10 +122,10 @@ Os comandos e o terminal rodam como a pessoa conectada no computador, como no te
 
 - **Desligado por padrão**, dos dois lados: o servidor só emite tíquetes de agente para um computador com agentes ligados e um perfil escolhido. O computador recusa agentes enquanto o interruptor dele estiver desligado, mesmo com um tíquete válido.
 - **Mínimo de permissões**: o agente recebe o que estiver ao mesmo tempo no perfil de agente do computador, no acesso da pessoa dona da chave, no limite do próprio computador e entre o que um agente pode fazer. Nunca recebe área de transferência, som, reiniciar, bloquear, tela preta ou terminal de administrador.
-- **Prazo**: a chave expira (no máximo em um ano). Cada tíquete de agente vale no máximo 1 hora e nunca passa do fim da chave. Revogar a chave, tirar o acesso da pessoa ou desligar os agentes no computador derruba as sessões na hora.
+- **Prazo**: a chave expira (no máximo em um ano). Cada tíquete de agente vale no máximo 1 hora e nunca passa do fim da chave. Revogar a chave, tirar o acesso da pessoa ou desligar os agentes no computador derruba as sessões na hora. O mesmo vale para um computador que a chave deixa de cobrir: tirado da lista dela, grupo desvinculado da chave, computador descompartilhado do grupo ou dono da chave saindo do grupo.
 - **Recusa no computador**: o tíquete leva a marca de agente, e o computador aplica o limite dele e recusa agentes com o interruptor desligado ou com o cadeado extra ligado. Um rdesk antigo, que não conhece agentes, recusa a sessão em vez de tratá-la como uma sessão comum.
 - **Chave guardada só como hash**, mostrada uma vez, lida só do ambiente ou de um arquivo.
-- **Auditoria** dos dois lados, sempre como "agente *nome* de *usuário*".
+- **Auditoria** dos dois lados, sempre como "agente *nome* de *usuário*". Criar, editar e revogar uma chave também ficam registrados, com os computadores e grupos dela.
 
 ## Problemas comuns
 
@@ -128,5 +133,6 @@ Os comandos e o terminal rodam como a pessoa conectada no computador, como no te
 - **"this computer does not accept AI agents"**: ligue em *Este computador → Segurança*, no próprio computador (passo 1).
 - **"does not know AI agents: it must be updated"**: atualize o rdesk daquele computador.
 - **"this agent key is not valid"**: a chave expirou ou foi revogada. Crie outra.
+- **"does not reach a computer called …"** ou **"this agent key is not for this computer"**: o computador não está na chave nem num grupo dela (ou você saiu do grupo). Use *Editar…* na chave.
 - **"in use by …"**: alguém está usando o computador. Espere a sessão terminar.
 - **Não conecta e o computador pergunta antes**: alguém precisa permitir lá. Sem resposta, o agente desiste depois de 2 minutos.

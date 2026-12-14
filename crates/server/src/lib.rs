@@ -86,7 +86,10 @@ pub fn router(st: Shared) -> Router {
         .route(paths::PATH_ENROLL_KEYS, get(enroll::list_keys).post(enroll::create_key))
         .route(&format!("{}/{{id}}", paths::PATH_ENROLL_KEYS), axum::routing::delete(enroll::revoke_key))
         .route(paths::PATH_AGENT_KEYS, get(agents::list_keys).post(agents::create_key))
-        .route(&format!("{}/{{id}}", paths::PATH_AGENT_KEYS), axum::routing::delete(agents::revoke_key))
+        .route(
+            &format!("{}/{{id}}", paths::PATH_AGENT_KEYS),
+            axum::routing::delete(agents::revoke_key).put(agents::update_key),
+        )
         .route(paths::PATH_MCP_ME, get(agents::me))
         .route(paths::PATH_MCP_MACHINES, get(agents::machines))
         .route(&format!("{}/{{id}}/ticket", paths::PATH_MCP_MACHINES), post(agents::ticket))

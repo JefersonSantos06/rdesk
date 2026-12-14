@@ -1163,12 +1163,23 @@ pub struct AgentKey {
     pub name: String,
     /// The first characters of the secret, to recognize it.
     pub prefix: String,
-    /// The computers it may reach (each also needs AI agents on, there and on the server).
+    /// The computers chosen one by one (each also needs AI agents on, there and on the
+    /// server).
     pub machines: Vec<MachineRef>,
     pub created_at: i64,
     pub expires_at: i64,
     pub last_used: Option<i64>,
     pub revoked: bool,
+    /// Groups it covers: every computer shared with one counts, while the key's owner is a
+    /// member (older servers: none).
+    #[serde(default)]
+    pub groups: Vec<GroupRef>,
+    /// The computers it reaches through its groups now, besides [`AgentKey::machines`].
+    #[serde(default)]
+    pub via_groups: Vec<MachineRef>,
+    /// Its computers and groups can be changed ([`EditAgentKey`]); older servers: no.
+    #[serde(default)]
+    pub editable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1185,6 +1196,18 @@ pub struct NewAgentKey {
     pub machines: Vec<i64>,
     /// 1 to [`AGENT_KEY_MAX_DAYS`].
     pub expires_in_days: u32,
+    /// Groups the creator is a member of (older servers ignore them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<i64>,
+}
+
+/// `PUT` [`PATH_AGENT_KEYS`]`/{id}`: a key's computers and groups, all of them (its secret,
+/// name and expiry stay). Computers or groups it no longer covers end its sessions there.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EditAgentKey {
+    pub machines: Vec<i64>,
+    #[serde(default)]
+    pub groups: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

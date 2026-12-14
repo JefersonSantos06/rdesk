@@ -1,9 +1,11 @@
 //! Settings → AI agents: the agent keys (made, listed, revoked) with which `rdesk mcp` lets
 //! an AI agent act on chosen computers.
 //!
-//! A key names its computers and expires; it is shown once and the server keeps only its
-//! hash. Each computer must also allow agents, on the server (its access dialog) and on the
-//! computer itself (This computer → Security).
+//! A key names its computers and groups (every computer shared with the group counts, while
+//! one is a member) and expires; it is shown once and the server keeps only its hash. Its
+//! computers and groups can be changed later, keeping the same key. Each computer must also
+//! allow agents, on the server (its access dialog) and on the computer itself (This computer
+//! → Security).
 
 use std::collections::BTreeSet;
 use std::sync::mpsc::Receiver;
@@ -11,27 +13,44 @@ use std::sync::mpsc::Receiver;
 use egui::{CornerRadius, Margin, RichText, Stroke, Ui, Vec2};
 use rdesk_common::account::Session;
 use rdesk_common::{t, tf};
-use rdesk_proto::api::{AGENT_KEY_MAX_DAYS, AgentKey, CreatedAgentKey, Machine, NewAgentKey};
+use rdesk_proto::api::{AGENT_KEY_MAX_DAYS, AgentKey, CreatedAgentKey, EditAgentKey, Group, Machine, NewAgentKey};
 
 use super::account::{now, rows_card, spawn};
 use super::add_computer::copy_box;
 use crate::ui::{self, Tone, icons, size, space};
 
-/// The user's agent keys, and the computers they may reach (to choose from).
-type Load = Result<(Vec<AgentKey>, Vec<Machine>), String>;
+/// What the panel shows and offers to choose from.
+struct Loaded {
+    keys: Vec<AgentKey>,
+    /// The computers the user may reach.
+    machines: Vec<Machine>,
+    /// The groups the user is a member of.
+    groups: Vec<Group>,
+}
+
+type Load = Result<Loaded, String>;
 
 struct Form {
+    /// Changing this key's computers and groups (its name and expiry stay); `None`: a new key.
+    editing: Option<i64>,
     name: String,
     days: u32,
     machines: BTreeSet<i64>,
+    groups: BTreeSet<i64>,
     error: Option<String>,
+}
+
+/// What saving the form did: a new key (shown once), or a key changed.
+enum Saved {
+    Created(CreatedAgentKey),
+    Changed,
 }
 
 pub(super) struct AgentKeysPanel {
     keys: Option<Load>,
     job: Option<Receiver<Load>>,
     form: Option<Form>,
-    create_job: Option<Receiver<Result<CreatedAgentKey, String>>>,
+    create_job: Option<Receiver<Result<Saved, String>>>,
     /// The key just made: shown only now.
     created: Option<String>,
     confirm_revoke: Option<(i64, String)>,
@@ -45,7 +64,7 @@ fn load(ctx: &egui::Context, revoke: Option<i64>) -> Receiver<Load> {
         if let Some(id) = revoke {
             api.revoke_agent_key(id).await.map_err(|e| format!("{e:#}"))?;
         }
-        let (keys, machines) = tokio::join!(api.agent_keys(), api.machines());
+        let (keys, machines, groups) = tokio::join!(api.agent_keys(), api.machines(), api.groups());
         let keys = keys.map_err(|e| {
             let e = format!("{e:#}");
             if e.contains("404") || e.contains("Not Found") {
@@ -61,7 +80,11 @@ fn load(ctx: &egui::Context, revoke: Option<i64>) -> Receiver<Load> {
         let mut machines = machines.map_err(|e| format!("{e:#}"))?;
         machines.retain(|m| m.can_access);
         machines.sort_by_key(|m| m.name.to_lowercase());
-        Ok((keys, machines))
+        // Only the groups one is in count on a key (an admin sees the others too).
+        let mut groups = groups.unwrap_or_default();
+        groups.retain(|g| g.my_role.is_some());
+        groups.sort_by_key(|g| g.name.to_lowercase());
+        Ok(Loaded { keys, machines, groups })
     })
 }
 
@@ -107,8 +130,10 @@ impl AgentKeysPanel {
         {
             self.create_job = None;
             match r {
-                Ok(c) => {
-                    self.created = Some(c.key);
+                Ok(saved) => {
+                    if let Saved::Created(c) = saved {
+                        self.created = Some(c.key);
+                    }
                     self.form = None;
                     self.job = Some(load(ctx, None));
                 }
@@ -138,7 +163,14 @@ impl AgentKeysPanel {
                     && ui::secondary(ui, ui::with_icon(icons::PLUS, t!("New key…", "Nova chave…"))).clicked()
                 {
                     self.created = None;
-                    self.form = Some(Form { name: String::new(), days: 30, machines: BTreeSet::new(), error: None });
+                    self.form = Some(Form {
+                        editing: None,
+                        name: String::new(),
+                        days: 30,
+                        machines: BTreeSet::new(),
+                        groups: BTreeSet::new(),
+                        error: None,
+                    });
                 }
                 if self.job.is_some() {
                     ui.spinner();
@@ -146,25 +178,39 @@ impl AgentKeysPanel {
             },
         );
         ui.add_space(space::XS);
-        let machines = match &self.keys {
-            Some(Ok((_, m))) => m.clone(),
-            _ => Vec::new(),
+        let (machines, groups) = match &self.keys {
+            Some(Ok(l)) => (l.machines.clone(), l.groups.clone()),
+            _ => (Vec::new(), Vec::new()),
         };
         let busy = self.create_job.is_some();
         if let Some(f) = &mut self.form {
-            match form_ui(ui, f, &machines, busy) {
+            match form_ui(ui, f, &machines, &groups, busy) {
                 Some(true) => {
-                    let req = NewAgentKey {
-                        name: f.name.trim().to_string(),
-                        machines: f.machines.iter().copied().collect(),
-                        expires_in_days: f.days,
-                    };
+                    let machines: Vec<i64> = f.machines.iter().copied().collect();
+                    let groups: Vec<i64> = f.groups.iter().copied().collect();
+                    let (editing, name, days) = (f.editing, f.name.trim().to_string(), f.days);
                     f.error = None;
                     self.create_job = Some(spawn(&ctx, move || async move {
                         let s = Session::load()
                             .ok_or_else(|| t!("not signed in", "você não entrou em um servidor").to_string())?;
                         let api = s.api().map_err(|e| format!("{e:#}"))?;
-                        api.create_agent_key(&req).await.map_err(|e| format!("{e:#}"))
+                        match editing {
+                            Some(id) => api
+                                .update_agent_key(id, &EditAgentKey { machines, groups })
+                                .await
+                                .map(|_| Saved::Changed)
+                                .map_err(|e| format!("{e:#}")),
+                            None => api
+                                .create_agent_key_checked(&NewAgentKey {
+                                    name,
+                                    machines,
+                                    expires_in_days: days,
+                                    groups,
+                                })
+                                .await
+                                .map(Saved::Created)
+                                .map_err(|e| format!("{e:#}")),
+                        }
                     }));
                 }
                 Some(false) => self.form = None,
@@ -179,16 +225,32 @@ impl AgentKeysPanel {
                     self.job = Some(load(&ctx, None));
                 }
             }
-            Some(Ok((keys, _))) if keys.is_empty() => {
+            Some(Ok(l)) if l.keys.is_empty() => {
                 ui::caption(ui, t!("No keys yet.", "Nenhuma chave ainda."));
             }
-            Some(Ok((keys, _))) => {
-                let can_revoke = self.job.is_none();
-                rows_card(ui, keys, |ui, k| {
-                    if let Some(r) = key_row(ui, k, can_revoke) {
-                        self.confirm_revoke = Some(r);
-                    }
+            Some(Ok(l)) => {
+                let can_act = self.job.is_none() && self.form.is_none();
+                let mut edit = None;
+                rows_card(ui, &l.keys, |ui, k| match key_row(ui, k, can_act) {
+                    Some(RowAction::Revoke) => self.confirm_revoke = Some((k.id, k.name.clone())),
+                    Some(RowAction::Edit) => edit = Some(k.clone()),
+                    None => {}
                 });
+                if let Some(k) = edit {
+                    // What one can no longer give (access lost, group left) is not kept: the
+                    // server would refuse it.
+                    let reach: BTreeSet<i64> = l.machines.iter().map(|m| m.id).collect();
+                    let member: BTreeSet<i64> = l.groups.iter().map(|g| g.id).collect();
+                    self.created = None;
+                    self.form = Some(Form {
+                        editing: Some(k.id),
+                        name: k.name.clone(),
+                        days: 0,
+                        machines: k.machines.iter().map(|m| m.id).filter(|id| reach.contains(id)).collect(),
+                        groups: k.groups.iter().map(|g| g.id).filter(|id| member.contains(id)).collect(),
+                        error: None,
+                    });
+                }
             }
         }
         if let Some((id, name)) = self.confirm_revoke.clone() {
@@ -214,26 +276,50 @@ impl AgentKeysPanel {
     }
 }
 
-/// The new-key form. `Some(true)`: create; `Some(false)`: cancel.
-fn form_ui(ui: &mut Ui, f: &mut Form, machines: &[Machine], busy: bool) -> Option<bool> {
+/// Put `id` in or out of `set` as `on` says.
+fn toggle(set: &mut BTreeSet<i64>, id: i64, on: bool) {
+    if on {
+        set.insert(id);
+    } else {
+        set.remove(&id);
+    }
+}
+
+/// The new-key form, or a key's computers and groups. `Some(true)`: save; `Some(false)`:
+/// cancel.
+fn form_ui(ui: &mut Ui, f: &mut Form, machines: &[Machine], groups: &[Group], busy: bool) -> Option<bool> {
     let mut out = None;
     let p = ui::pal(ui);
     let label = |ui: &mut Ui, text: &str| {
         ui.label(RichText::new(text).size(size::SMALL).color(p.muted));
     };
     ui::card(ui, |ui| {
-        ui::section(ui, t!("New agent key", "Nova chave de agente"));
-        ui.add_space(space::XS);
-        label(ui, t!("Name (shown at the computer and in the logs)", "Nome (aparece no computador e nos registros)"));
-        ui.add(
-            egui::TextEdit::singleline(&mut f.name)
-                .hint_text(t!("e.g. Claude Code tests", "ex.: testes do Claude Code"))
-                .desired_width(ui.available_width().min(360.0))
-                .margin(Margin::symmetric(8, 6)),
-        );
-        ui.add_space(space::XS);
-        label(ui, t!("Valid for", "Válida por"));
-        ui.add(egui::DragValue::new(&mut f.days).range(1..=AGENT_KEY_MAX_DAYS).suffix(t!(" day(s)", " dia(s)")));
+        if f.editing.is_some() {
+            ui::section(ui, &tf!("Agent key {}", "Chave de agente {}", f.name));
+            ui::caption(
+                ui,
+                t!(
+                    "The key stays the same. Where it no longer reaches, its agents' sessions end.",
+                    "A chave continua a mesma. Onde ela deixar de alcançar, as sessões dos agentes terminam."
+                ),
+            );
+        } else {
+            ui::section(ui, t!("New agent key", "Nova chave de agente"));
+            ui.add_space(space::XS);
+            label(
+                ui,
+                t!("Name (shown at the computer and in the logs)", "Nome (aparece no computador e nos registros)"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut f.name)
+                    .hint_text(t!("e.g. Claude Code tests", "ex.: testes do Claude Code"))
+                    .desired_width(ui.available_width().min(360.0))
+                    .margin(Margin::symmetric(8, 6)),
+            );
+            ui.add_space(space::XS);
+            label(ui, t!("Valid for", "Válida por"));
+            ui.add(egui::DragValue::new(&mut f.days).range(1..=AGENT_KEY_MAX_DAYS).suffix(t!(" day(s)", " dia(s)")));
+        }
         ui.add_space(space::XS);
         label(ui, t!("Computers it may reach", "Computadores que ela pode acessar"));
         if machines.is_empty() {
@@ -245,11 +331,7 @@ fn form_ui(ui: &mut Ui, f: &mut Form, machines: &[Machine], busy: bool) -> Optio
                 ui,
                 |ui| {
                     if ui.checkbox(&mut on, "").changed() {
-                        if on {
-                            f.machines.insert(m.id);
-                        } else {
-                            f.machines.remove(&m.id);
-                        }
+                        toggle(&mut f.machines, m.id, on);
                     }
                     ui::truncate(ui, &m.name);
                 },
@@ -263,6 +345,31 @@ fn form_ui(ui: &mut Ui, f: &mut Form, machines: &[Machine], busy: bool) -> Optio
                     }
                 },
             );
+        }
+        if !groups.is_empty() {
+            ui.add_space(space::XS);
+            label(
+                ui,
+                t!(
+                    "Groups: every computer shared with the group, now or later, while you are a member",
+                    "Grupos: todo computador compartilhado com o grupo, agora ou depois, enquanto você for membro"
+                ),
+            );
+            for g in groups {
+                let mut on = f.groups.contains(&g.id);
+                ui::row(
+                    ui,
+                    |ui| {
+                        if ui.checkbox(&mut on, "").changed() {
+                            toggle(&mut f.groups, g.id, on);
+                        }
+                        ui::truncate(ui, &g.name);
+                    },
+                    |ui| {
+                        ui::badge(ui, &tf!("{} computer(s)", "{} computador(es)", g.machine_count), Tone::Neutral);
+                    },
+                );
+            }
         }
         ui::caption(
             ui,
@@ -279,10 +386,12 @@ fn form_ui(ui: &mut Ui, f: &mut Form, machines: &[Machine], busy: bool) -> Optio
         }
         ui.add_space(space::S);
         ui.horizontal_wrapped(|ui| {
-            let ok = !busy && !f.name.trim().is_empty() && !f.machines.is_empty();
+            let chosen = !f.machines.is_empty() || !f.groups.is_empty();
+            let ok = !busy && !f.name.trim().is_empty() && chosen;
+            let text = if f.editing.is_some() { t!("Save", "Salvar") } else { t!("Create key", "Criar chave") };
             let create = ui.add_enabled(
                 ok,
-                egui::Button::new(RichText::new(t!("Create key", "Criar chave")).color(p.on_accent).strong())
+                egui::Button::new(RichText::new(text).color(p.on_accent).strong())
                     .fill(p.accent)
                     .stroke(Stroke::NONE)
                     .min_size(Vec2::new(0.0, 32.0)),
@@ -301,10 +410,29 @@ fn form_ui(ui: &mut Ui, f: &mut Form, machines: &[Machine], busy: bool) -> Optio
     out
 }
 
-/// One key: name, computers, expiry and use, and Revoke.
-fn key_row(ui: &mut Ui, k: &AgentKey, can_revoke: bool) -> Option<(i64, String)> {
+enum RowAction {
+    Edit,
+    Revoke,
+}
+
+/// What a key reaches, in a few words: its computers, its groups and how many computers they
+/// bring now.
+fn reach_text(k: &AgentKey) -> String {
+    let mut parts: Vec<String> = k.machines.iter().map(|m| m.name.clone()).collect();
+    for g in &k.groups {
+        parts.push(tf!("group {}", "grupo {}", g.name));
+    }
+    let mut out = parts.join(", ");
+    if !k.groups.is_empty() {
+        out.push_str(&tf!(" (+{} through groups)", " (+{} pelos grupos)", k.via_groups.len()));
+    }
+    out
+}
+
+/// One key: name, what it reaches, expiry and use, Edit and Revoke.
+fn key_row(ui: &mut Ui, k: &AgentKey, can_act: bool) -> Option<RowAction> {
     let p = ui::pal(ui);
-    let mut revoke = None;
+    let mut action = None;
     let live = !k.revoked && k.expires_at > now();
     ui::row(
         ui,
@@ -313,14 +441,13 @@ fn key_row(ui: &mut Ui, k: &AgentKey, can_revoke: bool) -> Option<(i64, String)>
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui::truncate(ui, RichText::new(&k.name).strong());
-                let names: Vec<&str> = k.machines.iter().map(|m| m.name.as_str()).collect();
                 let used = match k.last_used {
                     Some(_) => t!("used", "usada"),
                     None => t!("never used", "nunca usada"),
                 };
                 ui::truncate(
                     ui,
-                    RichText::new(format!("{}… · {} · {used}", k.prefix, names.join(", ")))
+                    RichText::new(format!("{}… · {} · {used}", k.prefix, reach_text(k)))
                         .size(size::SMALL)
                         .color(p.muted),
                 );
@@ -329,10 +456,19 @@ fn key_row(ui: &mut Ui, k: &AgentKey, can_revoke: bool) -> Option<(i64, String)>
         |ui| {
             if live
                 && ui
-                    .add_enabled(can_revoke, egui::Button::new(t!("Revoke", "Revogar")).min_size(Vec2::new(0.0, 32.0)))
+                    .add_enabled(can_act, egui::Button::new(t!("Revoke", "Revogar")).min_size(Vec2::new(0.0, 32.0)))
                     .clicked()
             {
-                revoke = Some((k.id, k.name.clone()));
+                action = Some(RowAction::Revoke);
+            }
+            // Older servers cannot change a key's computers.
+            if live
+                && k.editable
+                && ui
+                    .add_enabled(can_act, egui::Button::new(t!("Edit…", "Editar…")).min_size(Vec2::new(0.0, 32.0)))
+                    .clicked()
+            {
+                action = Some(RowAction::Edit);
             }
             if k.revoked {
                 ui::badge(ui, t!("revoked", "revogada"), Tone::Neutral);
@@ -347,7 +483,7 @@ fn key_row(ui: &mut Ui, k: &AgentKey, can_revoke: bool) -> Option<(i64, String)>
             }
         },
     );
-    revoke
+    action
 }
 
 /// The key just made, with how to give it to an agent: shown only now.

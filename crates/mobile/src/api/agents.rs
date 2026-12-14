@@ -3,15 +3,17 @@
 //! recent sessions, with agents' sessions marked as theirs.
 //!
 //! As on the desktop (Settings → AI agents, Manage access): a key names its computers and
-//! expires, is shown once and the server keeps only its hash; each computer must also allow
-//! agents, on the server (here) and on the computer itself.
+//! groups (every computer shared with the group counts, while one is a member) and expires,
+//! is shown once and the server keeps only its hash, and its computers and groups can be
+//! changed later; each computer must also allow agents, on the server (here) and on the
+//! computer itself.
 
 use anyhow::{Result, anyhow, bail};
 use flutter_rust_bridge::frb;
 use rdesk_common::account::{Api, Session};
 use rdesk_common::i18n::{perms_list, profile_name};
 use rdesk_common::{t, tf};
-use rdesk_proto::api::{AGENT_KEY_MAX_DAYS, HistoryEntry, NewAgentKey, PROFILE_TERMINAL, UpdateMachine};
+use rdesk_proto::api::{AGENT_KEY_MAX_DAYS, EditAgentKey, HistoryEntry, NewAgentKey, PROFILE_TERMINAL, UpdateMachine};
 
 use crate::runtime::run;
 
@@ -46,8 +48,18 @@ pub struct AgentKeyInfo {
     pub name: String,
     /// The first characters of the secret, to recognize it.
     pub prefix: String,
-    /// The names of the computers it may reach.
+    /// The names of the computers chosen one by one.
     pub computers: Vec<String>,
+    /// The ids of those computers (to edit the key).
+    pub computer_ids: Vec<i64>,
+    /// The names of the groups it covers.
+    pub groups: Vec<String>,
+    /// The ids of those groups (to edit the key).
+    pub group_ids: Vec<i64>,
+    /// How many computers its groups bring now, besides [`AgentKeyInfo::computers`].
+    pub via_groups: u32,
+    /// Its computers and groups can be changed (older servers: no).
+    pub editable: bool,
     pub created_at: i64,
     pub expires_at: i64,
     pub last_used: Option<i64>,
@@ -68,18 +80,28 @@ pub struct AgentKeyComputer {
     pub agents: String,
 }
 
+/// A group a key may cover: one this account is a member of.
+#[derive(Debug, Clone)]
+pub struct AgentKeyGroup {
+    pub group_id: i64,
+    pub name: String,
+    /// How many computers are shared with it (for this account).
+    pub computers: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentKeys {
     pub keys: Vec<AgentKeyInfo>,
     pub computers: Vec<AgentKeyComputer>,
+    pub groups: Vec<AgentKeyGroup>,
 }
 
-/// The account's agent keys, and the computers a new one may name.
+/// The account's agent keys, and the computers and groups a key may name.
 pub async fn agent_keys() -> Result<AgentKeys> {
     let api = api()?;
-    let (keys, machines) = run(async move {
-        let (keys, machines) = tokio::join!(api.agent_keys(), api.machines());
-        Ok((keys.map_err(too_old)?, machines?))
+    let (keys, machines, groups) = run(async move {
+        let (keys, machines, groups) = tokio::join!(api.agent_keys(), api.machines(), api.groups());
+        Ok((keys.map_err(too_old)?, machines?, groups.unwrap_or_default()))
     })
     .await?;
     let now = now();
@@ -91,7 +113,12 @@ pub async fn agent_keys() -> Result<AgentKeys> {
                 id: k.id,
                 name: k.name,
                 prefix: k.prefix,
+                computer_ids: k.machines.iter().map(|m| m.id).collect(),
                 computers: k.machines.into_iter().map(|m| m.name).collect(),
+                group_ids: k.groups.iter().map(|g| g.id).collect(),
+                groups: k.groups.into_iter().map(|g| g.name).collect(),
+                via_groups: k.via_groups.len() as u32,
+                editable: k.editable,
                 created_at: k.created_at,
                 expires_at: k.expires_at,
                 last_used: k.last_used,
@@ -118,7 +145,14 @@ pub async fn agent_keys() -> Result<AgentKeys> {
         })
         .collect();
     computers.sort_by_key(|c| c.name.to_lowercase());
-    Ok(AgentKeys { keys, computers })
+    // Only the groups one is in count on a key (an admin sees the others too).
+    let mut groups: Vec<AgentKeyGroup> = groups
+        .into_iter()
+        .filter(|g| g.my_role.is_some())
+        .map(|g| AgentKeyGroup { group_id: g.id, name: g.name, computers: g.machine_count })
+        .collect();
+    groups.sort_by_key(|g| g.name.to_lowercase());
+    Ok(AgentKeys { keys, computers, groups })
 }
 
 /// The longest a key may last, in days.
@@ -127,19 +161,39 @@ pub fn agent_key_max_days() -> u32 {
     AGENT_KEY_MAX_DAYS
 }
 
-/// Make a key for `machine_ids` lasting `days`. Returns its text, shown only now.
-pub async fn create_agent_key(name: String, machine_ids: Vec<i64>, days: u32) -> Result<String> {
+fn need_some(machine_ids: &[i64], group_ids: &[i64]) -> Result<()> {
+    if machine_ids.is_empty() && group_ids.is_empty() {
+        bail!(t!("Choose at least one computer or group.", "Escolha pelo menos um computador ou grupo."));
+    }
+    Ok(())
+}
+
+/// Make a key for `machine_ids` and `group_ids` lasting `days`. Returns its text, shown only
+/// now.
+pub async fn create_agent_key(name: String, machine_ids: Vec<i64>, group_ids: Vec<i64>, days: u32) -> Result<String> {
     let name = name.trim().to_string();
     if name.is_empty() {
         bail!(t!("Give the key a name.", "Dê um nome à chave."));
     }
-    if machine_ids.is_empty() {
-        bail!(t!("Choose at least one computer.", "Escolha pelo menos um computador."));
-    }
-    let req = NewAgentKey { name, machines: machine_ids, expires_in_days: days.clamp(1, AGENT_KEY_MAX_DAYS) };
+    need_some(&machine_ids, &group_ids)?;
+    let req = NewAgentKey {
+        name,
+        machines: machine_ids,
+        expires_in_days: days.clamp(1, AGENT_KEY_MAX_DAYS),
+        groups: group_ids,
+    };
     let api = api()?;
-    let created = run(async move { api.create_agent_key(&req).await.map_err(too_old) }).await?;
+    let created = run(async move { api.create_agent_key_checked(&req).await.map_err(too_old) }).await?;
     Ok(created.key)
+}
+
+/// Change key `id`'s computers and groups (the key itself stays the same). Where it no
+/// longer reaches, its agents' sessions end.
+pub async fn update_agent_key(id: i64, machine_ids: Vec<i64>, group_ids: Vec<i64>) -> Result<()> {
+    need_some(&machine_ids, &group_ids)?;
+    let req = EditAgentKey { machines: machine_ids, groups: group_ids };
+    let api = api()?;
+    run(async move { api.update_agent_key(id, &req).await.map(|_| ()) }).await
 }
 
 /// How to give a key to Claude Code (rdesk installed on the computer the agent runs on).

@@ -784,6 +784,25 @@ impl Api {
         Self::check(r).await.map(|_| ())
     }
 
+    /// Make an agent key with groups: a server from before groups on keys would drop them, so
+    /// the key it made is revoked at once and this fails.
+    pub async fn create_agent_key_checked(&self, req: &api::NewAgentKey) -> Result<api::CreatedAgentKey> {
+        let created = self.create_agent_key(req).await?;
+        if !req.groups.is_empty() && !created.info.editable {
+            let _ = self.revoke_agent_key(created.info.id).await;
+            bail!(crate::t!(
+                "This server does not know groups on agent keys yet: it must be updated first.",
+                "Este servidor ainda não conhece grupos em chaves de agente: ele precisa ser atualizado antes."
+            ));
+        }
+        Ok(created)
+    }
+
+    /// Change a key's computers and groups (servers that list it as `editable`).
+    pub async fn update_agent_key(&self, id: i64, req: &api::EditAgentKey) -> Result<api::AgentKey> {
+        self.send(reqwest::Method::PUT, &format!("{}/{id}", api::PATH_AGENT_KEYS), req).await
+    }
+
     /// With an agent key as the token ([`Api::new`]): whose key it is.
     pub async fn agent_who(&self) -> Result<api::AgentWho> {
         self.get(api::PATH_MCP_ME).await

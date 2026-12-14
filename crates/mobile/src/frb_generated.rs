@@ -40,7 +40,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 410595214;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -2101335128;
 
 // Section: executor
 
@@ -1673,13 +1673,15 @@ fn wire__crate__api__agents__create_agent_key_impl(
             let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_name = <String>::sse_decode(&mut deserializer);
             let api_machine_ids = <Vec<i64>>::sse_decode(&mut deserializer);
+            let api_group_ids = <Vec<i64>>::sse_decode(&mut deserializer);
             let api_days = <u32>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
                     (move || async move {
                         let output_ok =
-                            crate::api::agents::create_agent_key(api_name, api_machine_ids, api_days).await?;
+                            crate::api::agents::create_agent_key(api_name, api_machine_ids, api_group_ids, api_days)
+                                .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -2580,6 +2582,40 @@ fn wire__crate__api__host__unregister_this_phone_impl(
         },
     )
 }
+fn wire__crate__api__agents__update_agent_key_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "update_agent_key",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_)
+            };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_id = <i64>::sse_decode(&mut deserializer);
+            let api_machine_ids = <Vec<i64>>::sse_decode(&mut deserializer);
+            let api_group_ids = <Vec<i64>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::agents::update_agent_key(api_id, api_machine_ids, api_group_ids).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__app__use_account_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2801,6 +2837,16 @@ impl SseDecode for crate::api::agents::AgentKeyComputer {
     }
 }
 
+impl SseDecode for crate::api::agents::AgentKeyGroup {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_groupId = <i64>::sse_decode(deserializer);
+        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_computers = <u32>::sse_decode(deserializer);
+        return crate::api::agents::AgentKeyGroup { group_id: var_groupId, name: var_name, computers: var_computers };
+    }
+}
+
 impl SseDecode for crate::api::agents::AgentKeyInfo {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2808,6 +2854,11 @@ impl SseDecode for crate::api::agents::AgentKeyInfo {
         let mut var_name = <String>::sse_decode(deserializer);
         let mut var_prefix = <String>::sse_decode(deserializer);
         let mut var_computers = <Vec<String>>::sse_decode(deserializer);
+        let mut var_computerIds = <Vec<i64>>::sse_decode(deserializer);
+        let mut var_groups = <Vec<String>>::sse_decode(deserializer);
+        let mut var_groupIds = <Vec<i64>>::sse_decode(deserializer);
+        let mut var_viaGroups = <u32>::sse_decode(deserializer);
+        let mut var_editable = <bool>::sse_decode(deserializer);
         let mut var_createdAt = <i64>::sse_decode(deserializer);
         let mut var_expiresAt = <i64>::sse_decode(deserializer);
         let mut var_lastUsed = <Option<i64>>::sse_decode(deserializer);
@@ -2819,6 +2870,11 @@ impl SseDecode for crate::api::agents::AgentKeyInfo {
             name: var_name,
             prefix: var_prefix,
             computers: var_computers,
+            computer_ids: var_computerIds,
+            groups: var_groups,
+            group_ids: var_groupIds,
+            via_groups: var_viaGroups,
+            editable: var_editable,
             created_at: var_createdAt,
             expires_at: var_expiresAt,
             last_used: var_lastUsed,
@@ -2834,7 +2890,8 @@ impl SseDecode for crate::api::agents::AgentKeys {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_keys = <Vec<crate::api::agents::AgentKeyInfo>>::sse_decode(deserializer);
         let mut var_computers = <Vec<crate::api::agents::AgentKeyComputer>>::sse_decode(deserializer);
-        return crate::api::agents::AgentKeys { keys: var_keys, computers: var_computers };
+        let mut var_groups = <Vec<crate::api::agents::AgentKeyGroup>>::sse_decode(deserializer);
+        return crate::api::agents::AgentKeys { keys: var_keys, computers: var_computers, groups: var_groups };
     }
 }
 
@@ -3068,6 +3125,18 @@ impl SseDecode for Vec<crate::api::agents::AgentKeyComputer> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::api::agents::AgentKeyComputer>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::agents::AgentKeyGroup> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::agents::AgentKeyGroup>::sse_decode(deserializer));
         }
         return ans_;
     }
@@ -3530,8 +3599,9 @@ fn pde_ffi_dispatcher_primary_impl(
         73 => wire__crate__api__host__start_host_impl(port, ptr, rust_vec_len, data_len),
         74 => wire__crate__api__host__stop_host_impl(port, ptr, rust_vec_len, data_len),
         75 => wire__crate__api__host__unregister_this_phone_impl(port, ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__app__use_account_impl(port, ptr, rust_vec_len, data_len),
-        77 => wire__crate__api__host__watch_host_impl(port, ptr, rust_vec_len, data_len),
+        76 => wire__crate__api__agents__update_agent_key_impl(port, ptr, rust_vec_len, data_len),
+        77 => wire__crate__api__app__use_account_impl(port, ptr, rust_vec_len, data_len),
+        78 => wire__crate__api__host__watch_host_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3671,6 +3741,23 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::agents::AgentKeyComputer> for
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::agents::AgentKeyGroup {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.group_id.into_into_dart().into_dart(),
+            self.name.into_into_dart().into_dart(),
+            self.computers.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::agents::AgentKeyGroup {}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::agents::AgentKeyGroup> for crate::api::agents::AgentKeyGroup {
+    fn into_into_dart(self) -> crate::api::agents::AgentKeyGroup {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::agents::AgentKeyInfo {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -3678,6 +3765,11 @@ impl flutter_rust_bridge::IntoDart for crate::api::agents::AgentKeyInfo {
             self.name.into_into_dart().into_dart(),
             self.prefix.into_into_dart().into_dart(),
             self.computers.into_into_dart().into_dart(),
+            self.computer_ids.into_into_dart().into_dart(),
+            self.groups.into_into_dart().into_dart(),
+            self.group_ids.into_into_dart().into_dart(),
+            self.via_groups.into_into_dart().into_dart(),
+            self.editable.into_into_dart().into_dart(),
             self.created_at.into_into_dart().into_dart(),
             self.expires_at.into_into_dart().into_dart(),
             self.last_used.into_into_dart().into_dart(),
@@ -3697,7 +3789,12 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::agents::AgentKeyInfo> for cra
 // Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::agents::AgentKeys {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
-        [self.keys.into_into_dart().into_dart(), self.computers.into_into_dart().into_dart()].into_dart()
+        [
+            self.keys.into_into_dart().into_dart(),
+            self.computers.into_into_dart().into_dart(),
+            self.groups.into_into_dart().into_dart(),
+        ]
+        .into_dart()
     }
 }
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::agents::AgentKeys {}
@@ -4165,6 +4262,15 @@ impl SseEncode for crate::api::agents::AgentKeyComputer {
     }
 }
 
+impl SseEncode for crate::api::agents::AgentKeyGroup {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i64>::sse_encode(self.group_id, serializer);
+        <String>::sse_encode(self.name, serializer);
+        <u32>::sse_encode(self.computers, serializer);
+    }
+}
+
 impl SseEncode for crate::api::agents::AgentKeyInfo {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -4172,6 +4278,11 @@ impl SseEncode for crate::api::agents::AgentKeyInfo {
         <String>::sse_encode(self.name, serializer);
         <String>::sse_encode(self.prefix, serializer);
         <Vec<String>>::sse_encode(self.computers, serializer);
+        <Vec<i64>>::sse_encode(self.computer_ids, serializer);
+        <Vec<String>>::sse_encode(self.groups, serializer);
+        <Vec<i64>>::sse_encode(self.group_ids, serializer);
+        <u32>::sse_encode(self.via_groups, serializer);
+        <bool>::sse_encode(self.editable, serializer);
         <i64>::sse_encode(self.created_at, serializer);
         <i64>::sse_encode(self.expires_at, serializer);
         <Option<i64>>::sse_encode(self.last_used, serializer);
@@ -4186,6 +4297,7 @@ impl SseEncode for crate::api::agents::AgentKeys {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <Vec<crate::api::agents::AgentKeyInfo>>::sse_encode(self.keys, serializer);
         <Vec<crate::api::agents::AgentKeyComputer>>::sse_encode(self.computers, serializer);
+        <Vec<crate::api::agents::AgentKeyGroup>>::sse_encode(self.groups, serializer);
     }
 }
 
@@ -4380,6 +4492,16 @@ impl SseEncode for Vec<crate::api::agents::AgentKeyComputer> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::agents::AgentKeyComputer>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::agents::AgentKeyGroup> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::agents::AgentKeyGroup>::sse_encode(item, serializer);
         }
     }
 }

@@ -628,12 +628,18 @@ impl Db {
         Ok(!self.access_of(user_id, m)?.is_none())
     }
 
-    /// Who may access the given machines (all of them when `None`).
+    /// Who may access the given machines (all of them when `None`), and the agent keys that
+    /// cover them, as the users `-key id` ([`crate::agents::COVERED`]): a key that stops
+    /// covering a machine is revoked there like a user who lost access.
     pub fn snapshot(&self, machines: Option<&[i64]>) -> Result<Snapshot> {
         let mut out = HashMap::new();
         for m in self.machines()? {
             if machines.is_none_or(|ids| ids.contains(&m.id)) {
-                out.insert(m.id, self.access_map(&m)?);
+                let mut who = self.access_map(&m)?;
+                for k in self.agent_keys_covering(m.id)? {
+                    who.insert(-k, crate::agents::COVERED);
+                }
+                out.insert(m.id, who);
             }
         }
         Ok(out)
