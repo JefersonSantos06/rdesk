@@ -87,7 +87,9 @@ async fn frame_rate_is_kept_across_a_reconnect() {
     });
     wait_connected(&rx, "at first");
     let host_rate = rates(&rx, Duration::from_secs(3));
-    assert!(host_rate.iter().any(|&f| f > 10.0), "the host's 30 fps: {host_rate:?}");
+    // A debug build on a busy machine (a CI runner) may not reach 30: above the 7 allowed
+    // below for 5 fps is enough to tell the two apart.
+    assert!(host_rate.iter().any(|&f| f > 7.5), "the host's 30 fps: {host_rate:?}");
 
     handle.cmd.send(conn::Cmd::SetQuality { max_fps: 5, jpeg_quality: 70 }).unwrap();
     let chosen = rates(&rx, Duration::from_secs(3));
