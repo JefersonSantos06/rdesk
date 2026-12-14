@@ -243,7 +243,11 @@ impl App {
                 #[cfg(feature = "host")]
                 if let Some(fp) = self.host.fingerprint_text() {
                     // The window may be hidden: go straight to the system clipboard.
-                    match arboard::Clipboard::new().and_then(|mut c| c.set_text(fp)) {
+                    let copied = {
+                        let _g = rdesk_common::clipboard::in_use();
+                        arboard::Clipboard::new().and_then(|mut c| c.set_text(fp))
+                    };
+                    match copied {
                         Ok(()) => {}
                         Err(e) => tracing::warn!("clipboard: {e}"),
                     }

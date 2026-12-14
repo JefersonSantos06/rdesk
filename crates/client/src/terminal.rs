@@ -331,7 +331,11 @@ impl TermView {
 
     /// Paste what the system clipboard holds (the right-click menu, Ctrl+Shift+V).
     fn paste_clipboard(&mut self) {
-        match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+        let held = {
+            let _g = rdesk_common::clipboard::in_use();
+            arboard::Clipboard::new().and_then(|mut c| c.get_text())
+        };
+        match held {
             Ok(text) if !text.is_empty() => {
                 let bytes = self.paste_bytes(&text);
                 self.input(bytes);

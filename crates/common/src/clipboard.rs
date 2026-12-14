@@ -12,7 +12,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::time::Duration;
 
@@ -70,6 +70,17 @@ pub fn png_decode(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     Ok((w, h, rgba))
 }
 
+static IN_USE: Mutex<()> = Mutex::new(());
+
+/// Hold this around every use of the system clipboard in this program (`arboard`), one at a
+/// time. On Windows `arboard` opens the clipboard for each operation, and two threads of one
+/// program can have it open together: one then reads the memory the other frees as it puts
+/// something new there, and the heap is corrupted. Two sessions to one host do that, and so
+/// does a host and a client in one program (the tests).
+pub fn in_use() -> MutexGuard<'static, ()> {
+    IN_USE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 static PHONE_SET: OnceLock<fn(String)> = OnceLock::new();
 
 /// A phone app as a host: `set` puts text from the other side on the phone's clipboard.
@@ -117,7 +128,11 @@ impl ClipboardSync {
             .name("rdesk-clipboard".into())
             .spawn(move || {
                 // Keep one instance alive: on X11 dropping it loses clipboard ownership.
-                let mut clip = match arboard::Clipboard::new() {
+                let made = {
+                    let _g = in_use();
+                    arboard::Clipboard::new()
+                };
+                let mut clip = match made {
                     Ok(c) => {
                         let _ = ready_tx.send(true);
                         c
@@ -128,7 +143,12 @@ impl ClipboardSync {
                         return;
                     }
                 };
-                let mut last = clip.get_text().ok().map(|t| blake3::hash(t.as_bytes()));
+                let mut last = {
+                    let _g = in_use();
+                    clip.get_text()
+                }
+                .ok()
+                .map(|t| blake3::hash(t.as_bytes()));
                 // The image on the clipboard when images were turned on is not sent.
                 let mut last_image: Option<blake3::Hash> = None;
                 let mut images_were_on = false;
@@ -137,7 +157,10 @@ impl ClipboardSync {
                     match set_rx.recv_timeout(Duration::from_millis(500)) {
                         Ok(Incoming::Text(text)) => {
                             last = Some(blake3::hash(text.as_bytes()));
-                            if let Err(e) = clip.set_text(text) {
+                            if let Err(e) = {
+                                let _g = in_use();
+                                clip.set_text(text)
+                            } {
                                 tracing::debug!("setting clipboard failed: {e}");
                             }
                         }
@@ -146,7 +169,10 @@ impl ClipboardSync {
                                 last_image = Some(blake3::hash(&rgba));
                                 let img =
                                     arboard::ImageData { width: w as usize, height: h as usize, bytes: rgba.into() };
-                                if let Err(e) = clip.set_image(img) {
+                                if let Err(e) = {
+                                    let _g = in_use();
+                                    clip.set_image(img)
+                                } {
                                     tracing::debug!("setting clipboard image failed: {e}");
                                 }
                                 // The text on the clipboard is gone now; whatever comes next is new.
@@ -156,7 +182,10 @@ impl ClipboardSync {
                         },
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             tick += 1;
-                            if let Ok(text) = clip.get_text() {
+                            if let Ok(text) = {
+                                let _g = in_use();
+                                clip.get_text()
+                            } {
                                 let h = blake3::hash(text.as_bytes());
                                 if Some(h) != last {
                                     last = Some(h);
@@ -168,7 +197,10 @@ impl ClipboardSync {
                             } else if let Some(tx) = &on_image
                                 && images_on.load(Ordering::Acquire)
                                 && tick.is_multiple_of(2)
-                                && let Ok(img) = clip.get_image()
+                                && let Ok(img) = {
+                                    let _g = in_use();
+                                    clip.get_image()
+                                }
                             {
                                 let h = blake3::hash(&img.bytes);
                                 let first = !std::mem::replace(&mut images_were_on, true);
