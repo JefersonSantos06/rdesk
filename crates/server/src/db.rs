@@ -209,6 +209,32 @@ const SCHEMA: &[&str] = &[
     ALTER TABLE users ADD COLUMN can_connect INTEGER NOT NULL DEFAULT 1;
     ALTER TABLE machines ADD COLUMN opens_sessions INTEGER NOT NULL DEFAULT 1;
     "#,
+    // v10: AI agents (MCP). Per computer, the access profile agents get there (0: off, the
+    // default) and what the host itself lets them do (NULL: it refuses them; `agents_rev`
+    // 0: an older host). Agent keys: a user's, for chosen computers, until they expire or
+    // are revoked (only the secret's hash is kept). Their revocations use `-key id` as the
+    // user id.
+    r#"
+    ALTER TABLE machines ADD COLUMN agent_profile INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE machines ADD COLUMN agent_cap TEXT;
+    ALTER TABLE machines ADD COLUMN agents_rev INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE agent_keys (
+        id INTEGER PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        key_hash BLOB NOT NULL UNIQUE,
+        prefix TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        last_used INTEGER,
+        revoked INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE agent_key_machines (
+        key_id INTEGER NOT NULL REFERENCES agent_keys(id) ON DELETE CASCADE,
+        machine_id INTEGER NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+        PRIMARY KEY (key_id, machine_id)
+    );
+    "#,
 ];
 
 pub fn now() -> i64 {

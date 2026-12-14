@@ -90,6 +90,9 @@ Em *Este computador → Segurança*:
 - **Encerrar sessões paradas**: sem nada vindo da sessão (teclas, mouse, arquivos, terminal,
   túneis) por 5 min a 2 h, ela é encerrada, com um aviso um minuto antes. Quem acessa não
   reconecta sozinho, e com o bloqueio ligado o computador é bloqueado.
+- **Permitir agentes de IA (MCP)**: desligado por padrão. Ligado, agentes de IA com uma
+  chave de agente podem abrir sessões aqui, até o teto escolhido logo abaixo, quando o
+  servidor também os permite neste computador. Veja [Agentes de IA](13-agentes-de-ia.md).
 
 ## Se um computador for roubado ou comprometido
 

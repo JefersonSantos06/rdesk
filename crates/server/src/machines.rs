@@ -75,6 +75,9 @@ pub fn view(st: &Shared, m: &MachineRow, viewer: Option<i64>) -> Result<Machine,
         narrowed,
         everyone_profile: m.everyone_profile,
         opens_sessions: m.opens_sessions,
+        agent_profile: m.agent_profile,
+        agent_cap: m.agent_cap,
+        agents_known: m.agents_rev >= rdesk_proto::api::AGENTS_REV,
     })
 }
 
@@ -334,6 +337,18 @@ pub async fn update(
                 at_the_computer(by_presence)
             ),
         );
+    }
+    if let Some(p) = req.agent_profile
+        && p != m.agent_profile
+    {
+        st.db.set_agent_profile(id, p).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        // Agents' sessions there end; they come back with what the new profile allows.
+        st.wake(&[id]);
+        let what = match st.db.profile(p)? {
+            Some(profile) if p != 0 => format!("AI agents with \"{}\"", profile.name),
+            _ => "AI agents off".into(),
+        };
+        st.db.audit(Some(s.user.id), "machine-agents", &format!("{} → {what}{}", m.name, at_the_computer(by_presence)));
     }
     if let Some(v) = req.visibility {
         let before = st.db.snapshot(Some(&[id]))?;

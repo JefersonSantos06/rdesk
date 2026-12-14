@@ -326,6 +326,17 @@ pub struct Machine {
     /// who manages it; its own settings can also turn it off. Older servers: allowed.
     #[serde(default = "yes")]
     pub opens_sessions: bool,
+    /// AI agents (MCP) may reach it with this access profile, through the agent keys of
+    /// people who may reach it themselves; 0: off, the default. Set by who manages it.
+    #[serde(default)]
+    pub agent_profile: i64,
+    /// What the computer itself lets AI agents do, at most (its own setting); `None`: it
+    /// refuses them, or its rdesk does not know them ([`Machine::agents_known`]).
+    #[serde(default)]
+    pub agent_cap: Option<crate::Perms>,
+    /// Its rdesk knows AI agents (older ones refuse them).
+    #[serde(default)]
+    pub agents_known: bool,
 }
 
 fn default_profile() -> i64 {
@@ -544,6 +555,9 @@ pub struct UpdateMachine {
     /// See [`Machine::opens_sessions`]. Older servers ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opens_sessions: Option<bool>,
+    /// See [`Machine::agent_profile`] (0: AI agents off). Older servers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_profile: Option<i64>,
 }
 
 /// `GET`/`PUT /api/machines/{id}/shares`.
@@ -842,10 +856,18 @@ pub struct AgentSync {
     /// coarse access, so the server narrows what it grants there.
     #[serde(default)]
     pub perms_rev: u16,
+    /// The host knows AI agents ([`AGENTS_REV`]); 0: an older one, which refuses them.
+    #[serde(default)]
+    pub agents_rev: u16,
+    /// What this computer's own setting lets AI agents do, at most (`None`: it refuses them).
+    #[serde(default)]
+    pub agent_cap: Option<crate::Perms>,
 }
 
 /// What [`AgentSync::perms_rev`] hosts of this version report.
 pub const PERMS_REV: u16 = 1;
+/// What [`AgentSync::agents_rev`] hosts of this version report.
+pub const AGENTS_REV: u16 = 1;
 
 /// Wake a computer on this one's network: send Wake-on-LAN packets for `macs`, also to the
 /// broadcast address of the networks of `addrs` (the sleeping computer's last addresses).
@@ -1091,4 +1113,121 @@ pub struct ReleaseTo {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SetRing {
     pub ring: Ring,
+}
+
+// ---- AI agents (MCP) ----------------------------------------------------------------
+
+/// `GET` (a user's own agent keys), `POST` ([`NewAgentKey`], answered with
+/// [`CreatedAgentKey`]); `DELETE …/{id}` revokes one.
+pub const PATH_AGENT_KEYS: &str = "/api/agent-keys";
+/// With an agent key as the bearer token: who it is ([`AgentWho`]).
+pub const PATH_MCP_ME: &str = "/api/mcp/me";
+/// With an agent key: the computers it may reach ([`AgentComputer`]); `POST …/{id}/ticket`
+/// ([`TicketRequest`]) for a session there.
+pub const PATH_MCP_MACHINES: &str = "/api/mcp/machines";
+/// With an agent key: `POST` one action of the agent for the server's audit log
+/// ([`AgentLog`]).
+pub const PATH_MCP_LOG: &str = "/api/mcp/log";
+/// Agent keys start with this; then the server's address (hex), a dot, the secret.
+pub const AGENT_KEY_PREFIX: &str = "rdagent_";
+/// An agent key lasts at most this many days.
+pub const AGENT_KEY_MAX_DAYS: u32 = 365;
+/// An agent's ticket lasts at most this long (it asks for a new one after that).
+pub const AGENT_TICKET_SECS: i64 = 3600;
+
+/// A key's text: [`AGENT_KEY_PREFIX`], the server's address, the secret.
+pub fn agent_key_text(server: &str, secret: &str) -> String {
+    let hex: String = server.trim_end_matches('/').bytes().map(|b| format!("{b:02x}")).collect();
+    format!("{AGENT_KEY_PREFIX}{hex}.{secret}")
+}
+
+/// The server's address and the secret in a key's text (`None`: not an agent key).
+pub fn parse_agent_key(key: &str) -> Option<(String, String)> {
+    let rest = key.trim().strip_prefix(AGENT_KEY_PREFIX)?;
+    let (hex, secret) = rest.split_once('.')?;
+    if hex.len() % 2 != 0 || secret.is_empty() {
+        return None;
+    }
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    let server = String::from_utf8(bytes).ok().filter(|s| !s.is_empty())?;
+    Some((server, secret.to_string()))
+}
+
+/// An agent key as its owner sees it (the secret is never shown again).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentKey {
+    pub id: i64,
+    pub name: String,
+    /// The first characters of the secret, to recognize it.
+    pub prefix: String,
+    /// The computers it may reach (each also needs AI agents on, there and on the server).
+    pub machines: Vec<MachineRef>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub last_used: Option<i64>,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineRef {
+    pub id: i64,
+    pub name: String,
+}
+
+/// `POST` [`PATH_AGENT_KEYS`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewAgentKey {
+    pub name: String,
+    /// Computers the creator may reach.
+    pub machines: Vec<i64>,
+    /// 1 to [`AGENT_KEY_MAX_DAYS`].
+    pub expires_in_days: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreatedAgentKey {
+    /// Shown only now: the server keeps just its hash.
+    pub key: String,
+    pub info: AgentKey,
+}
+
+/// [`PATH_MCP_ME`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentWho {
+    pub key_id: i64,
+    pub key_name: String,
+    pub user: UserRef,
+    pub server_name: String,
+    /// The relay (the agent key is its token).
+    pub relay_url: String,
+    pub expires_at: i64,
+}
+
+/// A computer an agent key may reach, with what the agent may do there now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentComputer {
+    pub id: i64,
+    pub name: String,
+    pub os: String,
+    pub endpoint_id: String,
+    pub addrs: Vec<String>,
+    pub online: bool,
+    /// Someone (or another agent) is connected to it now.
+    pub in_session: bool,
+    /// What the agent may do there (none: see `blocked`).
+    pub perms: crate::Perms,
+    /// The person at the computer is asked first.
+    pub ask: bool,
+    /// Why the agent cannot reach it now, if it cannot.
+    pub blocked: Option<String>,
+}
+
+/// `POST` [`PATH_MCP_LOG`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentLog {
+    pub machine: i64,
+    pub action: String,
 }

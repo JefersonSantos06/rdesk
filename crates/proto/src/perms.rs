@@ -10,6 +10,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::Access;
+use crate::ticket::AgentMark;
 
 /// One thing a session may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -111,6 +112,20 @@ const TICKET_V2: &str = "v2";
 /// In a ticket: ask the person at the computer before the session starts, whatever the
 /// host's own setting.
 const TICKET_ASK: &str = "ask";
+/// Tickets for AI agents start with this word, and their words are joined by `;`, not `,`:
+/// hosts from before agents read the whole text as one unknown word, so there the ticket
+/// allows nothing and is refused, instead of letting the agent in as its user.
+const TICKET_AGENT: &str = "agent";
+
+/// What a ticket's text says ([`Perms::read_ticket`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketRole {
+    pub perms: Perms,
+    /// Ask the person at the computer first.
+    pub ask: bool,
+    /// An AI agent, not the user in person.
+    pub agent: Option<AgentMark>,
+}
 
 impl Perms {
     pub const NONE: Perms = Perms(0);
@@ -130,6 +145,12 @@ impl Perms {
     pub const VIEW: Perms = Perms::of(&[Perm::Screen, Perm::Audio]);
     pub const FILES: Perms = Perms::of(&[Perm::Download, Perm::Upload]);
     pub const TERMINAL: Perms = Perms::of(&[Perm::Terminal]);
+    /// The most an AI agent ever gets: the screen, keyboard and mouse, files both ways, a
+    /// terminal (not as administrator) and tunnels. Never the clipboard, the sound,
+    /// restarting, locking, the black screen or blocking the computer's own keyboard: the
+    /// last ones would hide what it does from whoever is at the computer.
+    pub const AGENT_MAX: Perms =
+        Perms::of(&[Perm::Screen, Perm::Input, Perm::Download, Perm::Upload, Perm::Terminal, Perm::Tunnel]);
 
     pub fn has(self, p: Perm) -> bool {
         self.0 & p.bit() != 0
@@ -258,6 +279,49 @@ impl Perms {
             (Perms::parse(text), words.contains(&TICKET_ASK))
         } else {
             (Perms::from_access(Access::from_text(text)), false)
+        }
+    }
+
+    /// The ticket's text for an AI agent (see [`TICKET_AGENT`]); only what [`Perms::AGENT_MAX`]
+    /// allows of `self` goes in.
+    pub fn agent_ticket_text(self, ask: bool, agent: &AgentMark) -> String {
+        let name: String = agent.name.bytes().map(|b| format!("{b:02x}")).collect();
+        let mut words = vec![TICKET_AGENT.to_string(), format!("id={}", agent.id), format!("name={name}")];
+        words.extend(self.intersect(Perms::AGENT_MAX).iter().map(|p| p.word().to_string()));
+        if ask {
+            words.push(TICKET_ASK.to_string());
+        }
+        words.join(";")
+    }
+
+    /// Reads a ticket's text, for a person ([`Perms::from_ticket`]) or an AI agent.
+    pub fn read_ticket(text: &str) -> TicketRole {
+        let Some(rest) = text.strip_prefix(TICKET_AGENT).and_then(|r| r.strip_prefix(';')) else {
+            let (perms, ask) = Perms::from_ticket(text);
+            return TicketRole { perms, ask, agent: None };
+        };
+        let (mut perms, mut ask, mut id, mut name) = (Perms::NONE, false, None, String::new());
+        for w in rest.split(';').map(str::trim) {
+            if let Some(v) = w.strip_prefix("id=") {
+                id = v.parse::<i64>().ok().filter(|i| *i > 0);
+            } else if let Some(v) = w.strip_prefix("name=") {
+                let bytes: Option<Vec<u8>> = (0..v.len())
+                    .step_by(2)
+                    .map(|i| v.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+                    .collect();
+                name = bytes.and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+            } else if w == TICKET_ASK {
+                ask = true;
+            } else if let Some(p) = Perm::from_word(w) {
+                perms = perms.with(p);
+            }
+        }
+        match id {
+            Some(id) => {
+                TicketRole { perms: perms.intersect(Perms::AGENT_MAX), ask, agent: Some(AgentMark { id, name }) }
+            }
+            // An agent's ticket that does not say which one allows nothing.
+            None => TicketRole { perms: Perms::NONE, ask, agent: None },
         }
     }
 
@@ -449,6 +513,23 @@ mod tests {
         assert_eq!(Perms::from_ticket(&p.ticket_text(true)), (p, true));
         // An older host reading a newer ticket sees no files, so never full control.
         assert!(!Access::from_text(&Perms::ALL.ticket_text(false)).files);
+    }
+
+    #[test]
+    fn agent_tickets() {
+        let agent = AgentMark { id: 7, name: "CI, tests; já".into() };
+        let text = Perms::ALL.agent_ticket_text(true, &agent);
+        let role = Perms::read_ticket(&text);
+        assert_eq!(role, TicketRole { perms: Perms::AGENT_MAX, ask: true, agent: Some(agent.clone()) });
+        assert!(!role.perms.has(Perm::Privacy) && !role.perms.has(Perm::AdminTerminal));
+        // Hosts from before agents see a ticket that allows nothing (and refuse it).
+        assert_eq!(Perms::from_ticket(&text), (Perms::NONE, false));
+        assert_eq!(Access::from_text(&text), Access::NONE);
+        // People's tickets read as before.
+        let p = Perms::of(&[Perm::Screen, Perm::Input]);
+        assert_eq!(Perms::read_ticket(&p.ticket_text(true)), TicketRole { perms: p, ask: true, agent: None });
+        // No id: nothing.
+        assert!(Perms::read_ticket("agent;terminal").perms.is_none());
     }
 
     #[test]

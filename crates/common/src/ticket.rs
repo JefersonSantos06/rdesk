@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, bail};
-use rdesk_proto::ticket::{CLOCK_SKEW_SECS, SignedTicket, TICKET_MAX_SECS, TicketClaims};
+use rdesk_proto::ticket::{AgentMark, CLOCK_SKEW_SECS, SignedTicket, TICKET_MAX_SECS, TicketClaims};
 use rdesk_proto::{Access, Perms};
 
 /// Who a ticket let in (kept with the session for revocations and display).
@@ -21,11 +21,23 @@ pub struct TicketUser {
     pub perms: Perms,
     /// Ask the person at the computer first, whatever this computer's own setting.
     pub ask: bool,
+    /// An AI agent of the user's (an agent key), not the user in person.
+    pub agent: Option<AgentMark>,
 }
 
 impl TicketUser {
+    /// The person ("Ana <ana@example.com>"), or "AI agent CI of Ana <ana@example.com>".
     pub fn label(&self) -> String {
-        if self.name.is_empty() { self.email.clone() } else { format!("{} <{}>", self.name, self.email) }
+        let person = if self.name.is_empty() { self.email.clone() } else { format!("{} <{}>", self.name, self.email) };
+        match &self.agent {
+            Some(a) => crate::tf!("AI agent {} of {person}", "agente de IA {} de {person}", a.name),
+            None => person,
+        }
+    }
+
+    /// Who it is for "one session at a time": the user, or one of their agents.
+    pub fn identity(&self) -> (i64, Option<i64>) {
+        (self.user_id, self.agent.as_ref().map(|a| a.id))
     }
 }
 
@@ -80,7 +92,8 @@ impl TicketPolicy {
         if c.expires_at - c.issued_at > TICKET_MAX_SECS {
             bail!("the ticket lasts too long");
         }
-        let (perms, ask) = Perms::from_ticket(&c.role);
+        let role = Perms::read_ticket(&c.role);
+        let (perms, ask) = (role.perms, role.ask);
         let user = TicketUser {
             user_id: c.user_id,
             email: c.user_email,
@@ -90,6 +103,7 @@ impl TicketPolicy {
             access: perms.access(),
             perms,
             ask,
+            agent: role.agent,
         };
         if user.perms.is_none() {
             bail!("the ticket allows nothing");
@@ -109,7 +123,10 @@ impl TicketPolicy {
     /// Revoked, or expired since (a reconnect must not outlive the ticket), or the computer
     /// was removed from the server.
     pub fn is_revoked(&self, u: &TicketUser) -> bool {
-        let revoked = self.revoked.read().unwrap().get(&u.user_id).is_some_and(|before| u.issued_at <= *before);
+        let list = self.revoked.read().unwrap();
+        let void = |id: i64| list.get(&id).is_some_and(|before| u.issued_at <= *before);
+        // An agent goes with its user's access, and also with its own key.
+        let revoked = void(u.user_id) || u.agent.as_ref().is_some_and(|a| void(a.revocation_id()));
         revoked || u.expires_at < now() - CLOCK_SKEW_SECS || self.removed()
     }
 }
@@ -200,5 +217,32 @@ mod tests {
         assert!(p.verify(&ok, &client).is_err(), "revoked");
         assert!(p.verify(&issue(&server, machine, client, t + 1, 7), &client).is_ok(), "a newer ticket works");
         assert!(p.verify(&issue(&server, machine, client, t, 8), &client).is_ok(), "other users unaffected");
+    }
+
+    #[test]
+    fn agents() {
+        let server = iroh::SecretKey::generate();
+        let (machine, client) = ([1u8; 32], [2u8; 32]);
+        let p = TicketPolicy {
+            server_keys: Arc::new(RwLock::new(vec![*server.public().as_bytes()])),
+            machine,
+            revoked: Default::default(),
+        };
+        let t = now();
+        let mark = AgentMark { id: 3, name: "CI".into() };
+        let role = Perms::ALL.agent_ticket_text(false, &mark);
+        let u = p.verify(&issue_with(&server, machine, client, t, 7, &role), &client).unwrap();
+        assert_eq!(u.agent, Some(mark.clone()));
+        assert_eq!(u.perms, Perms::AGENT_MAX);
+        assert!(u.label().contains("CI") && u.label().contains("ana@example.com"), "{}", u.label());
+        assert_ne!(u.identity(), (7, None), "not the same as its user in person");
+        // Its own key revoked: the agent is out, its user is not.
+        p.revoked.write().unwrap().insert(mark.revocation_id(), t);
+        assert!(p.is_revoked(&u));
+        assert!(p.verify(&issue(&server, machine, client, t, 7), &client).is_ok());
+        // Its user's access revoked: the agent is out too.
+        p.revoked.write().unwrap().clear();
+        p.revoked.write().unwrap().insert(7, t);
+        assert!(p.is_revoked(&u));
     }
 }

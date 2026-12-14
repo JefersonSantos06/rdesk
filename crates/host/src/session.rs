@@ -98,6 +98,21 @@ impl<R: AsyncRead + Unpin> AsyncRead for Touching<R> {
     }
 }
 
+/// An AI agent's keys, clicks and typing, for the activity log (moving the pointer is not).
+fn log_agent_input(reporter: &crate::control::Reporter, who: &str, ev: &InputEvent) {
+    let what = match ev {
+        InputEvent::Text { text } => {
+            let text: String = text.chars().take(80).collect();
+            tf!("typed {text:?}", "digitou {text:?}")
+        }
+        InputEvent::Key { key, down: true } => tf!("pressed {}", "pressionou {}", key.name()),
+        InputEvent::MouseButton { button, down: true } => tf!("clicked ({button:?})", "clicou ({button:?})"),
+        InputEvent::Scroll { .. } => t!("scrolled", "rolou").to_string(),
+        _ => return,
+    };
+    reporter.event(format!("{who}: {what}"), false);
+}
+
 /// How long before ending an idle session it is told.
 const IDLE_WARNING: Duration = Duration::from_secs(60);
 
@@ -138,6 +153,8 @@ pub async fn run(
         Some(u) => u.label(),
         None => auth.client_name.clone(),
     };
+    // What an AI agent does goes to the activity log, each thing it does.
+    let agent = auth.user.as_ref().is_some_and(|u| u.agent.is_some());
     tracing::info!(
         "session {} started: {} ({:?}, {}) from {peer}",
         hex(&auth.session_id),
@@ -222,6 +239,7 @@ pub async fn run(
         let settings_tx = settings_tx.clone();
         let clipboard = clipboard.clone();
         let activity = activity.clone();
+        let (reporter, who) = (reporter.clone(), who.clone());
         tasks.spawn(async move {
             loop {
                 let Some(msg) = read_msg::<_, ClientMsg>(&mut ctrl_r, MAX_CONTROL_MSG).await? else {
@@ -274,6 +292,9 @@ pub async fn run(
                         let _ = out.send(HostMsg::DirListing { req, path, result });
                     }
                     ClientMsg::ListDir { req, path } => {
+                        if agent {
+                            reporter.event(tf!("{who} listed {path}", "{who} listou {path}"), false);
+                        }
                         let out = out.clone();
                         tokio::spawn(async move {
                             let listed =
@@ -316,6 +337,7 @@ pub async fn run(
         let acks_opened = acks_opened.clone();
         let video_caps = video_caps.clone();
         let activity = activity.clone();
+        let (reporter, who) = (reporter.clone(), who.clone());
         tasks.spawn(async move {
             loop {
                 let mut s = match conn.accept_uni().await {
@@ -327,12 +349,16 @@ pub async fn run(
                 let acks_opened = acks_opened.clone();
                 let video_caps = video_caps.clone();
                 let activity = activity.clone();
+                let (reporter, who) = (reporter.clone(), who.clone());
                 tokio::spawn(async move {
                     let r: Result<()> = async {
                         match expect_msg::<_, StreamOpen>(&mut s, MAX_SMALL_MSG).await? {
                             StreamOpen::Input => {
                                 while let Some(ev) = read_msg::<_, InputEvent>(&mut s, MAX_SMALL_MSG).await? {
                                     activity.touch();
+                                    if agent && perms.has(Perm::Input) {
+                                        log_agent_input(&reporter, &who, &ev);
+                                    }
                                     // View-only sessions: everything is read and dropped.
                                     if perms.has(Perm::Input) {
                                         injector.event(ev);
@@ -342,6 +368,9 @@ pub async fn run(
                             open @ (StreamOpen::Acks | StreamOpen::Acks2(_)) => {
                                 if let StreamOpen::Acks2(caps) = open {
                                     *video_caps.lock().unwrap() = Some(caps);
+                                }
+                                if agent {
+                                    reporter.event(tf!("{who} looks at the screen", "{who} vê a tela"), false);
                                 }
                                 acks_opened.notify_one();
                                 while let Some(a) = read_msg::<_, FrameAck>(&mut s, MAX_SMALL_MSG).await? {
@@ -388,6 +417,7 @@ pub async fn run(
         };
         let (activity, lock_on_end) = (activity.clone(), lock_on_end.clone());
         let (shells, session_id) = (shared.shells.clone(), auth.session_id);
+        let (reporter, who) = (reporter.clone(), who.clone());
         tasks.spawn(async move {
             loop {
                 let (mut w, r) = match conn.accept_bi().await {
@@ -410,16 +440,29 @@ pub async fn run(
                             StreamOpen::File => {
                                 let req = expect_msg::<_, FileReq>(&mut r, MAX_CONTROL_MSG).await?;
                                 let refused = match &req {
-                                    FileReq::Push { .. } if !perms.has(Perm::Upload) => Some(t!(
-                                        "this session may not send files to this computer",
-                                        "esta sessão não pode enviar arquivos para este computador"
-                                    )),
+                                    FileReq::Push { .. } | FileReq::PushTo { .. } if !perms.has(Perm::Upload) => {
+                                        Some(t!(
+                                            "this session may not send files to this computer",
+                                            "esta sessão não pode enviar arquivos para este computador"
+                                        ))
+                                    }
                                     FileReq::Pull { .. } if !perms.has(Perm::Download) => Some(t!(
                                         "this session may not copy files from this computer",
                                         "esta sessão não pode copiar arquivos deste computador"
                                     )),
                                     _ => None,
                                 };
+                                if agent {
+                                    let what = match &req {
+                                        FileReq::Push { name, .. } => {
+                                            tf!("sent the file {name}", "enviou o arquivo {name}")
+                                        }
+                                        FileReq::PushTo { path, .. } => tf!("wrote {path}", "gravou {path}"),
+                                        FileReq::Pull { path, .. } => tf!("copied {path}", "copiou {path}"),
+                                    };
+                                    let refused = if refused.is_some() { t!(" (refused)", " (recusado)") } else { "" };
+                                    reporter.event(format!("{who}: {what}{refused}"), false);
+                                }
                                 if let Some(reason) = refused {
                                     write_msg(&mut w, &FileResp::Reject { reason: reason.into() }).await?;
                                     Ok(())
@@ -455,6 +498,16 @@ pub async fn run(
                                             &mut w,
                                         )
                                         .await;
+                                }
+                                // A command without a terminal: what it runs goes to the log.
+                                if let TermClient::Exec { command, .. } = &first {
+                                    let line: String = command.chars().take(300).collect();
+                                    reporter.event(tf!("{who} ran: {line}", "{who} executou: {line}"), false);
+                                    return if files_as_user {
+                                        terminal_as_user(first, &mut r, &mut w).await
+                                    } else {
+                                        crate::terminal::serve_from(first, &mut r, &mut w).await
+                                    };
                                 }
                                 let admin = first.start().is_some_and(|s| s.2);
                                 if admin && let Some(why) = admin_refused {
@@ -788,6 +841,10 @@ where
     // Moving the pointer by an offset: keyboard and mouse with no picture.
     if rev >= 8 && input {
         features.push(Feature::RelativeMouse);
+    }
+    // Commands without a terminal, files written at a path (what AI agents use).
+    if rev >= 9 && (perms.has(Perm::Terminal) || perms.has(Perm::Upload)) {
+        features.push(Feature::Exec);
     }
     write_msg(w, &ExtHost::Hello { rev: rev.min(EXT_REV), features }).await?;
     // What the session may do, in detail, for clients that know it.

@@ -82,6 +82,11 @@ impl Server {
         self.direct.is_some()
     }
 
+    /// What AI agents may do here at most (`None`: refused), for the server to show.
+    pub(crate) fn agents_cap(&self) -> Option<rdesk_proto::Perms> {
+        self.shared.cfg.agents.ceiling().map(|p| p.intersect(self.shared.cfg.allow.ceiling()))
+    }
+
     pub(crate) async fn in_session(&self) -> bool {
         self.current.lock().await.as_ref().is_some_and(|c| c.conn.close_reason().is_none())
     }
@@ -167,6 +172,7 @@ pub fn load_auth_config(
         // Set per connection, by the running host.
         screenless: false,
         ceiling: rdesk_proto::Perms::ALL,
+        agents: None,
     })
 }
 
@@ -608,6 +614,7 @@ impl Server {
         let mut auth_cfg = load_auth_config(self.host_fp, self.ticket.clone(), self.require_local)?;
         auth_cfg.direct = direct;
         auth_cfg.ceiling = self.shared.cfg.allow.ceiling();
+        auth_cfg.agents = self.shared.cfg.agents.ceiling();
         let monitors = self.screens().await;
         // No screen now: this session gets the terminal, files and tunnels, not a refusal.
         auth_cfg.screenless = monitors.is_empty();
@@ -658,7 +665,8 @@ impl Server {
         // One session at a time. The same person's newer session wins (their old link is
         // probably half-dead); someone else's waits until it ends instead of throwing them out.
         // Logins without the server (this computer's own password or key) are all the same
-        // person, as before.
+        // person, as before. An AI agent is someone else than its user, and never pushes a
+        // person out: its user in person takes over from it.
         let who = match &authed.user {
             Some(u) => u.label(),
             None => authed.client_name.clone(),
@@ -667,15 +675,22 @@ impl Server {
             let cur = self.current.lock().await;
             if let Some(old) = cur.as_ref()
                 && !old.task.is_finished()
-                && let (Some(a), Some(b)) = (&old.user, &authed.user)
-                && a.user_id != b.user_id
+                && let Some(b) = &authed.user
+                && match &old.user {
+                    Some(a) => {
+                        a.identity() != b.identity()
+                            && !(b.agent.is_none() && a.agent.is_some() && a.user_id == b.user_id)
+                    }
+                    None => b.agent.is_some(),
+                }
             {
-                let reason = tf!("in use by {}", "em uso por {}", a.label());
+                let label = old.user.as_ref().map(|a| a.label()).unwrap_or_else(|| t!("someone", "alguém").into());
+                let reason = tf!("in use by {}", "em uso por {}", label);
                 self.reporter.event(
                     tf!(
                         "{who} tried to connect while {} is connected",
                         "{who} tentou conectar enquanto {} está conectado",
-                        a.label()
+                        label
                     ),
                     false,
                 );
@@ -716,6 +731,9 @@ impl Server {
             AuthKind::PublicKey { fingerprint } => format!("key {fingerprint}"),
             AuthKind::Password => "password".to_string(),
             AuthKind::Resume => "reconnect".to_string(),
+            AuthKind::Ticket { local: None } if authed.user.as_ref().is_some_and(|u| u.agent.is_some()) => {
+                "server ticket (AI agent)".to_string()
+            }
             AuthKind::Ticket { local: None } => "server ticket".to_string(),
             AuthKind::Ticket { local: Some(l) } => format!("server ticket + {l}"),
         };
@@ -725,7 +743,13 @@ impl Server {
         let record = |ended: Option<i64>, started: i64| rdesk_proto::api::AccessRecord {
             session: session_hex.clone(),
             user_id: user.as_ref().map(|u| u.user_id),
-            who: user.as_ref().map(|u| u.email.clone()).unwrap_or_else(|| authed.client_name.clone()),
+            who: match user.as_ref() {
+                Some(u) => match &u.agent {
+                    Some(a) => format!("AI agent {} ({})", a.name, u.email),
+                    None => u.email.clone(),
+                },
+                None => authed.client_name.clone(),
+            },
             client: authed.client_name.clone(),
             method: method.clone(),
             access: access.label(),

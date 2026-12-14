@@ -203,6 +203,52 @@ pub struct HostConfig {
     /// The app here may open sessions on other computers (off: this computer is only
     /// reached, a kiosk). Who manages it on the server can also turn it off.
     pub open_sessions: bool,
+    /// AI agents (MCP): off unless turned on here, whatever the server allows.
+    pub agents: AgentsConfig,
+}
+
+/// `[agents]` in host.toml: whether AI agents (`rdesk mcp`, with an agent key from the
+/// server) may open sessions here, and what they may do at most. Off by default: the
+/// server's switch for this computer is not enough, this computer must agree too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentsConfig {
+    pub allow: bool,
+    pub screen: bool,
+    /// Keyboard and mouse.
+    pub input: bool,
+    pub files: bool,
+    pub terminal: bool,
+    /// Port tunnels.
+    pub tunnel: bool,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self { allow: false, screen: true, input: true, files: true, terminal: true, tunnel: true }
+    }
+}
+
+impl AgentsConfig {
+    /// The most an agent may do here (`None`: agents are refused).
+    pub fn ceiling(&self) -> Option<rdesk_proto::Perms> {
+        use rdesk_proto::Perm;
+        if !self.allow {
+            return None;
+        }
+        let mut p = rdesk_proto::Perms::AGENT_MAX;
+        for (perm, on) in [
+            (Perm::Screen, self.screen),
+            (Perm::Input, self.input),
+            (Perm::Download, self.files),
+            (Perm::Upload, self.files),
+            (Perm::Terminal, self.terminal),
+            (Perm::Tunnel, self.tunnel),
+        ] {
+            p.set(perm, on);
+        }
+        Some(p)
+    }
 }
 
 /// `[allow]` in host.toml: a ceiling on every session here. Someone the server gives full
@@ -380,6 +426,7 @@ impl Default for HostConfig {
             idle_minutes: 0,
             hide_wallpaper: true,
             open_sessions: true,
+            agents: AgentsConfig::default(),
         }
     }
 }

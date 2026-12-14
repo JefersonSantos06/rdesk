@@ -272,6 +272,7 @@ impl RdSession {
             id,
             addrs: self.target.addrs.clone(),
             account: via.as_ref().map(Session::key),
+            tickets: None,
         });
         if machine.is_none()
             && let Some(a) = self.target.addrs.first()

@@ -67,7 +67,7 @@ Rode `rdesk` sem argumentos (ou dê duplo clique no executável). O app fala **p
 
 **Só teclado e mouse** (no painel e no botão direito de um computador em que você tem teclado e mouse): uma janela pequena, sem imagem e sem som, que usa o teclado e o mouse deste computador em outro cuja tela você já está vendo — um KVM por software, por exemplo para um Mac ao lado. Clique em **Usar em …**: o mouse e o teclado passam para lá (no Windows, até a tecla Windows e o Alt+Tab) até você apertar **Ctrl+Alt+Esc** (no Mac, Ctrl+Option+Esc), que aparece na janela; sair da janela também os devolve. A área de transferência continua sincronizada. O computador de lá não captura a tela nem o som, só aplica o teclado e o mouse, respeitando a permissão de teclado e mouse e os limites que ele mesmo põe; um rdesk de lá anterior a esta versão recusa com um aviso, sem misturar nada. Pela linha de comando: `rdesk connect <computador> --input-only`.
 
-**Configurações**: *Conta* (com quem você está logado, quantos dias faltam, *Sair*), *Geral* (**idioma**, iniciar com o sistema na bandeja — no Windows o host fica a cargo do serviço —, comportamento da bandeja), *Sessões remotas* (como uma janela de sessão começa: qualidade, tamanho, som, bloquear ao terminar; lembrar as escolhas de cada computador; teclas de Mac), *Chaves SSH* (copiar a sua chave pública para autorizar em outra máquina), *Chaves de cadastro* e *Avançado* (a pasta de configuração e logs).
+**Configurações**: *Conta* (com quem você está logado, quantos dias faltam, *Sair*), *Geral* (**idioma**, iniciar com o sistema na bandeja — no Windows o host fica a cargo do serviço —, comportamento da bandeja), *Sessões remotas* (como uma janela de sessão começa: qualidade, tamanho, som, bloquear ao terminar; lembrar as escolhas de cada computador; teclas de Mac), *Chaves SSH* (copiar a sua chave pública para autorizar em outra máquina), *Chaves de cadastro*, *Agentes de IA* (as chaves de agente do `rdesk mcp`, veja [Agentes de IA](#agentes-de-ia-mcp)) e *Avançado* (a pasta de configuração e logs).
 
 **Grupos**: grupos de pessoas para compartilhar computadores. Quem cria vira administrador do grupo. Cada membro pode ter permissões para cuidar do grupo: adicionar e remover pessoas, mudar o que os outros podem fazer, adicionar (os que gerencia) e remover computadores, renomear, excluir. Ninguém dá mais do que tem. A aba *Computadores* do grupo mostra o perfil e o prazo de cada um, e quem pode adiciona e tira computadores dali.
 
@@ -239,6 +239,30 @@ rdesk connect casa --input-only                # só teclado e mouse, sem imagem
 rdesk connect casa --headless --frames 300     # teste de link: imprime RTT/fps/kbit/s
 ```
 
+## Agentes de IA (MCP)
+
+`rdesk mcp` é um servidor [MCP](https://modelcontextprotocol.io) (stdio) para um agente de IA, como o Claude Code, agir em computadores escolhidos: rodar comandos (saída, erros, código de saída e tempo limite), um terminal interativo, listar, ler, gravar e enviar arquivos, ver a tela, clicar e digitar, e túneis de porta. Serve para reproduzir um problema numa VM ou rodar testes em outro sistema.
+
+Nada vem ligado. O agente só chega a um computador com as três coisas juntas:
+
+1. uma **chave de agente** que inclua o computador (*Configurações → Agentes de IA*: nome, computadores, validade; mostrada uma vez, revogável);
+2. **agentes ligados para ele no servidor**, com um perfil de acesso (*Gerenciar acesso → Permitir agentes de IA (MCP)*, pelo dono ou um gestor);
+3. **agentes permitidos no próprio computador** (*Este computador → Segurança*, ou `[agents] allow = true` no `host.toml`, com um teto: tela, teclado e mouse, arquivos, terminal, túneis).
+
+A chave vem de `RDESK_AGENT_KEY` ou de um arquivo (`RDESK_AGENT_KEY_FILE`, `--key-file`), nunca da linha de comando:
+
+```sh
+claude mcp add --transport stdio --env RDESK_AGENT_KEY=rdagent_... rdesk -- rdesk mcp
+```
+
+Ou num `.mcp.json`, com a chave no ambiente de quem usa:
+
+```json
+{ "mcpServers": { "rdesk": { "command": "rdesk", "args": ["mcp"], "env": { "RDESK_AGENT_KEY": "${RDESK_AGENT_KEY}" } } } }
+```
+
+O agente só vê as ferramentas que algum computador da chave permite, e cada chamada confere de novo. No computador, a sessão aparece como qualquer outra ("agente de IA *nome* de *e-mail*"), com Desconectar; *pedir permissão antes* vale também para agentes; um agente nunca derruba uma pessoa. Passo a passo e todas as ferramentas: [docs/guia/13-agentes-de-ia.md](docs/guia/13-agentes-de-ia.md).
+
 ## Segurança
 
 - Transporte: QUIC/TLS 1.3 do iroh, com a chave Ed25519 do host **como endereço** (host ID): a conexão só se completa com quem tem a chave privada daquele ID. Relay e rede veem apenas tráfego cifrado de ponta a ponta.
@@ -250,6 +274,7 @@ rdesk connect casa --headless --frames 300     # teste de link: imprime RTT/fps/
 - Um computador cadastrado só aceita quem traz tíquete (a senha/chave dele viram cadeado extra opcional), a não ser que o acesso direto esteja ligado nele: aí a senha/chave dele também abrem, só da rede local ou do Tailscale. Sem servidor, conexões de fora da rede local e do Tailscale são recusadas antes do login. No máximo 4 handshakes simultâneos, backoff exponencial após falhas (por IP; conexões via relay compartilham um contador), nenhum stream extra antes do login.
 - Uma sessão por vez: uma nova sessão da mesma pessoa derruba a anterior (o link antigo provavelmente morreu); a de outra pessoa é recusada com "em uso por …" até a primeira terminar. Logins sem servidor (senha ou chave do próprio computador) contam como a mesma pessoa. Ao desconectar, o host solta todas as teclas/botões, desliga a tela preta e desbloqueia o teclado/mouse local.
 - Túnel de portas, reiniciar, tela preta e bloqueio do teclado/mouse: só com controle total.
+- **Agentes de IA** (`rdesk mcp`): desligados por padrão nos dois lados (o perfil de agente de cada computador no servidor, e o `[agents]` do próprio computador). O agente recebe só o que está ao mesmo tempo no perfil de agente, no acesso de quem criou a chave, no teto do computador e no que um agente pode ter: nunca área de transferência, som, reiniciar, bloquear, tela preta ou terminal de administrador. A chave (`rdagent_…`) expira em no máximo um ano, é mostrada uma vez e guardada só como hash. Cada tíquete de agente vale no máximo 1 h e leva a marca de agente, que o host aplica: recusa com o interruptor dele desligado ou com o cadeado extra, e um host antigo recusa o tíquete inteiro (ele não permite nada para quem não conhece agentes). Revogar a chave, tirar o acesso do dono dela ou desligar os agentes derruba as sessões na hora. Servidor e host registram cada sessão e cada ação como "agente *nome* de *usuário*".
 
 ## Limitações conhecidas
 

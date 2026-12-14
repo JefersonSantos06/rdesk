@@ -199,6 +199,59 @@ where
             };
             write_msg(w, &FileResp::Complete { result }).await?;
         }
+        FileReq::PushTo { path, size, overwrite } => {
+            let dest = expand_home(&path);
+            let (Some(name), Some(dir)) = (dest.file_name(), dest.parent()) else {
+                write_msg(w, &FileResp::Reject { reason: format!("{}: not a file path", dest.display()) }).await?;
+                return Ok(());
+            };
+            let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+            let refused = if !dir.is_dir() {
+                Some(format!("{}: no such folder", dir.display()))
+            } else if dest.is_dir() {
+                Some(format!("{}: is a folder", dest.display()))
+            } else if dest.exists() && !overwrite {
+                Some(format!("{}: already exists", dest.display()))
+            } else {
+                None
+            };
+            if let Some(reason) = refused {
+                write_msg(w, &FileResp::Reject { reason }).await?;
+                return Ok(());
+            }
+            let part = dir.join(format!(".{}.rdesk-part", name.to_string_lossy()));
+            let mut file = match tokio::fs::File::create(&part).await {
+                Ok(f) => f,
+                Err(e) => {
+                    write_msg(w, &FileResp::Reject { reason: format!("{}: {e}", dest.display()) }).await?;
+                    return Ok(());
+                }
+            };
+            write_msg(w, &FileResp::Accept { offset: 0 }).await?;
+            let res = recv_body(r, &mut file, blake3::Hasher::new(), 0, size, &mut |_, _| {}).await;
+            drop(file);
+            let res = match res {
+                Ok(()) => {
+                    // Windows does not rename over a file.
+                    if overwrite && dest.exists() {
+                        let _ = tokio::fs::remove_file(&dest).await;
+                    }
+                    tokio::fs::rename(&part, &dest).await.map_err(anyhow::Error::from)
+                }
+                Err(e) => Err(e),
+            };
+            let result = match res {
+                Ok(()) => {
+                    tracing::info!("received {}", dest.display());
+                    Ok(dest.to_string_lossy().into_owned())
+                }
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    Err(format!("{e:#}"))
+                }
+            };
+            write_msg(w, &FileResp::Complete { result }).await?;
+        }
         FileReq::Pull { path, offset } => {
             let p = expand_home(&path);
             let mut file = match tokio::fs::File::open(&p).await {
@@ -306,6 +359,34 @@ pub async fn push(
     file.seek(std::io::SeekFrom::Start(offset)).await?;
     progress(offset, size);
     send_body(&mut w, &mut file, hasher, offset, size, progress).await?;
+    let result = match read_msg::<_, FileResp>(&mut r, MAX_CONTROL_MSG).await? {
+        Some(FileResp::Complete { result }) => result,
+        other => bail!("unexpected reply {other:?}"),
+    };
+    let _ = w.finish();
+    result.map_err(|e| anyhow!("host: {e}"))
+}
+
+/// Upload `local` to exactly `remote` on the host (a host with [`rdesk_proto::Feature::Exec`]),
+/// replacing a file there only with `overwrite`. Returns the path it was saved as.
+pub async fn push_to(
+    conn: &crate::transport::Connection,
+    local: &Path,
+    remote: &str,
+    overwrite: bool,
+) -> Result<String> {
+    let mut file = tokio::fs::File::open(local).await.with_context(|| format!("opening {}", local.display()))?;
+    let size = file.metadata().await?.len();
+    let (mut w, mut r) = conn.open_bi().await?;
+    let _ = w.set_priority(-10);
+    write_msg(&mut w, &StreamOpen::File).await?;
+    write_msg(&mut w, &FileReq::PushTo { path: remote.to_string(), size, overwrite }).await?;
+    match expect_msg::<_, FileResp>(&mut r, MAX_CONTROL_MSG).await? {
+        FileResp::Accept { offset: 0 } => {}
+        FileResp::Reject { reason } => bail!("host rejected upload: {reason}"),
+        other => bail!("unexpected reply {other:?}"),
+    }
+    send_body(&mut w, &mut file, blake3::Hasher::new(), 0, size, &mut |_, _| {}).await?;
     let result = match read_msg::<_, FileResp>(&mut r, MAX_CONTROL_MSG).await? {
         Some(FileResp::Complete { result }) => result,
         other => bail!("unexpected reply {other:?}"),

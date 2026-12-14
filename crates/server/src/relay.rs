@@ -39,9 +39,11 @@ struct SessionAccess {
 impl AccessControl for SessionAccess {
     async fn on_connect(&self, req: &ClientRequest) -> Access {
         let ok = match req.auth_token() {
-            // A signed-in user's app, or a registered computer (its token only works for its own ID).
+            // A signed-in user's app, a registered computer (its token only works for its own
+            // ID), or an AI agent with a usable key.
             Some(t) => {
                 matches!(self.db.session(&t), Ok(Some(_)))
+                    || self.db.agent_token_ok(&t)
                     || matches!(self.db.machine_by_token(&t), Ok(Some(m)) if m.endpoint_id == hex::encode(req.endpoint_id().as_bytes()))
             }
             None => false,

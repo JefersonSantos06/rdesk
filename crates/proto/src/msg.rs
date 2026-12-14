@@ -577,6 +577,9 @@ pub enum Feature {
     /// picture to aim at: keyboard and mouse only (from a computer next to it, or a phone
     /// used as a touchpad). Hosts without it would end the input stream on that event.
     RelativeMouse,
+    /// Commands run without a terminal ([`TermClient::Exec`]: their output and exit code
+    /// apart), and files written at a given path ([`FileReq::PushTo`]): what AI agents use.
+    Exec,
 }
 
 /// What [`ExtClient::Power`] asks for.
@@ -591,8 +594,9 @@ pub enum PowerAction {
 /// Revision of the extensions protocol (1: picture size limit and pointer position;
 /// 2: second frame format, automatic quality, pointer image; 3: phones' system buttons and
 /// typing as text; 4: lock keys; 5: locking the computer; 6: the session's permissions;
-/// 7: terminals that outlive a dropped link; 8: moving the pointer by an offset).
-pub const EXT_REV: u16 = 8;
+/// 7: terminals that outlive a dropped link; 8: moving the pointer by an offset; 9: commands
+/// without a terminal and files written at a path).
+pub const EXT_REV: u16 = 9;
 
 /// The client's side of a terminal stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -633,6 +637,14 @@ pub enum TermClient {
     },
     /// The user closed a kept terminal: its shell ends now instead of waiting for the link.
     Close,
+    /// First message, to a host that listed [`Feature::Exec`]: run `command` in the shell
+    /// without a terminal (no echo, no prompt, nothing to type in), from `cwd` (home when
+    /// `None`). Answered with `Started`, its standard output in `Output` and its errors in
+    /// [`TermHost::ErrOutput`], then `Exited`. Closing the stream stops it.
+    Exec {
+        command: String,
+        cwd: Option<String>,
+    },
 }
 
 impl TermClient {
@@ -676,6 +688,8 @@ pub enum TermHost {
     /// Output the client missed while the link was down (drawn, not answered: questions in
     /// it, like where the cursor is, were asked long ago).
     Replay(Vec<u8>),
+    /// To [`TermClient::Exec`]: what the command wrote to its standard error.
+    ErrOutput(Vec<u8>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -765,6 +779,10 @@ pub enum FileReq {
     Push { name: String, size: u64 },
     /// Download `path` from the host, starting at `offset`.
     Pull { path: String, offset: u64 },
+    /// Upload to exactly `path` on the host (`~` is the home folder; its folder must exist),
+    /// replacing what is there only with `overwrite`. To a host that listed
+    /// [`Feature::Exec`]; answered like `Push`, always from offset 0.
+    PushTo { path: String, size: u64, overwrite: bool },
 }
 
 /// Host's reply to a [`FileReq`].

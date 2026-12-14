@@ -6,6 +6,7 @@
 //! * HTTPS with Let's Encrypt (or plain HTTP for local tests).
 
 pub mod access;
+pub mod agents;
 pub mod api;
 pub mod certfile;
 pub mod config;
@@ -84,6 +85,12 @@ pub fn router(st: Shared) -> Router {
         .route(&format!("{}/{{id}}/reject", paths::PATH_MACHINE_REQUESTS), post(enroll::reject))
         .route(paths::PATH_ENROLL_KEYS, get(enroll::list_keys).post(enroll::create_key))
         .route(&format!("{}/{{id}}", paths::PATH_ENROLL_KEYS), axum::routing::delete(enroll::revoke_key))
+        .route(paths::PATH_AGENT_KEYS, get(agents::list_keys).post(agents::create_key))
+        .route(&format!("{}/{{id}}", paths::PATH_AGENT_KEYS), axum::routing::delete(agents::revoke_key))
+        .route(paths::PATH_MCP_ME, get(agents::me))
+        .route(paths::PATH_MCP_MACHINES, get(agents::machines))
+        .route(&format!("{}/{{id}}/ticket", paths::PATH_MCP_MACHINES), post(agents::ticket))
+        .route(paths::PATH_MCP_LOG, post(agents::log))
         .route(paths::PATH_USERS, get(machines::users))
         .route(paths::PATH_GROUPS, get(groups::list).post(groups::create))
         .route(&format!("{}/all", paths::PATH_GROUPS), get(groups::all))

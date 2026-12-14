@@ -31,6 +31,7 @@ fn host_cfg(keys: &[&PrivateKey], password: Option<&str>) -> HostAuthConfig {
         direct: false,
         screenless: false,
         ceiling: rdesk_proto::Perms::ALL,
+        agents: None,
     }
 }
 
@@ -322,6 +323,10 @@ fn limiter_backs_off() {
 // ---------------------------------------------------------------------------
 
 fn ticket_for(server: &iroh::SecretKey, client: [u8; 32], user_id: i64, issued: i64) -> Vec<u8> {
+    ticket_with(server, client, user_id, issued, "screen,input,files")
+}
+
+fn ticket_with(server: &iroh::SecretKey, client: [u8; 32], user_id: i64, issued: i64, role: &str) -> Vec<u8> {
     use rdesk_proto::ticket::{SignedTicket, TicketClaims};
     let claims = TicketClaims {
         ticket_id: [0; 16],
@@ -330,7 +335,7 @@ fn ticket_for(server: &iroh::SecretKey, client: [u8; 32], user_id: i64, issued: 
         user_id,
         user_email: "ana@example.com".into(),
         user_name: "Ana".into(),
-        role: "screen,input,files".into(),
+        role: role.into(),
         issued_at: issued,
         expires_at: issued + 3600,
     }
@@ -444,4 +449,34 @@ async fn ticket_plus_local_password() {
     auth.ticket = Some(ticket_for(&server, PEER, 7, unix_now()));
     let (h, _) = run(&cfg, &store, [1; 32], [1; 32], HOST_FP, &mut auth).await;
     assert!(h.is_err(), "the ticket alone is not enough when the host wants its password");
+}
+
+/// AI agents: refused unless this computer accepts them, then never more than it allows
+/// them, and never where its own password is also asked.
+#[tokio::test]
+async fn agents_need_this_computer_to_agree() {
+    use rdesk_proto::{Perm, Perms, ticket::AgentMark};
+    let server = iroh::SecretKey::generate();
+    let role = Perms::ALL.agent_ticket_text(false, &AgentMark { id: 4, name: "CI".into() });
+    let store = ResumeStore::default();
+    let mut cfg = registered(&server, &[], None, false);
+    let mut auth = client(vec![], None);
+    auth.ticket = Some(ticket_with(&server, PEER, 7, unix_now(), &role));
+    let (h, _) = run(&cfg, &store, [1; 32], [1; 32], HOST_FP, &mut auth).await;
+    assert!(format!("{:#}", h.unwrap_err()).contains("does not accept AI agents"));
+
+    cfg.agents = Some(Perms::TERMINAL.with(Perm::Screen));
+    let mut auth = client(vec![], None);
+    auth.ticket = Some(ticket_with(&server, PEER, 7, unix_now(), &role));
+    let (h, _) = run(&cfg, &store, [2; 32], [2; 32], HOST_FP, &mut auth).await;
+    let h = h.unwrap();
+    assert_eq!(h.perms, Perms::TERMINAL.with(Perm::Screen));
+    assert_eq!(h.user.unwrap().agent.unwrap().name, "CI");
+
+    let mut cfg = registered(&server, &[], Some("pw"), true);
+    cfg.agents = Some(Perms::AGENT_MAX);
+    let mut auth = client(vec![], Some("pw"));
+    auth.ticket = Some(ticket_with(&server, PEER, 7, unix_now(), &role));
+    let (h, _) = run(&cfg, &store, [3; 32], [3; 32], HOST_FP, &mut auth).await;
+    assert!(format!("{:#}", h.unwrap_err()).contains("cannot give"));
 }

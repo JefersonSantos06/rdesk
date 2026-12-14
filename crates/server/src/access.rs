@@ -68,6 +68,12 @@ pub struct MachineRow {
     pub perms_rev: u16,
     /// The app on it may open sessions on other computers.
     pub opens_sessions: bool,
+    /// The profile AI agents get there (0: off).
+    pub agent_profile: i64,
+    /// What its host lets agents do at most (`None`: it refuses them).
+    pub agent_cap: Option<Perms>,
+    /// Its host knows agents (0: an older one).
+    pub agents_rev: u16,
 }
 
 /// "aa:bb:cc:dd:ee:ff".
@@ -103,6 +109,9 @@ impl MachineRow {
             everyone_profile: r.get("everyone_profile")?,
             perms_rev: r.get("perms_rev")?,
             opens_sessions: r.get("opens_sessions")?,
+            agent_profile: r.get("agent_profile")?,
+            agent_cap: r.get::<_, Option<String>>("agent_cap")?.map(|t| Perms::parse(&t)),
+            agents_rev: r.get("agents_rev")?,
         })
     }
 }
@@ -167,7 +176,7 @@ impl Grant {
 
     /// What a profile gives at `t` through a share that ends at `ends` (nothing outside its
     /// hours or after the end).
-    fn of_profile(p: &Profile, ends: Option<i64>, t: i64) -> Grant {
+    pub(crate) fn of_profile(p: &Profile, ends: Option<i64>, t: i64) -> Grant {
         if ends.is_some_and(|e| e <= t) {
             return Grant::NONE;
         }
@@ -349,8 +358,19 @@ impl Db {
         self.with(|c| {
             c.execute(
                 "UPDATE machines SET addrs = ?2, os = ?3, in_session = ?4, last_seen = ?5, direct_access = ?6, \
-                 version = ?7, perms_rev = ?8 WHERE id = ?1",
-                params![id, addrs.join(","), os, in_session, now(), direct, version, seen.perms_rev],
+                 version = ?7, perms_rev = ?8, agents_rev = ?9, agent_cap = ?10 WHERE id = ?1",
+                params![
+                    id,
+                    addrs.join(","),
+                    os,
+                    in_session,
+                    now(),
+                    direct,
+                    version,
+                    seen.perms_rev,
+                    seen.agents_rev,
+                    seen.agent_cap.map(|p| p.to_text())
+                ],
             )?;
             if !macs.is_empty() {
                 c.execute("UPDATE machines SET macs = ?2 WHERE id = ?1", params![id, macs.join(",")])?;
@@ -489,7 +509,8 @@ impl Db {
         self.with(|c| {
             c.query_row(
                 "SELECT (SELECT COUNT(*) FROM machine_shares WHERE profile_id = ?1)
-                      + (SELECT COUNT(*) FROM machines WHERE visibility = 'everyone' AND everyone_profile = ?1)",
+                      + (SELECT COUNT(*) FROM machines WHERE visibility = 'everyone' AND everyone_profile = ?1)
+                      + (SELECT COUNT(*) FROM machines WHERE agent_profile = ?1)",
                 [id],
                 |r| r.get(0),
             )

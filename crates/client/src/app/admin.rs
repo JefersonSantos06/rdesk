@@ -1195,6 +1195,9 @@ impl AdminPage {
                 narrowed: false,
                 everyone_profile: 1,
                 opens_sessions: true,
+                agent_profile: 0,
+                agent_cap: None,
+                agents_known: true,
             })
             .collect();
         a.releases = Some(Releases {

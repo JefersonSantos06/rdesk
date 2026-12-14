@@ -3146,6 +3146,9 @@ pub(in crate::app) mod sample {
             narrowed: false,
             everyone_profile: rdesk_proto::api::PROFILE_CONTROL,
             opens_sessions: true,
+            agent_profile: 0,
+            agent_cap: None,
+            agents_known: true,
         }
     }
 

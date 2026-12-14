@@ -43,7 +43,12 @@ pub async fn update(
     let machines = st.db.machines_with_profile(id)?;
     let before = st.db.snapshot(Some(&machines))?;
     let p = st.db.update_profile(id, &req).map_err(bad)?;
-    let touched = st.db.revoke_lost(before)?;
+    let mut touched = st.db.revoke_lost(before)?;
+    // Agents given this profile on a computer start again with what it allows now.
+    for m in st.db.machines_with_agent_profile(id)? {
+        st.db.revoke_agents_on(m)?;
+        touched.push(m);
+    }
     st.wake(&touched);
     st.db.audit(Some(s.user.id), "profile-changed", &format!("{} ({})", p.name, p.perms.to_text()));
     Ok(Json(p))

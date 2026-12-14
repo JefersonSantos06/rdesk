@@ -26,8 +26,8 @@ use rdesk_common::account::{Api, Session};
 use rdesk_common::i18n::{ends_label, hours_label, perms_list, profile_name};
 use rdesk_common::{t, tf};
 use rdesk_proto::api::{
-    GroupRef, Machine, PROFILE_CONTROL, Profile, SetShares, ShareRole, ShareSpec, ShareTo, Shares, UpdateMachine,
-    UserRef, Visibility,
+    GroupRef, Machine, PROFILE_CONTROL, PROFILE_TERMINAL, Profile, SetShares, ShareRole, ShareSpec, ShareTo, Shares,
+    UpdateMachine, UserRef, Visibility,
 };
 
 use super::account::spawn;
@@ -74,6 +74,8 @@ pub(super) struct AccessDialog {
     mode: Visibility,
     /// The profile everyone gets with [`Visibility::Everyone`].
     everyone_profile: i64,
+    /// What AI agents get here (0: they are not allowed).
+    agent_profile: i64,
     people: Vec<Person>,
     groups: Vec<GroupLine>,
     everyone: Vec<UserRef>,
@@ -97,13 +99,18 @@ pub(super) struct Plan {
     name: String,
     visibility: Option<Visibility>,
     everyone_profile: Option<i64>,
+    agent_profile: Option<i64>,
     shares: Option<SetShares>,
     managers: Option<Vec<i64>>,
 }
 
 impl Plan {
     pub(super) fn is_empty(&self) -> bool {
-        self.visibility.is_none() && self.everyone_profile.is_none() && self.shares.is_none() && self.managers.is_none()
+        self.visibility.is_none()
+            && self.everyone_profile.is_none()
+            && self.agent_profile.is_none()
+            && self.shares.is_none()
+            && self.managers.is_none()
     }
 
     /// Run the calls. The list goes first and the choice after it, so nobody is let in by a
@@ -112,14 +119,23 @@ impl Plan {
         if let Some(s) = &self.shares {
             api.set_shares(self.id, s).await?;
         }
-        if self.visibility.is_some() || self.everyone_profile.is_some() {
+        if self.visibility.is_some() || self.everyone_profile.is_some() || self.agent_profile.is_some() {
             let change = UpdateMachine {
                 name: None,
                 visibility: self.visibility,
                 everyone_profile: self.everyone_profile,
+                agent_profile: self.agent_profile,
                 ..Default::default()
             };
-            api.update_machine(self.id, &change).await?;
+            let m = api.update_machine(self.id, &change).await?;
+            if let Some(a) = self.agent_profile
+                && m.agent_profile != a
+            {
+                anyhow::bail!(t!(
+                    "The server does not know AI agents yet: update the server first.",
+                    "O servidor ainda não conhece agentes de IA: atualize o servidor antes."
+                ));
+            }
         }
         if let Some(m) = self.managers {
             api.set_managers(self.id, m).await?;
@@ -221,6 +237,7 @@ impl AccessDialog {
             machine: m.clone(),
             mode: m.visibility,
             everyone_profile: m.everyone_profile,
+            agent_profile: m.agent_profile,
             people: Vec::new(),
             groups: Vec::new(),
             everyone: Vec::new(),
@@ -322,6 +339,7 @@ impl AccessDialog {
             visibility: (self.mode != self.machine.visibility).then_some(self.mode),
             everyone_profile: (self.detailed && self.everyone_profile != self.machine.everyone_profile)
                 .then_some(self.everyone_profile),
+            agent_profile: (self.agent_profile != self.machine.agent_profile).then_some(self.agent_profile),
             shares: shares_changed.then(|| SetShares::from_specs(lines, role_of)),
             managers: managers_changed.then_some(managers),
         }
@@ -453,27 +471,111 @@ fn body(ui: &mut Ui, d: &mut AccessDialog) {
     if d.mode == Visibility::Shared {
         shared_ui(ui, d);
     } else {
-        let managers: Vec<String> = d.people.iter().filter(|p| p.manage).map(|p| p.user.email.clone()).collect();
-        if !managers.is_empty() {
-            ui::caption(
-                ui,
-                &tf!(
-                    "Managers also keep full control: {}. Change them under People and groups.",
-                    "Os gestores também mantêm controle total: {}. Mude-os em Pessoas e grupos.",
-                    managers.join(", ")
-                ),
-            );
+        others_ui(ui, d);
+    }
+    if d.machine.is_owner || d.machine.can_manage {
+        ui.add_space(space::M);
+        agents_ui(ui, d);
+    }
+}
+
+/// "AI agents (MCP)": off by default; on, the profile agent keys get here.
+fn agents_ui(ui: &mut Ui, d: &mut AccessDialog) {
+    ui::section(ui, t!("AI agents (MCP)", "Agentes de IA (MCP)"));
+    ui.add_space(space::XS);
+    let mut on = d.agent_profile != 0;
+    if ui.checkbox(&mut on, t!("Allow AI agents (MCP)", "Permitir agentes de IA (MCP)")).changed() {
+        // Least privilege first: the terminal only, until someone chooses more.
+        d.agent_profile = if on { PROFILE_TERMINAL } else { 0 };
+    }
+    if !on {
+        ui::caption(
+            ui,
+            t!(
+                "Off: no AI agent reaches this computer, whatever agent keys say.",
+                "Desligado: nenhum agente de IA acessa este computador, digam o que disserem as chaves de agente."
+            ),
+        );
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label(t!("Agents get", "Agentes recebem"));
+        let mut g = Grant { profile: d.agent_profile, until: None };
+        profile_menu(ui, "agents", &d.profiles, &mut g, false, None);
+        d.agent_profile = g.profile;
+    });
+    ui::caption(
+        ui,
+        t!(
+            "An agent key made by someone who may reach it gets this here, never more than that person has, and \
+             never the clipboard, sound, restart, lock or an administrator terminal. Each session and action is \
+             logged, and shown at the computer.",
+            "Uma chave de agente criada por quem pode acessá-lo recebe isto aqui, nunca mais do que essa pessoa \
+             tem, e nunca a área de transferência, o som, reiniciar, bloquear ou um terminal de administrador. \
+             Cada sessão e ação fica registrada, e aparece no computador."
+        ),
+    );
+    ui.add_space(space::XS);
+    let m = &d.machine;
+    if !m.agents_known {
+        ui::banner(
+            ui,
+            ui::Tone::Warning,
+            t!(
+                "Its rdesk does not know AI agents yet (it refuses them): update it.",
+                "O rdesk dele ainda não conhece agentes de IA (ele os recusa): atualize-o."
+            ),
+            None,
+        );
+    } else {
+        match m.agent_cap {
+            None => {
+                ui::banner(
+                    ui,
+                    ui::Tone::Warning,
+                    t!(
+                        "The computer itself refuses agents now: allow them on it, in This computer → Security.",
+                        "O próprio computador recusa agentes agora: permita-os nele, em Este computador → Segurança."
+                    ),
+                    None,
+                );
+            }
+            Some(cap) => {
+                ui::caption(
+                    ui,
+                    &tf!(
+                        "Its own setting lets agents do at most: {}.",
+                        "A configuração dele deixa agentes fazerem no máximo: {}.",
+                        perms_list(cap)
+                    ),
+                );
+            }
         }
-        let listed = d.people.iter().filter(|p| !p.manage).count() + d.groups.len();
-        if listed > 0 {
-            ui::caption(
-                ui,
-                &tf!(
-                    "The list of {listed} person(s) and group(s) stays saved, but only counts with People and groups.",
-                    "A lista de {listed} pessoa(s) e grupo(s) fica guardada, mas só vale com Pessoas e grupos."
-                ),
-            );
-        }
+    }
+}
+
+/// With Only me or Everyone: who else keeps access, and that the list waits.
+fn others_ui(ui: &mut Ui, d: &AccessDialog) {
+    let managers: Vec<String> = d.people.iter().filter(|p| p.manage).map(|p| p.user.email.clone()).collect();
+    if !managers.is_empty() {
+        ui::caption(
+            ui,
+            &tf!(
+                "Managers also keep full control: {}. Change them under People and groups.",
+                "Os gestores também mantêm controle total: {}. Mude-os em Pessoas e grupos.",
+                managers.join(", ")
+            ),
+        );
+    }
+    let listed = d.people.iter().filter(|p| !p.manage).count() + d.groups.len();
+    if listed > 0 {
+        ui::caption(
+            ui,
+            &tf!(
+                "The list of {listed} person(s) and group(s) stays saved, but only counts with People and groups.",
+                "A lista de {listed} pessoa(s) e grupo(s) fica guardada, mas só vale com Pessoas e grupos."
+            ),
+        );
     }
 }
 

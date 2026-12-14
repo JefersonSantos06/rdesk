@@ -29,6 +29,8 @@ use rdesk_proto::api::{
 };
 #[cfg(feature = "host")]
 use ssh_key::PublicKey;
+#[cfg(feature = "client")]
+mod mcp;
 #[cfg(feature = "host")]
 use zeroize::Zeroizing;
 
@@ -190,6 +192,18 @@ enum Command {
         forward: Vec<String>,
         #[command(flatten)]
         auth: AuthArgs,
+    },
+    /// An MCP server on standard input and output, for an AI agent (Claude Code and the like)
+    /// to act on the computers an agent key reaches. The key comes from RDESK_AGENT_KEY or a
+    /// file (never from the command line); make one in the app, Settings → AI agents.
+    #[cfg(feature = "client")]
+    Mcp {
+        /// A file holding the agent key (or RDESK_AGENT_KEY_FILE).
+        #[arg(long, value_name = "FILE")]
+        key_file: Option<PathBuf>,
+        /// The rdesk server, if not the one the key names.
+        #[arg(long)]
+        server: Option<String>,
     },
     /// A shell on a computer, in this terminal (as whoever is signed in there).
     #[cfg(feature = "client")]
@@ -967,6 +981,8 @@ fn main() -> Result<()> {
         Command::Get { target, remote, out, auth } => runtime()?.block_on(cli_get(target, remote, out, auth)),
         #[cfg(feature = "client")]
         Command::Ls { target, path, auth } => runtime()?.block_on(cli_ls(target, path, auth)),
+        #[cfg(feature = "client")]
+        Command::Mcp { key_file, server } => runtime()?.block_on(mcp::run(key_file, server)),
         #[cfg(feature = "client")]
         Command::Shell { target, admin, auth } => runtime()?.block_on(cli_shell(target, admin, auth)),
         #[cfg(feature = "client")]
@@ -1908,7 +1924,12 @@ async fn resolve_target(target: &str, a: &AuthArgs) -> Result<Target> {
             if !m.can_access {
                 bail!("{} is not shared with you", m.name);
             }
-            let target = rdesk_client::conn::MachineTarget { id: m.id, addrs: m.addrs.clone(), account: Some(s.key()) };
+            let target = rdesk_client::conn::MachineTarget {
+                id: m.id,
+                addrs: m.addrs.clone(),
+                account: Some(s.key()),
+                tickets: None,
+            };
             via = Some(s);
             (m.name.clone(), m.endpoint_id.clone(), String::new(), Some(target))
         }

@@ -261,7 +261,14 @@ pub struct HostAuthConfig {
     pub screenless: bool,
     /// The most any session here may do (`[allow]` in host.toml), whatever the login gives.
     pub ceiling: rdesk_proto::Perms,
+    /// What AI agents may do here at most (`[agents]` in host.toml); `None`: they are refused.
+    pub agents: Option<rdesk_proto::Perms>,
 }
+
+/// Why an AI agent's ticket is refused here.
+pub const AGENTS_OFF: &str = "this computer does not accept AI agents (its own setting: This computer → Security)";
+const AGENTS_NO_LOCAL: &str =
+    "this computer also asks for its own password or key, which an AI agent cannot give: it does not accept AI agents";
 
 /// Parse an OpenSSH `authorized_keys` file (options are not supported and rejected).
 pub fn parse_authorized_keys(text: &str) -> Result<Vec<PublicKey>> {
@@ -366,7 +373,11 @@ where
         let (session_id, kind) = match msg {
             ClientMsg::Resume { session_id, mac } => match store.redeem(&session_id, &mac, &ek, &nonce) {
                 // A resumed session keeps its ticket user, unless their access was removed since.
-                Some(user) if user.as_ref().is_none_or(|u| cfg.ticket.as_ref().is_none_or(|p| !p.is_revoked(u))) => {
+                // An agent's, only while agents are still welcome here.
+                Some(user)
+                    if user.as_ref().is_none_or(|u| cfg.ticket.as_ref().is_none_or(|p| !p.is_revoked(u)))
+                        && user.as_ref().is_none_or(|u| u.agent.is_none() || cfg.agents.is_some()) =>
+                {
                     ticket_user = user;
                     (session_id, AuthKind::Resume)
                 }
@@ -380,6 +391,8 @@ where
                     return Err(fail(w, "this computer is not registered with an rdesk server").await);
                 };
                 match policy.verify(&ticket, &peer) {
+                    Ok(u) if u.agent.is_some() && cfg.agents.is_none() => return Err(fail(w, AGENTS_OFF).await),
+                    Ok(u) if u.agent.is_some() && cfg.require_local => return Err(fail(w, AGENTS_NO_LOCAL).await),
                     Ok(u) => ticket_user = Some(u),
                     Err(e) => return Err(fail(w, &format!("{e:#}")).await),
                 }
@@ -466,8 +479,11 @@ where
                 return Err(fail(w, "this computer has no screen, and this access is only to see or control it").await);
             }
         }
-        // What this computer allows at all.
+        // What this computer allows at all, and to agents.
         perms = perms.intersect(cfg.ceiling);
+        if ticket_user.as_ref().is_some_and(|u| u.agent.is_some()) {
+            perms = perms.intersect(cfg.agents.unwrap_or(rdesk_proto::Perms::NONE));
+        }
         if perms.is_none() {
             return Err(fail(w, "this computer does not allow what this access is for").await);
         }

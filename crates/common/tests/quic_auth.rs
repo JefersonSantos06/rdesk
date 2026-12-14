@@ -38,6 +38,7 @@ async fn start_host(
         direct: false,
         screenless: false,
         ceiling: rdesk_proto::Perms::ALL,
+        agents: None,
     };
     let ep2 = ep.clone();
     let task = tokio::spawn(async move {

@@ -1744,6 +1744,73 @@ impl HostPage {
         });
         ui.add_space(space::M);
 
+        // AI agents: off unless this computer agrees, whatever the server says.
+        ui::card(ui, |ui| {
+            tall_row(
+                ui,
+                |ui| {
+                    ui.label(RichText::new(icons::TERMINAL).size(ui::size::ICON + 4.0).color(p.muted));
+                    title_detail(
+                        ui,
+                        t!("Allow AI agents (MCP)", "Permitir agentes de IA (MCP)"),
+                        Some(t!(
+                            "AI agents with an agent key (rdesk mcp) may open sessions here, when the server allows \
+                             them on this computer too. Their sessions show here like any other, marked as an \
+                             agent, with Disconnect; asking before each session applies to them too.",
+                            "Agentes de IA com uma chave de agente (rdesk mcp) podem abrir sessões aqui, quando o \
+                             servidor também os permite neste computador. As sessões deles aparecem aqui como \
+                             qualquer outra, marcadas como agente, com Desconectar; pedir permissão antes de cada \
+                             sessão vale para eles também."
+                        )),
+                    );
+                },
+                |ui| {
+                    ui::toggle(ui, &mut cfg.agents.allow);
+                },
+            );
+            if cfg.agents.allow {
+                ui.separator();
+                ui.add_space(space::XS);
+                title_detail(
+                    ui,
+                    t!("What agents may do here, at most", "O que agentes podem fazer aqui, no máximo"),
+                    None,
+                );
+                let g = &mut cfg.agents;
+                let items: [(&mut bool, &str); 5] = [
+                    (&mut g.screen, t!("See the screen", "Ver a tela")),
+                    (&mut g.input, t!("Use the keyboard and mouse", "Usar o teclado e o mouse")),
+                    (&mut g.files, t!("Send and download files", "Enviar e baixar arquivos")),
+                    (&mut g.terminal, t!("Run commands and open a terminal", "Rodar comandos e abrir um terminal")),
+                    (&mut g.tunnel, t!("Open port tunnels", "Abrir túneis de porta")),
+                ];
+                for (on, label) in items {
+                    ui.checkbox(on, label);
+                }
+                ui::caption(
+                    ui,
+                    t!(
+                        "Never the clipboard, sound, restarting, locking or an administrator terminal. The options \
+                         above also apply to agents.",
+                        "Nunca a área de transferência, o som, reiniciar, bloquear ou um terminal de administrador. \
+                         As opções acima também valem para agentes."
+                    ),
+                );
+                if cfg.require_local {
+                    warn_line(
+                        ui,
+                        t!(
+                            "With the extra lock on, agents are refused: they cannot give this computer's password \
+                             or SSH key.",
+                            "Com o cadeado extra ligado, agentes são recusados: eles não podem dar a senha ou a \
+                             chave SSH deste computador."
+                        ),
+                    );
+                }
+            }
+        });
+        ui.add_space(space::M);
+
         // Only being reached: the app here does not open sessions on others (a kiosk).
         let by_server = self.this_machine.as_ref().is_some_and(|m| !m.opens_sessions)
             || self.registration.as_ref().is_some_and(|r| !r.opens_sessions);
@@ -3367,6 +3434,9 @@ mod sample {
                 narrowed: false,
                 everyone_profile: rdesk_proto::api::PROFILE_CONTROL,
                 opens_sessions: true,
+                agent_profile: 0,
+                agent_cap: None,
+                agents_known: true,
             };
             let shares = Shares {
                 users: vec![

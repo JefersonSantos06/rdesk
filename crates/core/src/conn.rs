@@ -522,6 +522,24 @@ pub struct MachineTarget {
     /// [`Session::key`] of the account it was listed with: tickets come from that account
     /// even after the app changed to another one. `None`: the account in use.
     pub account: Option<String>,
+    /// Tickets come from here instead of an account (`rdesk mcp`, with an agent key).
+    pub tickets: Option<TicketSource>,
+}
+
+/// What a ticket request gives: the ticket and when it expires, or `(fatal, why)`.
+pub type TicketResult = Result<(Vec<u8>, i64), (bool, String)>;
+
+/// Asks for a ticket for the client endpoint it is given.
+#[derive(Clone)]
+#[allow(clippy::type_complexity)]
+pub struct TicketSource(
+    pub Arc<dyn Fn([u8; 32]) -> std::pin::Pin<Box<dyn std::future::Future<Output = TicketResult> + Send>> + Send + Sync>,
+);
+
+impl std::fmt::Debug for TicketSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TicketSource")
+    }
 }
 
 /// A ticket and when it expires (Unix seconds).
@@ -543,6 +561,11 @@ pub async fn get_ticket(
         && *exp > now + 600
     {
         return Ok(t.clone());
+    }
+    if let Some(source) = &machine.tickets {
+        let (bytes, expires) = (source.0)(*client).await?;
+        *cache = Some((bytes.clone(), expires));
+        return Ok(bytes);
     }
     let session = match &machine.account {
         Some(key) => Session::load_account(key),
@@ -595,13 +618,16 @@ pub struct Handle {
     pub cmd: mpsc::UnboundedSender<Cmd>,
     pub view: SharedView,
     pub thread: std::thread::JoinHandle<()>,
+    /// The session's connection while it is up (to open streams of one's own on it).
+    pub links: crate::terminal::Links,
 }
 
 /// A handle to no connection: commands go nowhere (the ui gallery).
 #[doc(hidden)]
 pub fn test_handle() -> Handle {
     let (cmd, _) = mpsc::unbounded_channel();
-    Handle { cmd, view: Arc::new(Mutex::new(View::new())), thread: std::thread::spawn(|| {}) }
+    let links = tokio::sync::watch::Sender::new(None).subscribe();
+    Handle { cmd, view: Arc::new(Mutex::new(View::new())), thread: std::thread::spawn(|| {}), links }
 }
 
 /// Start the connection manager on its own thread with its own tokio runtime.
@@ -609,16 +635,18 @@ pub fn spawn(opts: ConnectOpts, notify: impl Fn(UiEvent) + Send + Sync + 'static
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let view = Arc::new(Mutex::new(View::new()));
     let v2 = view.clone();
+    let links = tokio::sync::watch::Sender::new(None);
+    let watching = links.subscribe();
     let thread = std::thread::Builder::new()
         .name("rdesk-net".into())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
             let notify: Arc<dyn Fn(UiEvent) + Send + Sync> = Arc::new(notify);
-            rt.block_on(manager(opts, cmd_rx, v2, notify.clone()));
+            rt.block_on(manager(opts, cmd_rx, v2, notify.clone(), links));
             notify(UiEvent::Quit);
         })
         .expect("spawn network thread");
-    Handle { cmd: cmd_tx, view, thread }
+    Handle { cmd: cmd_tx, view, thread, links: watching }
 }
 
 enum End {
@@ -633,9 +661,15 @@ pub type Notify = Arc<dyn Fn(UiEvent) + Send + Sync>;
 
 type ClientEndpoint = Option<Endpoint>;
 
-async fn manager(opts: ConnectOpts, cmd_rx: mpsc::UnboundedReceiver<Cmd>, view: SharedView, notify: Notify) {
+async fn manager(
+    opts: ConnectOpts,
+    cmd_rx: mpsc::UnboundedReceiver<Cmd>,
+    view: SharedView,
+    notify: Notify,
+    links: Links,
+) {
     let mut endpoint: ClientEndpoint = None;
-    reconnect_loop(opts, cmd_rx, view, notify, &mut endpoint).await;
+    reconnect_loop(opts, cmd_rx, view, notify, &mut endpoint, links).await;
     // `close()` only queues CONNECTION_CLOSE; without this the runtime shuts down before it is
     // sent and the host only notices the client is gone after its idle timeout.
     if let Some(ep) = endpoint {
@@ -649,6 +683,7 @@ async fn reconnect_loop(
     view: SharedView,
     notify: Notify,
     endpoint: &mut ClientEndpoint,
+    links: Links,
 ) {
     let mut resume: Option<(SessionId, [u8; 32])> = None;
     let mut ticket: CachedTicket = None;
@@ -659,8 +694,7 @@ async fn reconnect_loop(
     let mut quality: Option<(u8, u8)> = None;
     let mut failures = 0u32;
     let mut password_hint: Option<String> = None;
-    // Each connection while it is up, for the terminals that outlive a dropped link.
-    let links = tokio::sync::watch::Sender::new(None);
+    // Each connection while it is up (`links`), for the terminals that outlive a dropped link.
     loop {
         notify(UiEvent::Status(if failures == 0 { Status::Connecting } else { Status::Reconnecting }));
         let started = Instant::now();

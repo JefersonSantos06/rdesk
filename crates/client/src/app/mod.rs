@@ -9,6 +9,7 @@ mod access;
 mod account;
 mod add_computer;
 mod admin;
+mod agent_keys;
 mod autostart;
 mod computers;
 #[cfg(test)]

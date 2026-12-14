@@ -768,6 +768,54 @@ impl Api {
         Self::check(r).await.map(|_| ())
     }
 
+    // ---- AI agents ------------------------------------------------------------------
+
+    /// The signed-in user's agent keys.
+    pub async fn agent_keys(&self) -> Result<Vec<api::AgentKey>> {
+        self.get(api::PATH_AGENT_KEYS).await
+    }
+
+    pub async fn create_agent_key(&self, req: &api::NewAgentKey) -> Result<api::CreatedAgentKey> {
+        self.send(reqwest::Method::POST, api::PATH_AGENT_KEYS, req).await
+    }
+
+    pub async fn revoke_agent_key(&self, id: i64) -> Result<()> {
+        let r = self.auth(self.http.delete(self.url(&format!("{}/{id}", api::PATH_AGENT_KEYS)))).send().await?;
+        Self::check(r).await.map(|_| ())
+    }
+
+    /// With an agent key as the token ([`Api::new`]): whose key it is.
+    pub async fn agent_who(&self) -> Result<api::AgentWho> {
+        self.get(api::PATH_MCP_ME).await
+    }
+
+    /// With an agent key: the computers it may reach.
+    pub async fn agent_computers(&self) -> Result<Vec<api::AgentComputer>> {
+        self.get(api::PATH_MCP_MACHINES).await
+    }
+
+    /// With an agent key: a ticket for `client` on computer `id`.
+    pub async fn agent_ticket(&self, id: i64, client: &[u8; 32]) -> Result<(Vec<u8>, TicketResponse)> {
+        let r: TicketResponse = self
+            .send(
+                reqwest::Method::POST,
+                &format!("{}/{id}/ticket", api::PATH_MCP_MACHINES),
+                &TicketRequest { client: hex::encode(client) },
+            )
+            .await?;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&r.ticket)
+            .map_err(|_| anyhow!("the server sent a malformed ticket"))?;
+        Ok((bytes, r))
+    }
+
+    /// With an agent key: one action, for the server's audit log.
+    pub async fn agent_log(&self, machine: i64, action: &str) -> Result<()> {
+        let body = api::AgentLog { machine, action: action.to_string() };
+        let r = self.auth(self.http.post(self.url(api::PATH_MCP_LOG)).json(&body)).send().await?;
+        Self::check(r).await.map(|_| ())
+    }
+
     // ---- groups ---------------------------------------------------------------------
 
     pub async fn groups(&self) -> Result<Vec<Group>> {

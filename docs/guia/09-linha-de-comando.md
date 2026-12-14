@@ -73,6 +73,15 @@ rdesk machines wake "PC da sala"         # ligar pela rede (Wake-on-LAN, por out
 rdesk connect "PC da sala" --headless --frames 300   # teste de conexão: mostra latência, fps, velocidade
 ```
 
+### Agentes de IA
+
+```sh
+RDESK_AGENT_KEY=rdagent_... rdesk mcp        # servidor MCP (stdio) para um agente de IA
+rdesk mcp --key-file ~/.config/rdesk-agent   # a chave num arquivo (ou RDESK_AGENT_KEY_FILE)
+```
+
+A chave nunca vai como argumento. Veja [Agentes de IA](13-agentes-de-ia.md).
+
 Opções de login (para computadores com senha/chave própria): `--auth agent|password`,
 `--key SHA256:…` (qual chave do agente), `--password-ref op://…` (senha do 1Password),
 `--identity arquivo` (chave SSH em arquivo). `rdesk agent-keys` lista as chaves do agente

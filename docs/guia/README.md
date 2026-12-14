@@ -51,6 +51,8 @@ Responda às perguntas e vá direto ao capítulo certo.
     funcionam, onde ficam os logs.
 11. [Desinstalar](11-desinstalar.md): tirar o app, o serviço e o servidor.
 12. [O app do celular](12-celular.md): Android e iPhone, gestos, teclado e a chave do celular.
+13. [Agentes de IA (MCP)](13-agentes-de-ia.md): deixar um agente como o Claude Code rodar
+    comandos, ler arquivos e usar a tela de computadores escolhidos, com segurança.
 
 ## Palavras que aparecem o tempo todo
 
@@ -66,4 +68,5 @@ Responda às perguntas e vá direto ao capítulo certo.
 | **Chave de cadastro** | Um código `rdk_…` que cadastra computadores na hora, sem aprovação. |
 | **Acesso direto** | Entrar num computador com a senha ou chave SSH **dele**, sem o servidor, só da rede local ou do Tailscale. |
 | **Cadeado extra** | Pedir também a senha ou chave do computador, além da permissão do servidor. |
+| **Chave de agente** | Um código `rdagent_…` com que um agente de IA (pelo `rdesk mcp`) acessa os computadores que você escolheu, só onde os agentes estão ligados. |
 | **Serviço do Windows** | O host rodando como serviço: o computador fica acessível antes de alguém entrar no Windows, na tela de bloqueio e nas janelas de administrador (UAC). |

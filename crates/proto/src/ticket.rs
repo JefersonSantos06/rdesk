@@ -29,6 +29,22 @@ pub struct TicketClaims {
     pub expires_at: i64,
 }
 
+/// An AI agent acting for the ticket's user (see [`crate::Perms::agent_ticket_text`]): which
+/// of the user's agent keys, and the name they gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AgentMark {
+    pub id: i64,
+    pub name: String,
+}
+
+impl AgentMark {
+    /// Revocations of an agent key go by this number in place of a user id (users' ids
+    /// are positive): it ends the agent's sessions, not its owner's.
+    pub fn revocation_id(&self) -> i64 {
+        -self.id
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedTicket {
     pub claims: Vec<u8>,

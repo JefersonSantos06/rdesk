@@ -1,6 +1,7 @@
 //! "Settings": the account, app behaviour (language, start with the system, window),
-//! remote sessions, your SSH keys, your enrollment keys, and where the files are.
-//! (The account card is drawn by `account.rs`, the enrollment keys by `add_computer.rs`.)
+//! remote sessions, your SSH keys, your enrollment keys, your AI agent keys, and where the
+//! files are. (The account card is drawn by `account.rs`, the enrollment keys by
+//! `add_computer.rs`, the agent keys by `agent_keys.rs`.)
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
@@ -13,6 +14,7 @@ use rdesk_common::i18n::{self, LanguagePref};
 use rdesk_common::{t, tf};
 
 use super::add_computer::KeysPanel;
+use super::agent_keys::AgentKeysPanel;
 use super::autostart::{self, Autostart};
 use crate::ui::{self, Tone, icons, size, space};
 
@@ -26,6 +28,7 @@ enum Section {
     Sessions,
     SshKeys,
     EnrollKeys,
+    AgentKeys,
     Advanced,
 }
 
@@ -39,6 +42,8 @@ pub(super) struct SettingsPage {
     section: Section,
     /// The enrollment keys, loaded when that section is first shown.
     enroll: Option<KeysPanel>,
+    /// The AI agent keys, loaded when that section is first shown.
+    agent_keys: Option<AgentKeysPanel>,
     /// Where the settings and logs are.
     config_dir: Option<PathBuf>,
     pub(super) toast: Option<(String, bool, Instant)>,
@@ -55,6 +60,7 @@ impl SettingsPage {
             keys_job: None,
             section: Section::Account,
             enroll: None,
+            agent_keys: None,
             config_dir: config::config_dir().ok(),
             toast: None,
         }
@@ -68,6 +74,7 @@ impl SettingsPage {
         }
         // The enrollment keys load again when shown.
         self.enroll = None;
+        self.agent_keys = None;
     }
 
     pub(super) fn app_settings(&self) -> &config::AppSettings {
@@ -136,9 +143,10 @@ impl SettingsPage {
         ];
         if signed_in {
             items.push((Section::EnrollKeys, t!("Enrollment keys", "Chaves de cadastro")));
+            items.push((Section::AgentKeys, t!("AI agents", "Agentes de IA")));
         }
         items.push((Section::Advanced, t!("Advanced", "Avançado")));
-        if self.section == Section::EnrollKeys && !signed_in {
+        if matches!(self.section, Section::EnrollKeys | Section::AgentKeys) && !signed_in {
             self.section = Section::Account;
         }
         ui::tabs(ui, &mut self.section, &items);
@@ -169,6 +177,23 @@ impl SettingsPage {
                     );
                     ui.add_space(space::M);
                     self.enroll.get_or_insert_with(KeysPanel::new).show(ui, &server);
+                }
+                Section::AgentKeys => {
+                    ui::paragraph(
+                        ui,
+                        t!(
+                            "An agent key lets an AI agent (Claude Code and the like, through `rdesk mcp`) act on \
+                             the computers you choose, for example to reproduce a problem or run tests in a VM. \
+                             Each computer must allow agents too, and it shows the agent's session to whoever is \
+                             there. Every session and action is logged.",
+                            "Uma chave de agente deixa um agente de IA (Claude Code e similares, pelo `rdesk mcp`) \
+                             agir nos computadores que você escolher, por exemplo para reproduzir um problema ou \
+                             rodar testes numa VM. Cada computador também precisa permitir agentes, e mostra a \
+                             sessão do agente a quem estiver nele. Toda sessão e ação fica registrada."
+                        ),
+                    );
+                    ui.add_space(space::M);
+                    self.agent_keys.get_or_insert_with(AgentKeysPanel::new).show(ui);
                 }
                 Section::Advanced => self.advanced_ui(ui),
             }
@@ -659,6 +684,7 @@ impl SettingsPage {
             keys_job: None,
             section,
             enroll: None,
+            agent_keys: None,
             config_dir: Some(PathBuf::from(
                 r"C:\Users\Jeferson Santos da Silva\AppData\Roaming\rdesk\config\com um caminho bem comprido",
             )),

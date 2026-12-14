@@ -170,7 +170,8 @@ async fn send(w: &mut SendStream, m: TermClient) -> Result<()> {
 fn event(m: TermHost) -> Option<TermEvent> {
     Some(match m {
         TermHost::Started { shell, user } => TermEvent::Started { shell, user },
-        TermHost::Output(b) => TermEvent::Output(b),
+        // A command's errors (`Exec`, which does not come here) are output like the rest.
+        TermHost::Output(b) | TermHost::ErrOutput(b) => TermEvent::Output(b),
         // Questions in it were asked long ago: drawn, not answered.
         TermHost::Replay(b) => TermEvent::Output(without_questions(&b)),
         TermHost::Exited(c) => TermEvent::Exited(c),
