@@ -51,6 +51,7 @@ pub(super) struct SettingsPage {
 
 impl SettingsPage {
     /// The "swap Cmd and Ctrl" setting as it stands.
+    #[cfg(feature = "host")]
     pub(super) fn swap_cmd_ctrl(&self) -> bool {
         self.cfg.swap_cmd_ctrl
     }

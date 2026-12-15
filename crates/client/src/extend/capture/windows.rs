@@ -1,6 +1,6 @@
 //! Windows: this computer's keyboard and mouse, taken for the group by low-level hooks on a
 //! thread of their own. While the pointer is away it waits, hidden, in the middle of the
-//! screen it left from, and moves are read as offsets from there. Input another program (or
+//! screen it left from, and moves are read as offsets from where it is. Input another program (or
 //! rdesk's own host) injects passes untouched and never counts as a touch.
 
 use std::sync::Mutex;
@@ -10,26 +10,30 @@ use std::thread::JoinHandle;
 
 use anyhow::{Result, anyhow};
 use rdesk_proto::MouseButton;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    HC_ACTION, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED,
-    LWA_ALPHA, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, XBUTTON1,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT,
+    KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT,
+    PostThreadMessageW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, XBUTTON1,
 };
 
-use super::decode::{edge, park_point, wheel};
+use super::decode::{hooks_gone, park_point, repark, tell_lost, wheel, windows_move};
 use super::{Capture, Local, ScreenRect, Sink, Verdict};
 
 /// Posted to the capture thread: park the pointer (`wparam` 1) or let it go (0).
@@ -49,12 +53,14 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 struct State {
     sink: Sink,
     screens: Vec<ScreenRect>,
-    /// Where the pointer was at the last move seen at home.
-    last: (i32, i32),
     /// Where the pointer waits while away.
     park: Option<(i32, i32)>,
-    /// The system stopped showing this computer's input (told once).
-    lost: bool,
+    /// The system shows this computer's input to the hooks (see [`watch`]).
+    shown: bool,
+    /// Bringing the pointer home for that was said (see [`tell_lost`]).
+    told: bool,
+    /// The hooks saw a move since the last watch.
+    moved: bool,
 }
 
 /// This computer's screens, in physical pixels.
@@ -128,9 +134,16 @@ impl Capture for Win {
             return Err(anyhow!("the keyboard and mouse are already being captured"));
         }
         *STATE.lock().unwrap() =
-            Some(State { sink, screens: screens(), last: per_monitor(cursor), park: None, lost: false });
+            Some(State { sink, screens: screens(), park: None, shown: true, told: false, moved: false });
         let (tx, rx) = mpsc::channel();
-        let handle = std::thread::Builder::new().name("rdesk-capture".into()).spawn(move || run(tx))?;
+        let handle = match std::thread::Builder::new().name("rdesk-capture".into()).spawn(move || run(tx)) {
+            Ok(handle) => handle,
+            Err(e) => {
+                *STATE.lock().unwrap() = None;
+                ACTIVE.store(false, Ordering::SeqCst);
+                return Err(e.into());
+            }
+        };
         match rx.recv() {
             Ok(Ok(tid)) => {
                 *self.thread.lock().unwrap() = Some((tid, handle));
@@ -177,8 +190,8 @@ fn run(ready: mpsc::Sender<std::result::Result<u32, String>>) {
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let module = GetModuleHandleW(std::ptr::null());
-        let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0);
-        let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
+        let mut keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0);
+        let mut mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
         if keyboard.is_null() || mouse.is_null() {
             let e = std::io::Error::last_os_error();
             unhook(keyboard);
@@ -195,13 +208,18 @@ fn run(ready: mpsc::Sender<std::result::Result<u32, String>>) {
             match msg.message {
                 GRAB => grab(msg.wParam != 0, hider),
                 WARP => {
-                    let (x, y) = (msg.wParam as isize as i32, msg.lParam as i32);
-                    SetCursorPos(x, y);
-                    if let Some(s) = STATE.lock().unwrap().as_mut() {
-                        s.last = (x, y);
+                    SetCursorPos(msg.wParam as isize as i32, msg.lParam as i32);
+                }
+                WM_TIMER if msg.hwnd.is_null() => {
+                    if watch(hider) {
+                        // Windows takes away hooks it found slow, without a word: put them back.
+                        tracing::warn!("capture: the keyboard and mouse hooks were gone; putting them back");
+                        unhook(keyboard);
+                        unhook(mouse);
+                        keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0);
+                        mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
                     }
                 }
-                WM_TIMER if msg.hwnd.is_null() => watch(),
                 _ => {
                     DispatchMessageW(&msg);
                 }
@@ -234,49 +252,111 @@ fn grab(on: bool, hider: HWND) {
             s.park = Some(park);
             park
         };
-        // SAFETY: plain calls; `hider` is this thread's window (or null, then skipped).
-        unsafe {
-            SetCursorPos(park.0, park.1);
-            if !hider.is_null() {
-                SetWindowPos(
-                    hider,
-                    HWND_TOPMOST,
-                    park.0 - HIDER / 2,
-                    park.1 - HIDER / 2,
-                    HIDER,
-                    HIDER,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-        }
+        park_at(park, hider);
     } else {
         if !hider.is_null() {
             // SAFETY: this thread's window.
             unsafe { ShowWindow(hider, SW_HIDE) };
         }
-        let at = cursor();
         if let Some(s) = STATE.lock().unwrap().as_mut() {
             s.park = None;
-            s.last = at;
         }
     }
 }
 
-/// Every [`WATCH_MS`]: the screens as they are now, and whether the system still shows this
-/// computer's input (the lock screen and UAC prompts are on another desktop).
-fn watch() {
-    let shown = input_desktop_is_default();
-    let now = screens();
-    let mut guard = STATE.lock().unwrap();
-    let Some(s) = guard.as_mut() else { return };
-    if !now.is_empty() {
-        s.screens = now;
+/// Puts the parked pointer, and the window that hides it, on `at`.
+fn park_at(at: (i32, i32), hider: HWND) {
+    // SAFETY: plain calls; `hider` is this thread's window (or null, then skipped).
+    unsafe {
+        SetCursorPos(at.0, at.1);
+        if !hider.is_null() {
+            SetWindowPos(
+                hider,
+                HWND_TOPMOST,
+                at.0 - HIDER / 2,
+                at.1 - HIDER / 2,
+                HIDER,
+                HIDER,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
     }
-    if shown {
-        s.lost = false;
-    } else if !s.lost {
-        s.lost = true;
-        (s.sink)(Local::Lost);
+}
+
+/// Every [`WATCH_MS`]: the screens as they are now; whether the system still shows this
+/// computer's input (the lock screen and UAC prompts are on another desktop; keys to an
+/// administrator's window never reach the hooks); the parked pointer kept on its point.
+/// Returns whether the hooks are gone.
+fn watch(hider: HWND) -> bool {
+    let shown = input_desktop_is_default() && !foreground_is_elevated();
+    let now = screens();
+    let at = cursor();
+    let (gone, again) = {
+        let mut guard = STATE.lock().unwrap();
+        let Some(s) = guard.as_mut() else { return false };
+        if !now.is_empty() {
+            s.screens = now;
+        }
+        s.shown = shown;
+        if tell_lost(shown, s.park.is_some(), &mut s.told) {
+            (s.sink)(Local::Lost);
+        }
+        let gone = shown && hooks_gone(s.park, at, s.moved);
+        s.moved = false;
+        let again = if shown { s.park.and_then(|p| repark(&s.screens, p, at)) } else { None };
+        if let Some(p) = again {
+            s.park = Some(p);
+        }
+        (gone, again)
+    };
+    if let Some(p) = again {
+        park_at(p, hider);
+    }
+    gone
+}
+
+/// Whether the window in front belongs to a program running as administrator while this one
+/// does not: Windows keeps its keys from this program's hooks.
+fn foreground_is_elevated() -> bool {
+    fn elevated(process: HANDLE) -> Option<bool> {
+        // SAFETY: the token is opened and closed here; the answer is read into a local.
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut len = 0;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                (&raw mut e).cast(),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            );
+            CloseHandle(token);
+            (ok != 0).then_some(e.TokenIsElevated != 0)
+        }
+    }
+    // SAFETY: plain queries; the process is opened and closed here.
+    unsafe {
+        if elevated(GetCurrentProcess()) != Some(false) {
+            return false;
+        }
+        let window = GetForegroundWindow();
+        if window.is_null() {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            // Not even this much is allowed: a protected or elevated program.
+            return true;
+        }
+        let out = elevated(process) == Some(true);
+        CloseHandle(process);
+        out
     }
 }
 
@@ -425,24 +505,17 @@ fn mouse(msg: u32, m: &MSLLHOOKSTRUCT) -> Verdict {
     }
 }
 
-/// A move to `pt`: an offset from the parked point while away; at home, the move and, when
-/// it leaves the screens, the edge.
+/// A move to `pt`, measured from where the pointer is as it arrives (a low-level hook runs
+/// before the pointer moves), so a pointer something else moved still moves by the person's
+/// hand: see [`windows_move`].
 fn motion(pt: (i32, i32)) -> Verdict {
+    let from = cursor();
     let mut guard = STATE.lock().unwrap();
     let Some(s) = guard.as_mut() else { return Verdict::Pass };
-    if let Some(park) = s.park {
-        let (dx, dy) = (pt.0 - park.0, pt.1 - park.1);
-        if dx == 0 && dy == 0 {
-            return Verdict::Pass;
-        }
-        return (s.sink)(Local::Motion { dx, dy });
-    }
-    let (dx, dy) = (pt.0 - s.last.0, pt.1 - s.last.1);
-    s.last = pt;
-    let mut verdict = (s.sink)(Local::Motion { dx, dy });
-    if let Some((side, x, y)) = edge(&s.screens, pt, dx, dy) {
-        s.last = (x, y);
-        verdict = (s.sink)(Local::Edge { side, x, y });
+    s.moved = true;
+    let mut verdict = if s.park.is_some() { Verdict::Swallow } else { Verdict::Pass };
+    for ev in windows_move(&s.screens, s.park, pt, from, s.shown) {
+        verdict = (s.sink)(ev);
     }
     verdict
 }

@@ -165,12 +165,31 @@ async fn a_group_crosses_to_a_real_host_and_back() {
     );
     assert!(until(Duration::from_secs(5), || host.status().group.is_empty()).await);
 
-    // a_computer_without_capture_only_receives: it still joins and carries the mail.
+    // a_computer_whose_capture_will_not_start_only_receives: it still joins and carries the
+    // mail (another group's capture not yet let go, a Mac tap refused).
     let before = host.status().group_mail.len();
-    let running = driver::start(setup(Err("test".into())), &tokio::runtime::Handle::current()).unwrap();
+    let running = driver::start(setup(Ok(Arc::new(Refuses))), &tokio::runtime::Handle::current()).unwrap();
     assert!(until(Duration::from_secs(30), || host.status().group_mail.len() > before).await);
     assert_eq!(host.status().group_mail.last().unwrap().msg, GroupMsg::Start(plan.clone()));
     assert!(!running.state().leading);
     running.quit();
     host.shutdown().await;
+}
+
+/// A capture that will not start.
+struct Refuses;
+
+impl Capture for Refuses {
+    fn screens(&self) -> Vec<ScreenRect> {
+        vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }]
+    }
+    fn start(&self, _: rdesk_client::extend::capture::Sink) -> anyhow::Result<()> {
+        Err(anyhow::anyhow!("the keyboard and mouse are already being captured"))
+    }
+    fn grab(&self, _: bool) {}
+    fn warp(&self, _: i32, _: i32) {}
+    fn locks(&self) -> (bool, bool) {
+        (false, false)
+    }
+    fn stop(&self) {}
 }

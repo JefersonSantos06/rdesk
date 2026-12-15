@@ -137,7 +137,20 @@ pub fn start(setup: Setup, rt: &tokio::runtime::Handle) -> Result<Running> {
     let (tx, rx) = mpsc::unbounded_channel();
     let members: Members = Arc::new(Mutex::new(Vec::new()));
     let ended = Arc::new(AtomicBool::new(false));
-    let capture = match setup.capture {
+    let started = setup.capture.and_then(|capture| {
+        let (coord, tx) = (coord.clone(), tx.clone());
+        capture
+            .start(Box::new(move |ev| {
+                let (verdict, outs) = coord.lock().unwrap().local(ev);
+                if !outs.is_empty() {
+                    let _ = tx.send(Ev::Outs(outs));
+                }
+                verdict
+            }))
+            .map(|()| capture)
+            .map_err(|e| format!("{e:#}"))
+    });
+    let capture = match started {
         Ok(capture) => Some(capture),
         Err(why) => {
             (setup.notify)(tf!(
@@ -147,16 +160,6 @@ pub fn start(setup: Setup, rt: &tokio::runtime::Handle) -> Result<Running> {
             None
         }
     };
-    if let Some(capture) = &capture {
-        let (coord, tx) = (coord.clone(), tx.clone());
-        capture.start(Box::new(move |ev| {
-            let (verdict, outs) = coord.lock().unwrap().local(ev);
-            if !outs.is_empty() {
-                let _ = tx.send(Ev::Outs(outs));
-            }
-            verdict
-        }))?;
-    }
     let mut driver = Driver {
         me: setup.me,
         capture,

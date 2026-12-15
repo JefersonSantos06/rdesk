@@ -201,6 +201,9 @@ pub(super) fn alone(since: &mut Option<std::time::Instant>, group_sessions: usiz
 /// How long a group that ended here is remembered, so its late mail does not start it again.
 const REMEMBER_ENDED: Duration = Duration::from_secs(600);
 
+/// How long a new group waits for the one it replaces to let go of the keyboard and mouse.
+const LET_GO: Duration = Duration::from_secs(2);
+
 /// An invitation waiting for an answer.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Pending {
@@ -251,7 +254,13 @@ impl Extend {
     /// Starts `plan` here (from the arrangement, or joining someone's), leaving any other.
     pub(super) fn start(&mut self, plan: GroupPlan, here: &Here) -> Result<()> {
         self.pending = None;
-        self.quit();
+        if let Some(old) = self.quit() {
+            // Its capture lets go of the keyboard and mouse before this one takes them.
+            let until = std::time::Instant::now() + LET_GO;
+            while !old.ended() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         self.see(here);
         let capture: std::result::Result<Arc<dyn Capture>, String> =
             capture::open().map(Arc::from).map_err(|e| format!("{e:#}"));
@@ -289,11 +298,12 @@ impl Extend {
     }
 
     /// This computer leaves the group (the app is closing, or another group replaces it).
-    pub(super) fn quit(&mut self) {
-        if let Some(r) = self.running.take() {
-            self.remember_ended(r.state().id);
-            r.quit();
-        }
+    /// Leaves the group running here, if any; returns it, still ending.
+    pub(super) fn quit(&mut self) -> Option<Running> {
+        let r = self.running.take()?;
+        self.remember_ended(r.state().id);
+        r.quit();
+        Some(r)
     }
 
     fn remember_ended(&mut self, id: u64) {

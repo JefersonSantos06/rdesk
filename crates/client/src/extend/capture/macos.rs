@@ -14,7 +14,7 @@ use anyhow::{Result, anyhow};
 use rdesk_common::{INJECTED_MARK, t};
 use rdesk_proto::{Key, MouseButton};
 
-use super::decode::{edge, mac_button, mac_modifier_down, mac_scroll};
+use super::decode::{edge, mac_button, mac_modifier_down, mac_scroll, tell_lost};
 use super::{Capture, Local, ScreenRect, Sink, Verdict};
 
 #[repr(C)]
@@ -147,8 +147,8 @@ struct State {
     screens: Vec<ScreenRect>,
     /// The pointer is away: still and hidden here.
     grabbed: bool,
-    /// The system stopped showing this Mac's input (told once).
-    lost: bool,
+    /// Bringing the pointer home for Secure Input was said (see [`tell_lost`]).
+    told: bool,
 }
 
 fn permission_text() -> anyhow::Error {
@@ -261,7 +261,7 @@ impl Capture for Mac {
         if ACTIVE.swap(true, Ordering::SeqCst) {
             return Err(anyhow!("the keyboard and mouse are already being captured"));
         }
-        *STATE.lock().unwrap() = Some(State { sink, screens: screens(), grabbed: false, lost: false });
+        *STATE.lock().unwrap() = Some(State { sink, screens: screens(), grabbed: false, told: false });
         let (tx, rx) = mpsc::channel();
         let tap_thread = std::thread::Builder::new().name("rdesk-capture".into()).spawn(move || run(tx))?;
         let run_loop = match rx.recv() {
@@ -408,10 +408,7 @@ fn watch() {
     if !now.is_empty() {
         s.screens = now;
     }
-    if !secure {
-        s.lost = false;
-    } else if !s.lost {
-        s.lost = true;
+    if tell_lost(!secure, s.grabbed, &mut s.told) {
         (s.sink)(Local::Lost);
     }
 }
@@ -508,6 +505,9 @@ fn motion(at: (i32, i32), dx: i32, dy: i32) -> Verdict {
     let mut verdict = (s.sink)(Local::Motion { dx, dy });
     if !s.grabbed
         && let Some((side, x, y)) = edge(&s.screens, at, dx, dy)
+        // A password field holds the keyboard: the pointer stays where the keys go.
+        // SAFETY: a plain query.
+        && unsafe { IsSecureEventInputEnabled() } == 0
     {
         verdict = (s.sink)(Local::Edge { side, x, y });
     }

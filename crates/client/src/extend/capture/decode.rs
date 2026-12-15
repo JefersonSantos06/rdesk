@@ -3,6 +3,7 @@
 
 use rdesk_proto::MouseButton;
 
+use crate::extend::coordinator::Local;
 use crate::extend::geometry::{ScreenRect, Side};
 
 /// Whether a pointer move at home leaves this computer's screens, and where: `at` is where the
@@ -111,6 +112,80 @@ pub fn mac_scroll(axis1: f64, axis2: f64) -> (f32, f32) {
     (-axis2 as f32, axis1 as f32)
 }
 
+/// Whether to bring the pointer home now because the system hides this computer's input
+/// from rdesk (`shown` false: a password field, the lock screen, an administrator's window):
+/// once each time the pointer is away while it is hidden. `told` remembers it was said.
+pub fn tell_lost(shown: bool, away: bool, told: &mut bool) -> bool {
+    if shown || !away {
+        *told = false;
+        return false;
+    }
+    !std::mem::replace(told, true)
+}
+
+/// A Windows move to `pt`, the pointer being at `from` (where it really is as the move
+/// arrives). Parked away, only the move. At home, the move and, when it leaves the screens or
+/// pushes against the one outer side it rests on (Windows may have clipped it already), that
+/// edge, unless the system hides this computer's input (`shown` false), when it stays here.
+pub fn windows_move(
+    screens: &[ScreenRect],
+    park: Option<(i32, i32)>,
+    pt: (i32, i32),
+    from: (i32, i32),
+    shown: bool,
+) -> Vec<Local> {
+    let (dx, dy) = (pt.0 - from.0, pt.1 - from.1);
+    let moved = dx != 0 || dy != 0;
+    let mut out = Vec::new();
+    if moved {
+        out.push(Local::Motion { dx, dy });
+    }
+    if park.is_some() || !shown {
+        return out;
+    }
+    let found = if moved { edge(screens, pt, dx, dy) } else { resting(screens, pt) };
+    if let Some((side, x, y)) = found {
+        out.push(Local::Edge { side, x, y });
+    }
+    out
+}
+
+/// The one outer side a pointer at `at` rests on (none in a corner or between screens).
+fn resting(screens: &[ScreenRect], at: (i32, i32)) -> Option<(Side, i32, i32)> {
+    let r = screens.iter().find(|r| holds(r, at))?;
+    let open = |p: (i32, i32)| !screens.iter().any(|s| holds(s, p));
+    let (x, y) = at;
+    let sides = [
+        (Side::Left, x == r.x && open((x - 1, y))),
+        (Side::Right, i64::from(x) == i64::from(r.x) + i64::from(r.w) - 1 && open((x + 1, y))),
+        (Side::Top, y == r.y && open((x, y - 1))),
+        (Side::Bottom, i64::from(y) == i64::from(r.y) + i64::from(r.h) - 1 && open((x, y + 1))),
+    ];
+    let mut on = sides.iter().filter(|(_, on)| *on).map(|(side, _)| *side);
+    match (on.next(), on.next()) {
+        (Some(side), None) => Some((side, x, y)),
+        _ => None,
+    }
+}
+
+/// Where to park a parked pointer again, now at `at`: back on `park` if something moved it,
+/// or in the middle of a screen if `park`'s screen is gone; `None` when it is where it should be.
+pub fn repark(screens: &[ScreenRect], park: (i32, i32), at: (i32, i32)) -> Option<(i32, i32)> {
+    if screens.is_empty() {
+        return None;
+    }
+    if !screens.iter().any(|r| holds(r, park)) {
+        return Some(park_point(screens, at));
+    }
+    (at != park).then_some(park)
+}
+
+/// Whether Windows took the hooks away: the pointer, parked, moved (it is at `at`) while the
+/// hooks saw no move (`moved` false), so nothing held it.
+pub fn hooks_gone(park: Option<(i32, i32)>, at: (i32, i32), moved: bool) -> bool {
+    park.is_some_and(|p| p != at) && !moved
+}
+
 fn holds(r: &ScreenRect, p: (i32, i32)) -> bool {
     p.0 >= r.x
         && p.1 >= r.y
@@ -199,5 +274,75 @@ mod tests {
         assert_eq!(mac_modifier_down(0x36, 0x10_0000 | 0x10), Some(true), "right Cmd");
         assert_eq!(mac_modifier_down(0x3E, 0), Some(false), "right Control up");
         assert_eq!(mac_modifier_down(0x39, 0x1_0000), None, "Caps Lock is a press, not a hold");
+    }
+
+    #[test]
+    fn hidden_input_brings_the_pointer_home_each_time_it_is_away() {
+        let mut told = false;
+        // Hidden at home: nothing to bring back (crossing is refused instead).
+        assert!(!tell_lost(false, false, &mut told));
+        // Away while hidden (it crossed before the watch saw it): brought home, once.
+        assert!(tell_lost(false, true, &mut told));
+        assert!(!tell_lost(false, true, &mut told));
+        assert!(!tell_lost(false, false, &mut told));
+        // Away again, still hidden: again.
+        assert!(tell_lost(false, true, &mut told));
+        assert!(!tell_lost(true, true, &mut told));
+        assert!(tell_lost(false, true, &mut told));
+    }
+
+    #[test]
+    fn a_parked_pointer_moves_by_where_it_really_is() {
+        // Something moved the parked pointer (a monitor unplugged, the lock screen): the move
+        // is still read from where the pointer is, not from the park point.
+        assert_eq!(
+            windows_move(&ONE, Some((960, 540)), (103, 100), (100, 100), true),
+            vec![Local::Motion { dx: 3, dy: 0 }]
+        );
+        assert_eq!(windows_move(&ONE, Some((960, 540)), (960, 540), (960, 540), true), vec![]);
+    }
+
+    #[test]
+    fn a_pointer_resting_on_an_edge_and_pushed_crosses() {
+        // Windows clipped the push: the move goes nowhere, on the left edge.
+        assert_eq!(
+            windows_move(&ONE, None, (0, 500), (0, 500), true),
+            vec![Local::Edge { side: Side::Left, x: 0, y: 500 }]
+        );
+        // In a corner it is not known which way: nothing.
+        assert_eq!(windows_move(&ONE, None, (0, 0), (0, 0), true), vec![]);
+        // Between this computer's monitors there is no edge.
+        let two = [ScreenRect { x: -1920, y: 0, w: 1920, h: 1080 }, ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }];
+        assert_eq!(windows_move(&two, None, (0, 500), (0, 500), true), vec![]);
+    }
+
+    #[test]
+    fn a_move_at_home_and_past_the_edge() {
+        assert_eq!(windows_move(&ONE, None, (12, 10), (10, 10), true), vec![Local::Motion { dx: 2, dy: 0 }]);
+        assert_eq!(
+            windows_move(&ONE, None, (-3, 500), (0, 500), true),
+            vec![Local::Motion { dx: -3, dy: 0 }, Local::Edge { side: Side::Left, x: 0, y: 500 }]
+        );
+        // While the system hides this computer's input, the pointer does not cross.
+        assert_eq!(windows_move(&ONE, None, (-3, 500), (0, 500), false), vec![Local::Motion { dx: -3, dy: 0 }]);
+        assert_eq!(windows_move(&ONE, None, (0, 500), (0, 500), false), vec![]);
+    }
+
+    #[test]
+    fn a_parked_pointer_that_moved_unseen_means_the_hooks_are_gone() {
+        assert!(!hooks_gone(None, (5, 5), false));
+        assert!(!hooks_gone(Some((960, 540)), (960, 540), false));
+        // The hooks saw the moves (another program moved it): they are there.
+        assert!(!hooks_gone(Some((960, 540)), (970, 540), true));
+        assert!(hooks_gone(Some((960, 540)), (970, 540), false));
+    }
+
+    #[test]
+    fn a_parked_pointer_that_drifted_is_parked_again() {
+        assert_eq!(repark(&ONE, (960, 540), (960, 540)), None);
+        assert_eq!(repark(&ONE, (960, 540), (5, 5)), Some((960, 540)));
+        // Its screen is gone: the middle of one that is there.
+        let left = [ScreenRect { x: -1920, y: 0, w: 1920, h: 1080 }];
+        assert_eq!(repark(&left, (960, 540), (960, 540)), Some((-960, 540)));
     }
 }
