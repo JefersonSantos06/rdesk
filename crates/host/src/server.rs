@@ -74,6 +74,12 @@ struct Member {
 
 /// A keyboard-and-mouse group session may join beside the computer's one session: not while
 /// an AI agent works in it (`normal_alive`: that session has not ended).
+/// Who may be in a keyboard-and-mouse group: people. An AI agent works alone, in the
+/// computer's one session, never beside someone typing.
+fn may_join_group(new: Option<&TicketUser>) -> bool {
+    !new.is_some_and(|u| u.agent.is_some())
+}
+
 fn group_admits(normal: Option<&TicketUser>, normal_alive: bool) -> bool {
     !(normal_alive && normal.is_some_and(|u| u.agent.is_some()))
 }
@@ -852,6 +858,17 @@ impl Server {
             anyhow::anyhow!("{peer}: busy ({reason})")
         };
         if group {
+            if !may_join_group(authed.user.as_ref()) {
+                conn.close(close::DENIED, b"AI agents do not join keyboard-and-mouse groups");
+                self.reporter.event(
+                    tf!(
+                        "{who} (an AI agent) tried to join the keyboard-and-mouse group: refused",
+                        "{who} (um agente de IA) tentou entrar no grupo de teclado e mouse: recusado"
+                    ),
+                    true,
+                );
+                bail!("{peer}: an AI agent may not join a keyboard-and-mouse group");
+            }
             if !authed.perms.has(Perm::Input) {
                 conn.close(close::DENIED, b"no keyboard and mouse");
                 bail!("{peer}: a keyboard-and-mouse group session without keyboard and mouse");
@@ -1065,6 +1082,13 @@ mod tests {
         assert!(!group_admits(Some(&user(1, Some(7))), true));
         // An agent's session that ended holds nothing.
         assert!(group_admits(Some(&user(1, Some(7))), false));
+    }
+
+    #[test]
+    fn an_agent_does_not_join_a_group() {
+        assert!(!may_join_group(Some(&user(1, Some(7)))));
+        assert!(may_join_group(Some(&user(1, None))));
+        assert!(may_join_group(None), "a login without the server (password, key)");
     }
 
     #[test]
