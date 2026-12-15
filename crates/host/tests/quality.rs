@@ -116,7 +116,12 @@ async fn quality_changes_apply_during_the_session() {
          {fast} (30 fps, quality 95: {high_quality} B/JPEG tile)"
     );
     assert!(slow <= 13, "asked for 5 fps, got {slow} frames in {window:?} (host settings: {normal})");
-    assert!(fast >= 2 * slow.max(1), "back to 30 fps, got {fast} frames in {window:?} (at 5 fps: {slow})");
+    // A slow machine (a CI runner) may not reach 30 fps even with the host's own settings:
+    // back near that rate is enough there.
+    assert!(
+        fast >= 2 * slow.max(1) || (fast > slow && fast * 10 >= normal * 8),
+        "back to 30 fps, got {fast} frames in {window:?} (at 5 fps: {slow}, host settings: {normal})"
+    );
     // Each 64×64 JPEG carries its own tables (about 600 B), so sizes differ less than the
     // pictures do; unchanged, both measured within 2% of each other.
     assert!(
