@@ -1,5 +1,6 @@
 //! rdesk client: connection manager, viewer window and headless mode.
 
+pub mod agents;
 pub mod app;
 pub mod audio;
 pub mod headless;

@@ -38,6 +38,8 @@ pub struct Shared {
     pub reporter: crate::control::Reporter,
     /// Terminals that wait for their session to come back after a dropped link.
     pub shells: Arc<crate::shells::Shells>,
+    /// This computer's own switch for AI agents, as it is now.
+    pub agents: crate::agents::AgentsSwitch,
 }
 
 /// How a session ended: whether (and when) to lock the computer afterwards.
@@ -418,6 +420,8 @@ pub async fn run(
         let (activity, lock_on_end) = (activity.clone(), lock_on_end.clone());
         let (shells, session_id) = (shared.shells.clone(), auth.session_id);
         let (reporter, who) = (reporter.clone(), who.clone());
+        // Turning AI agents on or off here: a person who could do it by hand.
+        let switch = crate::agents::may_switch(agent, perms).then(|| shared.clone());
         tasks.spawn(async move {
             loop {
                 let (mut w, r) = match conn.accept_bi().await {
@@ -433,7 +437,7 @@ pub async fn run(
                 let (injector, settings_tx) = (injector.clone(), settings_tx.clone());
                 let (report_rx, capturer) = (report_rx.clone(), capturer.clone());
                 let (clipboard, clip_images) = (clipboard.clone(), clip_images.clone());
-                let shells = shells.clone();
+                let (shells, switch) = (shells.clone(), switch.clone());
                 tokio::spawn(async move {
                     let res: Result<()> = async {
                         match expect_msg::<_, StreamOpen>(&mut r, MAX_SMALL_MSG).await? {
@@ -569,6 +573,8 @@ pub async fn run(
                                     clip_images,
                                     who: who.clone(),
                                     lock_on_end,
+                                    switch,
+                                    reporter: reporter.clone(),
                                 };
                                 serve_extensions(&mut r, &mut w, ext).await
                             }
@@ -766,6 +772,9 @@ struct ExtCtx<'a> {
     who: String,
     /// Lock the computer when the session ends ([`ExtClient::LockOnEnd`] sets it).
     lock_on_end: Arc<AtomicBool>,
+    /// Where AI agents are turned on or off, when this session may ([`ExtClient::AllowAgents`]).
+    switch: Option<Arc<Shared>>,
+    reporter: crate::control::Reporter,
 }
 
 /// The extensions stream ([`StreamOpen::Extensions`]): the picture size limit, the pointer
@@ -776,7 +785,19 @@ where
     R: AsyncRead + Unpin,
 {
     use std::sync::atomic::AtomicU8;
-    let ExtCtx { settings, injector, perms, mut report, capturer, clipboard, clip_images, who, lock_on_end } = ctx;
+    let ExtCtx {
+        settings,
+        injector,
+        perms,
+        mut report,
+        capturer,
+        clipboard,
+        clip_images,
+        who,
+        lock_on_end,
+        switch,
+        reporter,
+    } = ctx;
     let (screen, input) = (perms.has(Perm::Screen), perms.has(Perm::Input));
     let (power, privacy) = (perms.has(Perm::Power), perms.has(Perm::Privacy));
     let can_lock = perms.has(Perm::Lock) && screen && crate::lock::supported();
@@ -845,6 +866,10 @@ where
     // Commands without a terminal, files written at a path (what AI agents use).
     if rev >= 9 && (perms.has(Perm::Terminal) || perms.has(Perm::Upload)) {
         features.push(Feature::Exec);
+    }
+    // Turning AI agents on or off here, for a person who could do it by hand.
+    if rev >= 10 && switch.is_some() {
+        features.push(Feature::AllowAgents);
     }
     write_msg(w, &ExtHost::Hello { rev: rev.min(EXT_REV), features }).await?;
     // What the session may do, in detail, for clients that know it.
@@ -993,6 +1018,40 @@ where
                     }
                 }
                 ExtClient::LockOnEnd { on } if can_lock => lock_on_end.store(on, Ordering::Release),
+                ExtClient::AllowAgents { on } => {
+                    let Some(shared) = switch.clone() else {
+                        let text = t!(
+                            "Only a person with the screen, keyboard and mouse and a terminal here may turn AI agents \
+                             on or off.",
+                            "Só uma pessoa com a tela, o teclado e o mouse e um terminal aqui pode ligar ou desligar \
+                             agentes de IA."
+                        );
+                        let _ = notices.send(ExtHost::Notice(text.into())).await;
+                        continue;
+                    };
+                    let r =
+                        tokio::task::spawn_blocking(move || shared.agents.set_allow(on).map(|a| (shared, a))).await?;
+                    match r {
+                        Ok((shared, a)) => {
+                            let text = if on {
+                                tf!("{who} turned AI agents on here", "{who} ligou os agentes de IA aqui")
+                            } else {
+                                tf!("{who} turned AI agents off here", "{who} desligou os agentes de IA aqui")
+                            };
+                            tracing::info!("{text}");
+                            reporter.event(text, false);
+                            let cap = a.ceiling().map(|p| p.intersect(shared.cfg.allow.ceiling()));
+                            let _ = notices.send(ExtHost::Agents(cap)).await;
+                        }
+                        Err(e) => {
+                            let text = tf!(
+                                "Could not change the AI agents setting: {e:#}",
+                                "Não foi possível mudar a configuração de agentes de IA: {e:#}"
+                            );
+                            let _ = notices.send(ExtHost::Notice(text)).await;
+                        }
+                    }
+                }
                 ExtClient::BlockInput { on } if privacy => {
                     let (rtx, rrx) = tokio::sync::oneshot::channel();
                     injector_local.send(InputCmd::BlockLocal(on, rtx));

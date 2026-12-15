@@ -241,7 +241,7 @@ rdesk connect casa --headless --frames 300     # teste de link: imprime RTT/fps/
 
 ## Agentes de IA (MCP)
 
-`rdesk mcp` é um servidor [MCP](https://modelcontextprotocol.io) (stdio) para um agente de IA, como o Claude Code, agir em computadores escolhidos: rodar comandos (saída, erros, código de saída e tempo limite), um terminal interativo, listar, ler, gravar e enviar arquivos, ver a tela, clicar e digitar, e túneis de porta. Serve para reproduzir um problema numa VM ou rodar testes em outro sistema.
+`rdesk mcp` é um servidor [MCP](https://modelcontextprotocol.io) (stdio) para um agente de IA (Claude Code, Codex, Cursor, Gemini CLI ou qualquer cliente MCP) agir em computadores escolhidos: rodar comandos (saída, erros, código de saída e tempo limite), um terminal interativo, listar, ler, gravar e enviar arquivos, ver a tela, clicar e digitar, e túneis de porta. Serve para reproduzir um problema numa VM ou rodar testes em outro sistema.
 
 Nada vem ligado. O agente só chega a um computador com as três coisas juntas:
 
@@ -249,19 +249,21 @@ Nada vem ligado. O agente só chega a um computador com as três coisas juntas:
 2. **agentes ligados para ele no servidor**, com um perfil de acesso (*Gerenciar acesso → Permitir agentes de IA (MCP)*, pelo dono ou um gestor);
 3. **agentes permitidos no próprio computador** (*Este computador → Segurança*, ou `[agents] allow = true` no `host.toml`, com um teto: tela, teclado e mouse, arquivos, terminal, túneis).
 
-A chave vem de `RDESK_AGENT_KEY` ou de um arquivo (`RDESK_AGENT_KEY_FILE`, `--key-file`), nunca da linha de comando:
+A tela da chave (no app) cuida dos três: salvar a chave liga o item 2 nos computadores que você gerencia, com o perfil escolhido ali; debaixo de cada chave aparece o que falta em cada computador, e **Ligar nele** liga o item 3 de longe, sem reiniciar o host, por uma sessão curta de quem já poderia fazê-lo à mão (tela, teclado e mouse, terminal; nunca um agente). **Usar neste computador** guarda a chave aqui, e aí qualquer cliente MCP só precisa de `rdesk mcp`, sem chave; **Adicionar ao Claude Code** é um atalho opcional.
 
-```sh
-claude mcp add rdesk --transport stdio --env RDESK_AGENT_KEY=rdagent_... -- rdesk mcp
+A chave vem de `RDESK_AGENT_KEY`, de um arquivo (`RDESK_AGENT_KEY_FILE`, `--key-file`) ou da guardada neste computador, nunca da linha de comando. Com ela guardada:
+
+```json
+{ "mcpServers": { "rdesk": { "command": "rdesk", "args": ["mcp"] } } }
 ```
 
-Ou num `.mcp.json`, com a chave no ambiente de quem usa:
+Em outro computador, com a chave no ambiente: `claude mcp add rdesk --transport stdio --env RDESK_AGENT_KEY=rdagent_... -- rdesk mcp`, ou num `.mcp.json`:
 
 ```json
 { "mcpServers": { "rdesk": { "command": "rdesk", "args": ["mcp"], "env": { "RDESK_AGENT_KEY": "${RDESK_AGENT_KEY}" } } } }
 ```
 
-O agente só vê as ferramentas que algum computador da chave permite, e cada chamada confere de novo. No computador, a sessão aparece como qualquer outra ("agente de IA *nome* de *e-mail*"), com Desconectar; *pedir permissão antes* vale também para agentes; um agente nunca derruba uma pessoa. Passo a passo e todas as ferramentas: [docs/guia/13-agentes-de-ia.md](docs/guia/13-agentes-de-ia.md).
+O agente só vê as ferramentas que algum computador da chave permite (quando isso muda, o cliente é avisado com `tools/list_changed`), e cada chamada confere de novo. No computador, a sessão aparece como qualquer outra ("agente de IA *nome* de *e-mail*"), com Desconectar; *pedir permissão antes* vale também para agentes; um agente nunca derruba uma pessoa. Passo a passo e todas as ferramentas: [docs/guia/13-agentes-de-ia.md](docs/guia/13-agentes-de-ia.md).
 
 ## Segurança
 

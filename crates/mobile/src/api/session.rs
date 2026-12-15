@@ -637,7 +637,7 @@ fn forward(shared: &Arc<Shared>, sink: &Arc<StreamSink<SessionEvent>>, e: UiEven
             SessionEvent { kind: EventKind::Reconnecting, text: reason, id: attempt, ..Default::default() }
         }
         // The phone app goes by the coarse access and the features for now.
-        UiEvent::Perms(_) => return,
+        UiEvent::Perms(_) | UiEvent::AgentsAllowed(_) => return,
         UiEvent::Extensions(f) => SessionEvent {
             kind: EventKind::Extensions,
             cursor_supported: f.contains(&rdesk_proto::Feature::Cursor),

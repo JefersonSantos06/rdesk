@@ -84,7 +84,12 @@ impl Server {
 
     /// What AI agents may do here at most (`None`: refused), for the server to show.
     pub(crate) fn agents_cap(&self) -> Option<rdesk_proto::Perms> {
-        self.shared.cfg.agents.ceiling().map(|p| p.intersect(self.shared.cfg.allow.ceiling()))
+        self.shared.agents.get().ceiling().map(|p| p.intersect(self.shared.cfg.allow.ceiling()))
+    }
+
+    /// AI agents were turned on or off here (the server must hear of it).
+    pub(crate) fn agents_changed(&self) -> &tokio::sync::Notify {
+        &self.shared.agents.changed
     }
 
     pub(crate) async fn in_session(&self) -> bool {
@@ -365,10 +370,11 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
     let shared = Arc::new(Shared {
         capturer: Capturer::spawn(opts.fake_capture),
         injector: Injector::spawn(opts.fake_input),
-        cfg: session_cfg,
         files_as_user: files_as_user(),
         reporter: reporter.clone(),
         shells: crate::shells::Shells::new(auth::RESUME_TTL, crate::shells::BACKLOG),
+        agents: crate::agents::AgentsSwitch::new(session_cfg.agents, true),
+        cfg: session_cfg,
     });
     match shared.capturer.monitors().await {
         Ok(m) if m.is_empty() && !opts.fake_capture && !crate::capture::screenless() => reporter.event(
@@ -626,7 +632,7 @@ impl Server {
         let mut auth_cfg = load_auth_config(self.host_fp, self.ticket.clone(), self.require_local)?;
         auth_cfg.direct = direct;
         auth_cfg.ceiling = self.shared.cfg.allow.ceiling();
-        auth_cfg.agents = self.shared.cfg.agents.ceiling();
+        auth_cfg.agents = self.shared.agents.get().ceiling();
         let monitors = self.screens().await;
         // No screen now: this session gets the terminal, files and tunnels, not a refusal.
         auth_cfg.screenless = monitors.is_empty();

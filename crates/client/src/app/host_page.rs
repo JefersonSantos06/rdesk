@@ -605,6 +605,16 @@ impl HostPage {
             self.check_service_mode();
             // Approval of an enrollment (or a terminal) may have registered it meanwhile.
             self.registration = Registration::load();
+            // AI agents may have been turned on or off from a session (the running host saved
+            // it): follow it, so that applying something else does not undo it.
+            if let Ok(disk) = admin::load_config()
+                && disk.agents.allow != self.saved_cfg.agents.allow
+            {
+                if self.cfg.agents.allow == self.saved_cfg.agents.allow {
+                    self.cfg.agents.allow = disk.agents.allow;
+                }
+                self.saved_cfg.agents.allow = disk.agents.allow;
+            }
         }
         if let Some(rx) = &self.service_job
             && let Ok(r) = rx.try_recv()

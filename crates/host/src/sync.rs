@@ -64,6 +64,11 @@ pub(crate) async fn run(reg: Registration, ep: Endpoint, server: Arc<Server>, re
                 requeue(&server, req);
                 continue;
             }
+            // AI agents turned on or off here: the server shows it, and lets agents in, at once.
+            _ = server.agents_changed().notified() => {
+                requeue(&server, req);
+                continue;
+            }
         };
         match reply {
             Ok(reply) => {

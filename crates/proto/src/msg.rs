@@ -466,6 +466,11 @@ pub enum ExtClient {
     /// when the link drops. Not when a newer session replaces it, nor when someone at the
     /// computer ends it. Sent again by each connection that wants it.
     LockOnEnd { on: bool },
+    /// Turn AI agents on or off in the computer's own settings (This computer → Security),
+    /// at once and without restarting it ([`Feature::AllowAgents`]): what a person with its
+    /// screen, keyboard and mouse and a terminal could do there by hand. Never from an
+    /// agent's session. Answered with [`ExtHost::Agents`], or a notice saying why not.
+    AllowAgents { on: bool },
 }
 
 /// One finger in [`ExtClient::Touch`]: the same `id` from when it touches until it lifts.
@@ -513,6 +518,9 @@ pub enum ExtHost {
     Notice(String),
     /// What this session may do, in detail (sent after `Hello` to clients of rev 6 on).
     Perms(crate::Perms),
+    /// What AI agents may do here at most now (`None`: the computer refuses them), after
+    /// [`ExtClient::AllowAgents`].
+    Agents(Option<crate::Perms>),
 }
 
 /// A pointer image: tightly packed RGBA (straight alpha), at most [`CursorShape::MAX`]
@@ -580,6 +588,8 @@ pub enum Feature {
     /// Commands run without a terminal ([`TermClient::Exec`]: their output and exit code
     /// apart), and files written at a given path ([`FileReq::PushTo`]): what AI agents use.
     Exec,
+    /// AI agents can be turned on or off here from this session ([`ExtClient::AllowAgents`]).
+    AllowAgents,
 }
 
 /// What [`ExtClient::Power`] asks for.
@@ -595,8 +605,8 @@ pub enum PowerAction {
 /// 2: second frame format, automatic quality, pointer image; 3: phones' system buttons and
 /// typing as text; 4: lock keys; 5: locking the computer; 6: the session's permissions;
 /// 7: terminals that outlive a dropped link; 8: moving the pointer by an offset; 9: commands
-/// without a terminal and files written at a path).
-pub const EXT_REV: u16 = 9;
+/// without a terminal and files written at a path; 10: turning AI agents on from a session).
+pub const EXT_REV: u16 = 10;
 
 /// The client's side of a terminal stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

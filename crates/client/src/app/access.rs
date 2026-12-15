@@ -500,9 +500,7 @@ fn agents_ui(ui: &mut Ui, d: &mut AccessDialog) {
     }
     ui.horizontal(|ui| {
         ui.label(t!("Agents get", "Agentes recebem"));
-        let mut g = Grant { profile: d.agent_profile, until: None };
-        profile_menu(ui, "agents", &d.profiles, &mut g, false, None);
-        d.agent_profile = g.profile;
+        agent_profile_menu(ui, "agents", &d.profiles, &mut d.agent_profile);
     });
     ui::caption(
         ui,
@@ -813,6 +811,18 @@ const ENDS: [(Option<i64>, &str, &str); 5] = [
     (Some(7 * 86_400), "for 7 days", "por 7 dias"),
     (Some(30 * 86_400), "for 30 days", "por 30 dias"),
 ];
+
+/// The access profile AI agents get on a computer, as a menu (also in an agent key's form).
+pub(super) fn agent_profile_menu(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    profiles: &[Profile],
+    profile: &mut i64,
+) {
+    let mut g = Grant { profile: *profile, until: None };
+    profile_menu(ui, salt, profiles, &mut g, false, None);
+    *profile = g.profile;
+}
 
 /// An access profile (and, with `ends`, how long) as a button sized to its text, with a
 /// menu; `manage` adds "can manage" (owner).

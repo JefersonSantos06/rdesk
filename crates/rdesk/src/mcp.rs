@@ -10,7 +10,12 @@
 //!
 //! The tools offered are only those that some computer of the key allows; each call checks
 //! that computer again (the server's listing, then the session's own permissions).
-//! Nothing here reads the key from the command line: `RDESK_AGENT_KEY`, or a file.
+//! The tool list follows the computers: when what they allow changes (agents turned on
+//! there, a computer added to the key), the client is told to list the tools again.
+//!
+//! Nothing here reads the key from the command line: `RDESK_AGENT_KEY`, a file, or the key
+//! saved on this computer ([`config::AGENT_KEY_FILE`]), so any MCP client's settings work
+//! with no key in them.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -53,14 +58,19 @@ const MAX_READ: u64 = 16 * 1024 * 1024;
 /// The picture is asked for at most this size (coordinates are in its pixels).
 const SCREEN_BOX: u32 = 1280;
 
-/// The key: from [`KEY_ENV`], else the file given (or named by [`KEY_FILE_ENV`]).
+/// How often the computers are looked at for a change of the tools, between calls.
+const WATCH_EVERY: Duration = Duration::from_secs(30);
+
+/// The key: from [`KEY_ENV`], else the file given (or named by [`KEY_FILE_ENV`]), else the
+/// one saved on this computer.
 pub fn read_key(file: Option<&Path>) -> Result<String> {
     if let Ok(k) = std::env::var(KEY_ENV)
         && !k.trim().is_empty()
     {
         return Ok(k.trim().to_string());
     }
-    let file = file.map(Path::to_path_buf).or_else(|| std::env::var_os(KEY_FILE_ENV).map(PathBuf::from));
+    let saved = config::config_path(config::AGENT_KEY_FILE).ok().filter(|p| p.is_file());
+    let file = file.map(Path::to_path_buf).or_else(|| std::env::var_os(KEY_FILE_ENV).map(PathBuf::from)).or(saved);
     if let Some(f) = file {
         let k = std::fs::read_to_string(&f).with_context(|| format!("reading the agent key from {}", f.display()))?;
         let k = k.trim();
@@ -70,7 +80,8 @@ pub fn read_key(file: Option<&Path>) -> Result<String> {
         return Ok(k.to_string());
     }
     bail!(
-        "no agent key: set {KEY_ENV} (or {KEY_FILE_ENV}, or --key-file) to a key made in the app, Settings → AI agents"
+        "no agent key: make one in the app (Settings → AI agents) and save it on this computer, or set {KEY_ENV} \
+         (or {KEY_FILE_ENV}, or --key-file)"
     )
 }
 
@@ -101,6 +112,8 @@ pub async fn run(key_file: Option<PathBuf>, server: Option<String>) -> Result<()
         shells: Mutex::new(HashMap::new()),
         next_shell: AtomicU32::new(1),
         temp: AtomicU32::new(0),
+        offered: Mutex::new(None),
+        peer: Mutex::new(None),
     }));
     let service = mcp.clone().serve(rmcp::transport::io::stdio()).await?;
     service.waiting().await?;
@@ -121,6 +134,11 @@ struct State {
     shells: Mutex<HashMap<u32, Arc<Shell>>>,
     next_shell: AtomicU32,
     temp: AtomicU32,
+    /// What the tools last listed were for (some computer allows it); `None`: not listed
+    /// yet, or the client was told to list them again.
+    offered: Mutex<Option<Perms>>,
+    /// The client, to tell it the tools changed.
+    peer: Mutex<Option<rmcp::service::Peer<RoleServer>>>,
 }
 
 /// What a session told us so far.
@@ -260,6 +278,7 @@ impl Mcp {
         let _one = self.0.listing.lock().await;
         match self.0.api.agent_computers().await {
             Ok(list) => {
+                self.follow_tools(&list);
                 // Sessions of computers the key no longer reaches end.
                 let reach: Vec<i64> = list.iter().filter(|c| c.blocked.is_none()).map(|c| c.id).collect();
                 self.0.remotes.lock().unwrap().retain(|id, _| reach.contains(id));
@@ -275,6 +294,32 @@ impl Mcp {
                 Err(format!("the rdesk server: {msg}"))
             }
         }
+    }
+
+    /// Tell the client to list the tools again when what the computers allow changed since
+    /// it last did (once, until it does).
+    fn follow_tools(&self, list: &[AgentComputer]) {
+        let now = allowed(list);
+        let changed = {
+            let mut offered = self.0.offered.lock().unwrap();
+            match *offered {
+                Some(o) if o != now => {
+                    *offered = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !changed {
+            return;
+        }
+        let Some(peer) = self.0.peer.lock().unwrap().clone() else { return };
+        tracing::info!("the computers allow something else now: the tools changed");
+        tokio::spawn(async move {
+            if let Err(e) = peer.notify_tool_list_changed().await {
+                tracing::debug!("telling the client the tools changed: {e}");
+            }
+        });
     }
 
     /// The computer an argument names (its number or name), if the key reaches it now.
@@ -856,7 +901,7 @@ impl Mcp {
 
 impl ServerHandler for Mcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_tool_list_changed().build())
             .with_server_info(Implementation::new("rdesk", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "rdesk reaches the computers this agent key was given. Start with list_computers: it says \
@@ -865,13 +910,31 @@ impl ServerHandler for Mcp {
             )
     }
 
+    async fn on_initialized(&self, ctx: rmcp::service::NotificationContext<RoleServer>) {
+        *self.0.peer.lock().unwrap() = Some(ctx.peer);
+        // Between calls too: a computer turned on for agents shows its tools without one.
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(WATCH_EVERY).await;
+                if me.0.peer.lock().unwrap().as_ref().is_none_or(|p| p.is_transport_closed()) {
+                    return;
+                }
+                if me.0.offered.lock().unwrap().is_some() {
+                    let _ = me.computers().await;
+                }
+            }
+        });
+    }
+
     async fn list_tools(
         &self,
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         // What some computer allows (all of them, offline or not, while the key reaches them).
-        let perms = self.computers().await.map_or(Perms::NONE, |l| l.iter().fold(Perms::NONE, |a, c| a.union(c.perms)));
+        let perms = self.computers().await.map_or(Perms::NONE, |l| allowed(&l));
+        *self.0.offered.lock().unwrap() = Some(perms);
         Ok(ListToolsResult::with_all_items(tools(perms)))
     }
 
@@ -1097,6 +1160,11 @@ fn tool(name: &'static str, desc: &'static str, schema: Arc<JsonObject>, read_on
 }
 
 /// The tools some computer of the key allows (`perms`: what they allow together).
+/// What some computer of the key allows agents.
+fn allowed(list: &[AgentComputer]) -> Perms {
+    list.iter().fold(Perms::NONE, |a, c| a.union(c.perms))
+}
+
 fn tools(perms: Perms) -> Vec<Tool> {
     let mut out = vec![tool(
         "list_computers",

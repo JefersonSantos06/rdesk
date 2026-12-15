@@ -78,6 +78,7 @@ rdesk connect "PC da sala" --headless --frames 300   # teste de conexão: mostra
 ```sh
 RDESK_AGENT_KEY=rdagent_... rdesk mcp        # servidor MCP (stdio) para um agente de IA
 rdesk mcp --key-file ~/.config/rdesk-agent   # a chave num arquivo (ou RDESK_AGENT_KEY_FILE)
+rdesk mcp                                    # a chave guardada neste computador (Usar neste computador, no app)
 ```
 
 A chave nunca vai como argumento. Veja [Agentes de IA](13-agentes-de-ia.md).

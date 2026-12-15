@@ -316,7 +316,9 @@ impl Db {
         }
         let Some(cap) = m.agent_cap else {
             return Ok(Err(
-                "this computer does not accept AI agents: turn them on there (This computer → Security)".into()
+                "this computer does not accept AI agents: turn them on there (This computer → Security), or from \
+                 the app (Settings → AI agents → Turn on there)"
+                    .into(),
             ));
         };
         perms = perms.intersect(cap);

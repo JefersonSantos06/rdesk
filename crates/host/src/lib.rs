@@ -1,6 +1,7 @@
 //! rdesk host: everything that runs on the machine being controlled.
 
 pub mod admin;
+pub mod agents;
 pub mod audio;
 pub mod autoq;
 pub mod capture;

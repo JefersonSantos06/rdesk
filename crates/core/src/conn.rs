@@ -107,6 +107,9 @@ pub enum UiEvent {
     /// after `Access`): sending or copying files, the clipboard, a terminal as
     /// administrator…
     Perms(rdesk_proto::Perms),
+    /// AI agents were turned on or off on the computer ([`ExtClient::AllowAgents`]): what they
+    /// may do there at most now (`None`: it refuses them).
+    AgentsAllowed(Option<rdesk_proto::Perms>),
     Monitors {
         monitors: Vec<MonitorInfo>,
         active: u32,
@@ -1663,6 +1666,7 @@ async fn extensions(
                     }
                     ExtHost::Notice(text) => notify(UiEvent::Notice(text)),
                     ExtHost::Perms(p) => notify(UiEvent::Perms(p)),
+                    ExtHost::Agents(p) => notify(UiEvent::AgentsAllowed(p)),
                     ExtHost::Hello { .. } => {}
                 }
             }
@@ -1685,6 +1689,7 @@ async fn extensions(
                     ExtClient::Touch(_) => can(Feature::MultiTouch),
                     ExtClient::Locks { .. } => can(Feature::LockKeys),
                     ExtClient::Lock | ExtClient::LockOnEnd { .. } => can(Feature::Lock),
+                    ExtClient::AllowAgents { .. } => can(Feature::AllowAgents),
                     ExtClient::Hello { .. } => false,
                 };
                 if allowed {

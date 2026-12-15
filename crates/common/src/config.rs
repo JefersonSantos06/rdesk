@@ -26,6 +26,10 @@ pub const AUTHORIZED_KEYS: &str = "authorized_keys";
 pub const HOST_KEY: &str = "host_id.key";
 pub const OPAQUE_SETUP: &str = "opaque_server_setup.bin";
 pub const OPAQUE_PASSWORD: &str = "password.opaque";
+/// The agent key saved on this computer (Settings → AI agents → Save on this computer):
+/// `rdesk mcp` uses it when its environment gives none, so an MCP client's settings need
+/// no key at all.
+pub const AGENT_KEY_FILE: &str = "agent.key";
 
 static CONFIG_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 

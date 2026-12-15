@@ -174,12 +174,15 @@ fn extensions_roundtrip() {
         ExtClient::Cursor { on: true },
         ExtClient::Locks { caps: true, num: Some(false) },
         ExtClient::Locks { caps: false, num: None },
+        ExtClient::AllowAgents { on: true },
     ] {
         assert_eq!(roundtrip(&m), m);
     }
     for m in [
         ExtHost::Hello { rev: EXT_REV, features: vec![Feature::MaxSize, Feature::Cursor, Feature::LockKeys] },
         ExtHost::Cursor { x: 65535, y: 0, visible: true },
+        ExtHost::Agents(Some(crate::Perms::TERMINAL)),
+        ExtHost::Agents(None),
     ] {
         assert_eq!(roundtrip(&m), m);
     }

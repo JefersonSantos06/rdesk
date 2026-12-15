@@ -193,9 +193,10 @@ enum Command {
         #[command(flatten)]
         auth: AuthArgs,
     },
-    /// An MCP server on standard input and output, for an AI agent (Claude Code and the like)
-    /// to act on the computers an agent key reaches. The key comes from RDESK_AGENT_KEY or a
-    /// file (never from the command line); make one in the app, Settings → AI agents.
+    /// An MCP server on standard input and output, for an AI agent (Claude Code, Codex, Cursor,
+    /// Gemini and the like) to act on the computers an agent key reaches. The key comes from
+    /// RDESK_AGENT_KEY, a file, or the one saved on this computer (never from the command
+    /// line); make one in the app, Settings → AI agents.
     #[cfg(feature = "client")]
     Mcp {
         /// A file holding the agent key (or RDESK_AGENT_KEY_FILE).

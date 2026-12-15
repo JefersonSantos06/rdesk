@@ -2761,6 +2761,8 @@ impl ApplicationHandler<UiEvent> for App {
                 tracing::warn!("host: {text}");
                 self.toasts.push_tone(text, Tone::Warning);
             }
+            // The window never asks for it (Settings → AI agents does, in a session of its own).
+            UiEvent::AgentsAllowed(_) => {}
             UiEvent::Perms(p) => {
                 self.perms = Some(p);
                 // The coarse access said everything: say what is left out.
