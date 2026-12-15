@@ -886,13 +886,19 @@ fn platform_backend() -> Result<Box<dyn Backend>> {
     if crate::wayland::active() {
         return Ok(Box::new(crate::wayland::Input::new()?));
     }
-    let enigo = enigo::Enigo::new(&enigo::Settings::default())
+    let enigo = enigo::Enigo::new(&enigo_settings())
         .map_err(|e| anyhow::anyhow!("{e:?} (macOS: grant Accessibility; Linux: needs an X11 session)"))?;
     Ok(Box::new(EnigoBackend {
         enigo,
         #[cfg(target_os = "linux")]
         x11: x11_locks::Locks::open(),
     }))
+}
+
+/// enigo as the host uses it: what it types carries rdesk's mark.
+#[cfg(all(desktop, not(windows)))]
+fn enigo_settings() -> enigo::Settings {
+    enigo::Settings { event_source_user_data: Some(rdesk_common::INJECTED_MARK), ..Default::default() }
 }
 
 #[cfg(all(desktop, not(windows)))]
@@ -1004,6 +1010,11 @@ impl Backend for EnigoBackend {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(desktop, not(windows)))]
+    #[test]
+    fn what_the_host_types_is_marked_as_rdesks() {
+        assert_eq!(super::enigo_settings().event_source_user_data, Some(rdesk_common::INJECTED_MARK));
+    }
     use super::*;
     use std::sync::{Arc, Mutex};
 

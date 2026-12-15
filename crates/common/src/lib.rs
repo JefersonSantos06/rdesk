@@ -19,6 +19,10 @@ pub mod transport;
 
 pub use rdesk_proto as proto;
 
+/// What rdesk's host marks the input it types with, where the system lets it (a Mac event's
+/// source user data), so this computer's own capture never takes it for a touch.
+pub const INJECTED_MARK: i64 = 0x7264_6573; // "rdes"
+
 /// Microseconds since an arbitrary process-wide epoch (for RTT pings).
 pub fn now_us() -> u64 {
     use std::sync::OnceLock;

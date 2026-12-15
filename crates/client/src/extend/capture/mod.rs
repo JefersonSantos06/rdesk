@@ -6,6 +6,10 @@ pub mod decode;
 mod windows;
 #[cfg(windows)]
 use windows as platform;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as platform;
 
 use std::sync::Mutex;
 
@@ -71,7 +75,7 @@ pub fn open() -> Result<Box<dyn Capture>> {
 }
 
 /// Systems without a capture yet.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use anyhow::{Result, anyhow};
     use rdesk_common::t;
