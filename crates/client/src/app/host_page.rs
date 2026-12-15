@@ -310,11 +310,16 @@ impl HostPage {
         self.handle.as_ref().is_some_and(|h| !h.is_finished())
     }
 
+    /// Someone is connected: the one session, or a keyboard-and-mouse group.
+    pub(super) fn in_use(&self) -> bool {
+        self.running() && who_is_on(&self.status()).is_some()
+    }
+
     /// One word for the tray: "on", "off", "in use", "waiting", "error" (shown, never compared).
     pub(super) fn summary(&self) -> String {
         let st = self.status();
-        match (&st.state, &st.session) {
-            (_, Some(s)) if self.running() => tf!("in use by {}", "em uso por {}", s.client),
+        match (&st.state, who_is_on(&st)) {
+            (_, Some(who)) if self.running() => tf!("in use by {}", "em uso por {}", who),
             (HostState::Starting, _) if st.enrollment.is_some() => {
                 t!("waiting for approval", "aguardando aprovação").into()
             }
@@ -720,10 +725,7 @@ impl HostPage {
             _ if !running => {
                 (Tone::Neutral, t!("Off: nobody can connect", "Desligado: ninguém consegue se conectar").into(), None)
             }
-            _ if st.session.is_some() => {
-                let who = st.session.as_ref().map(|s| s.client.clone()).unwrap_or_default();
-                (Tone::Warning, tf!("In use by {who}", "Em uso por {who}"), None)
-            }
+            _ if let Some(who) = who_is_on(st) => (Tone::Warning, tf!("In use by {who}", "Em uso por {who}"), None),
             HostState::Starting if st.enrollment.is_some() => {
                 (Tone::Warning, t!("Waiting for approval", "Aguardando aprovação").into(), st.enrollment.clone())
             }
@@ -848,6 +850,10 @@ impl HostPage {
         if st.session.is_some() && self.running() {
             ui.add_space(space::M);
             act = act.or(self.session_card(ui, st));
+        }
+        if !st.group.is_empty() && self.running() {
+            ui.add_space(space::M);
+            act = act.or(self.group_card(ui, st));
         }
         if !self.has_password && self.keys.is_empty() && !self.is_registered(st) && !self.by_service() {
             ui.add_space(space::M);
@@ -1063,6 +1069,46 @@ impl HostPage {
                     }
                 },
             );
+        });
+        act
+    }
+
+    /// Keyboard-and-mouse group sessions: who, from where, and a way to end them.
+    fn group_card(&mut self, ui: &mut Ui, st: &HostStatus) -> Option<Act> {
+        let p = ui::pal(ui);
+        let now = unix(SystemTime::now());
+        let mut act = None;
+        tinted_card(ui, Tone::Warning, |ui| {
+            ui::caption(ui, t!("Keyboard-and-mouse group", "Grupo de teclado e mouse"));
+            for (i, s) in st.group.iter().enumerate() {
+                let from =
+                    tf!("from {} · connected {}", "de {} · conectado {}", s.peer, directory::ago(unix(s.since), now));
+                tall_row(
+                    ui,
+                    |ui| {
+                        ui::avatar(ui, &s.client, 40.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui::truncate(ui, RichText::new(&s.client).size(ui::size::SECTION).strong());
+                            ui.add(egui::Label::new(RichText::new(&from).size(ui::size::SMALL).color(p.muted)).wrap());
+                        });
+                    },
+                    |ui| {
+                        // One button ends them all (as the notice bar's): on the first row.
+                        if i == 0
+                            && ui::danger(ui, t!("Disconnect", "Desconectar"))
+                                .on_hover_text(t!(
+                                    "End every session on this computer; the others will not reconnect",
+                                    "Encerra todas as sessões neste computador; os outros não vão reconectar"
+                                ))
+                                .clicked()
+                        {
+                            let names = st.group.iter().map(|s| s.client.as_str()).collect::<Vec<_>>().join(", ");
+                            act = Some(Act::Open(Dialog::Disconnect(names)));
+                        }
+                    },
+                );
+            }
         });
         act
     }
@@ -3363,6 +3409,12 @@ fn mac_permissions_banner(ui: &mut Ui) {
     );
 }
 
+/// Who is connected here: the one session's client, then the keyboard-and-mouse group's.
+fn who_is_on(st: &HostStatus) -> Option<String> {
+    let names: Vec<&str> = st.session.iter().chain(&st.group).map(|s| s.client.as_str()).collect();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
 #[cfg(test)]
 mod sample {
     use std::collections::VecDeque;
@@ -3505,6 +3557,21 @@ mod sample {
             events: events(8),
             ..Default::default()
         }
+    }
+
+    /// Someone in a keyboard-and-mouse group, and nobody in the one session: still in use.
+    #[test]
+    fn a_group_alone_shows_the_computer_in_use() {
+        let member = SessionInfo { client: "bia@exemplo.com.br".into(), terminals: 0, admin_terminals: 0, ..session() };
+        let st = HostStatus { group: vec![member], ..on_registered() };
+        let p = HostPage::sample(st.clone(), true, false);
+        assert!(p.in_use());
+        assert!(p.summary().contains("bia@exemplo.com.br"), "{}", p.summary());
+        let (tone, line, _) = p.headline(&st);
+        assert!(matches!(tone, Tone::Warning) && line.contains("bia@exemplo.com.br"), "{line}");
+
+        let idle = HostPage::sample(on_registered(), true, false);
+        assert!(!idle.in_use());
     }
 
     pub(super) fn session() -> SessionInfo {

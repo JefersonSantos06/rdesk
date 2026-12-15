@@ -287,10 +287,9 @@ impl App {
         #[cfg(feature = "host")]
         let host = {
             let p = ui::palette_for(true);
-            let st = self.host.status();
             let color = if !self.host.running() {
                 p.muted
-            } else if st.session.is_some() {
+            } else if self.host.in_use() {
                 p.warning
             } else {
                 p.success

@@ -77,7 +77,7 @@ struct Member {
 /// Who may be in a keyboard-and-mouse group: people. An AI agent works alone, in the
 /// computer's one session, never beside someone typing.
 fn may_join_group(new: Option<&TicketUser>) -> bool {
-    !new.is_some_and(|u| u.agent.is_some())
+    new.is_none_or(|u| u.agent.is_none())
 }
 
 fn group_admits(normal: Option<&TicketUser>, normal_alive: bool) -> bool {
