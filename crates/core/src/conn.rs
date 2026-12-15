@@ -1106,16 +1106,28 @@ async fn once(
     }
 }
 
+/// What a session taken over by a newer one says, from the host's close reason (who took
+/// over, when the host says).
+fn replaced_message(reason: &[u8]) -> String {
+    match transport::taken_over_by(reason) {
+        Some(who) => tf!(
+            "{who} took over this computer; this session was closed.",
+            "{who} assumiu este computador; esta sessão foi fechada."
+        ),
+        None => t!(
+            "Another rdesk client connected to this host; this session was closed.",
+            "Outro cliente rdesk se conectou a este host; esta sessão foi fechada."
+        )
+        .into(),
+    }
+}
+
 /// What to do after the connection under a session ended (it did not end by quitting).
 fn session_end(conn: &Connection) -> End {
     match conn.close_reason() {
-        Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::REPLACED => End::Fatal(
-            t!(
-                "Another rdesk client connected to this host; this session was closed.",
-                "Outro cliente rdesk se conectou a este host; esta sessão foi fechada."
-            )
-            .into(),
-        ),
+        Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::REPLACED => {
+            End::Fatal(replaced_message(&a.reason))
+        }
         Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::KICKED && &a.reason[..] == b"idle" => {
             End::Fatal(
                 t!(
@@ -1967,6 +1979,19 @@ pub fn take_updates(view: &SharedView) -> Update {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replaced_names_who_took_over() {
+        let m = replaced_message(&rdesk_common::transport::taken_over_reason("ana@example.com"));
+        assert!(m.contains("ana@example.com"), "{m}");
+    }
+
+    #[test]
+    fn replaced_without_a_name_is_generic() {
+        let m = replaced_message(b"replaced by a newer session");
+        assert!(!m.contains("replaced by a newer session"), "{m}");
+        assert!(m.contains("rdesk"), "{m}"); // today's "Another rdesk client connected…" text
+    }
 
     fn tile(v: u8) -> Vec<u8> {
         vec![v; (rdesk_proto::TILE * rdesk_proto::TILE * 4) as usize]

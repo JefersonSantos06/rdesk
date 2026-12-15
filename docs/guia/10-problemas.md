@@ -91,8 +91,10 @@ Só funciona em computadores Windows com o **serviço** instalado (e pelo menu *
 - Internet fraca de um dos lados limita tudo: o rdesk baixa o fps em vez de atrasar a
   imagem.
 
-**…a sessão caiu com "outro cliente conectou"**
-Só cabe uma sessão por computador. Alguém (ou você, de outro lugar) conectou depois.
+**…a sessão caiu com "Fulano assumiu este computador"**
+Só cabe uma sessão por computador, e quem conecta depois assume: Fulano (ou você, de outro
+lugar) conectou depois. Um agente de IA nunca faz isso com uma pessoa. Com um computador de
+versão anterior, o aviso é "outro cliente conectou", sem o nome.
 
 **…a sessão caiu com "encerrada pelo computador"**
 Quem está na frente do computador clicou em **Encerrar** (ou em *Desconectar*), ou o seu
