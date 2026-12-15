@@ -262,6 +262,19 @@ async fn sharing_controls_access_and_unsharing_kicks() {
         }
         other => panic!("unexpected close: {other:?}"),
     }
+    // Had Bia's link died before she heard it, her client would reconnect on its own (same
+    // endpoint, a fresh ticket): that must not take the computer back from Ana.
+    let (ticket, _) = bia_api.ticket(reg.machine_id, ep.id().as_bytes()).await.unwrap();
+    let c_bia = transport::connect(&ep, id, None, &net, Duration::from_secs(10)).await.unwrap();
+    let (mut w, mut r) = c_bia.conn.open_bi().await.unwrap();
+    let mut as_bia = ClientAuth { ticket: Some(ticket), ..as_bia };
+    let _ = auth::client_handshake(&mut r, &mut w, c_bia.ek, c_bia.host_fingerprint, &mut as_bia).await;
+    let reason = tokio::time::timeout(Duration::from_secs(15), c_bia.conn.closed()).await.expect("Bia not refused");
+    match reason {
+        ConnectionError::ApplicationClosed(a) => assert_eq!(a.error_code, close::BUSY),
+        other => panic!("unexpected close: {other:?}"),
+    }
+    assert!(c_ana.conn.close_reason().is_none(), "Ana lost the computer");
     c_ana.conn.close(close::NORMAL, b"");
     ana_ep.close().await;
 

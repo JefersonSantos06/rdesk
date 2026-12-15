@@ -48,15 +48,42 @@ struct Current {
     task: tokio::task::JoinHandle<()>,
     /// Who the server's ticket let in.
     user: Option<TicketUser>,
+    /// The client's endpoint (it keeps it across its own reconnects).
+    endpoint: [u8; 32],
+    /// Endpoints of sessions this one (or the ones it replaced) took over from: their clients
+    /// may not have heard it and keep reconnecting on their own; they must not take it back.
+    displaced: Vec<[u8; 32]>,
 }
 
 /// Whether a new session (`new`) may take the computer over from the one there now (`old`);
 /// `None` is a login without the server (this computer's own password or key), a person.
-/// Anyone takes over, except that an AI agent never pushes a person out: it waits for them
-/// to finish, while a person takes over from an agent.
+/// A person takes over from anyone; an AI agent only from itself (its old link half-dead): it
+/// waits for a person, or another agent, to finish.
 fn may_take_over(old: Option<&TicketUser>, new: Option<&TicketUser>) -> bool {
-    let is_agent = |u: Option<&TicketUser>| u.is_some_and(|u| u.agent.is_some());
-    !is_agent(new) || is_agent(old)
+    match new {
+        Some(n) if n.agent.is_some() => old.is_some_and(|o| o.identity() == n.identity()),
+        _ => true,
+    }
+}
+
+/// Whether a session from endpoint `new_ep` may take the computer from the live one, which
+/// is `old_user`'s and has displaced the endpoints in `displaced`. On top of
+/// [`may_take_over`]: an endpoint that was taken over is a client reconnecting on its own (it
+/// did not hear it), and a resumed session skips the question to the person at the computer,
+/// so it may only come back in place of the same person.
+fn admits(
+    old_user: Option<&TicketUser>,
+    displaced: &[[u8; 32]],
+    new: Option<&TicketUser>,
+    new_ep: &[u8; 32],
+    resume: bool,
+) -> bool {
+    let same_person = match (old_user, new) {
+        (Some(a), Some(b)) => a.identity() == b.identity(),
+        (None, None) => true,
+        _ => false,
+    };
+    !displaced.contains(new_ep) && (!resume || same_person) && may_take_over(old_user, new)
 }
 
 pub(crate) struct Server {
@@ -689,32 +716,33 @@ impl Server {
         drop(_permit);
         transport::raise_stream_limits(&conn);
 
-        // One session at a time, and the newer one takes over ([`may_take_over`]): the one
-        // there is told who did. Only an AI agent waits for a person to finish.
+        // One session at a time, and the newer one takes over ([`admits`]): the one there is
+        // told who did. An AI agent waits for whoever is there to finish, and a client that was
+        // taken over does not take the computer back by reconnecting on its own. Checked again
+        // just before taking over: the question to the person at the computer can take a while.
         let who = match &authed.user {
             Some(u) => u.label(),
             None => authed.client_name.clone(),
         };
+        let resume = matches!(authed.kind, AuthKind::Resume);
         let label_of = |old: &Current| old.user.as_ref().map(|a| a.label()).unwrap_or_else(|| t!("someone", "alguém").into());
-        {
-            let cur = self.current.lock().await;
-            if let Some(old) = cur.as_ref()
-                && !old.task.is_finished()
-                && !may_take_over(old.user.as_ref(), authed.user.as_ref())
-            {
-                let label = label_of(old);
-                let reason = tf!("in use by {}", "em uso por {}", label);
-                self.reporter.event(
-                    tf!(
-                        "{who} tried to connect while {} is connected",
-                        "{who} tentou conectar enquanto {} está conectado",
-                        label
-                    ),
-                    false,
-                );
-                conn.close(close::BUSY, reason.as_bytes());
-                bail!("{peer}: busy ({reason})");
-            }
+        let in_the_way = |cur: &Option<Current>| {
+            cur.as_ref()
+                .filter(|old| !old.task.is_finished())
+                .filter(|old| !admits(old.user.as_ref(), &old.displaced, authed.user.as_ref(), &peer_id, resume))
+                .map(label_of)
+        };
+        let busy = |label: String| {
+            let reason = tf!("in use by {}", "em uso por {}", label);
+            self.reporter.event(
+                tf!("{who} tried to connect while {} is connected", "{who} tentou conectar enquanto {} está conectado", label),
+                false,
+            );
+            conn.close(close::BUSY, reason.as_bytes());
+            anyhow::anyhow!("{peer}: busy ({reason})")
+        };
+        if let Some(label) = in_the_way(&*self.current.lock().await) {
+            return Err(busy(label));
         }
         // Asking the person at the computer: not for a reconnect. The server's ticket may
         // require it whatever this computer's setting: then nobody there, or no answer in
@@ -736,12 +764,22 @@ impl Server {
             }
         }
         let mut cur = self.current.lock().await;
+        if let Some(label) = in_the_way(&cur) {
+            return Err(busy(label));
+        }
+        let mut displaced = Vec::new();
         if let Some(old) = cur.take() {
             tracing::info!("new session from {peer} replaces the previous one");
-            if !old.task.is_finished() && old.session_id != authed.session_id {
-                let label = label_of(&old);
-                self.reporter
-                    .event(tf!("{who} took over from {label}", "{who} assumiu no lugar de {label}"), false);
+            if !old.task.is_finished() {
+                displaced = old.displaced.clone();
+                if old.endpoint != peer_id {
+                    displaced.push(old.endpoint);
+                }
+                if old.session_id != authed.session_id {
+                    let label = label_of(&old);
+                    self.reporter
+                        .event(tf!("{who} took over from {label}", "{who} assumiu no lugar de {label}"), false);
+                }
             }
             old.conn.close(close::REPLACED, &transport::taken_over_reason(&who));
             let _ = tokio::time::timeout(Duration::from_secs(2), old.task).await;
@@ -834,7 +872,7 @@ impl Server {
                 .push(rdesk_proto::api::AccessRecord { ended_at: Some(unix_now()), ..end_record });
             me.sync_now.notify_one();
         });
-        *cur = Some(Current { conn, session_id, task, user });
+        *cur = Some(Current { conn, session_id, task, user, endpoint: peer_id, displaced });
         self.sync_now.notify_one();
         Ok(())
     }
@@ -869,6 +907,38 @@ mod tests {
     #[test]
     fn a_person_takes_over_from_an_agent() {
         assert!(may_take_over(Some(&user(1, Some(7))), Some(&user(2, None))));
+    }
+
+    #[test]
+    fn an_agent_does_not_take_over_from_another_agent() {
+        assert!(!may_take_over(Some(&user(1, Some(7))), Some(&user(1, Some(8)))));
+        assert!(!may_take_over(Some(&user(1, Some(7))), Some(&user(2, Some(8)))));
+    }
+
+    const OLD_EP: [u8; 32] = [1; 32];
+    const NEW_EP: [u8; 32] = [2; 32];
+
+    #[test]
+    fn a_displaced_endpoint_does_not_take_the_computer_back() {
+        // Bia's client lost the link before hearing she was replaced, and reconnects on its
+        // own (same endpoint) while Ana is still there.
+        assert!(!admits(Some(&user(2, None)), &[OLD_EP], Some(&user(1, None)), &OLD_EP, false));
+        // A new connection of hers (a new endpoint) still takes over.
+        assert!(admits(Some(&user(2, None)), &[OLD_EP], Some(&user(1, None)), &NEW_EP, false));
+    }
+
+    #[test]
+    fn a_resume_takes_over_only_from_the_same_person() {
+        assert!(!admits(Some(&user(2, None)), &[], Some(&user(1, None)), &NEW_EP, true));
+        assert!(!admits(Some(&user(2, None)), &[], None, &NEW_EP, true));
+        assert!(admits(Some(&user(1, None)), &[], Some(&user(1, None)), &NEW_EP, true));
+        assert!(admits(None, &[], None, &NEW_EP, true));
+    }
+
+    #[test]
+    fn admits_follows_who_may_take_over() {
+        assert!(admits(Some(&user(1, None)), &[], Some(&user(2, None)), &NEW_EP, false));
+        assert!(!admits(Some(&user(1, None)), &[], Some(&user(2, Some(8))), &NEW_EP, false));
     }
 
     #[test]

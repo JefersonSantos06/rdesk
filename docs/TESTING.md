@@ -106,7 +106,8 @@ Rodar para cada par cliente → host relevante: **Mac → Windows**, **Linux →
 - [ ] Suspender o notebook e acordar: volta sozinho.
 - [ ] Linux: `sudo tc qdisc add dev eth0 root netem loss 10% delay 80ms` → imagem lenta mas sem latência crescente; `tc qdisc del dev eth0 root` volta ao normal.
 - [ ] Segurar Ctrl e derrubar a conexão: ao reconectar nenhuma tecla fica presa no host.
-- [ ] Conectar de um segundo cliente: o primeiro recebe "Another rdesk client connected…" e não tenta reconectar.
+- [ ] Conectar de um segundo cliente: o primeiro recebe "<quem> took over this computer…" e não tenta reconectar.
+- [ ] Suspender o notebook conectado, assumir o computador de outro cliente e acordar o notebook: ele recebe "em uso por …" e não toma o computador de volta.
 
 ## Tela
 - [ ] Monitor primário aparece primeiro; troca de monitor pelo menu funciona.

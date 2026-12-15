@@ -134,9 +134,10 @@ A qualidade, o tamanho, o som e o bloqueio ao terminar ficam **lembrados para ca
 computador**: a próxima janela dele começa como você a deixou. Os padrões para os outros (e
 *Esquecer*) ficam em *Configurações → Sessões remotas*.
 
-Se outra pessoa já estiver conectada, a sua conexão é recusada com "em uso por …" (a sessão
-dela não cai). Se o dono ligou *Pedir permissão antes de cada sessão*, quem estiver lá precisa
-permitir.
+Se outra pessoa já estiver conectada, você assume o computador: a sessão dela é fechada com o
+aviso "*seu nome* assumiu este computador". Se o dono ligou *Pedir permissão antes de
+cada sessão*, quem estiver lá precisa permitir antes. Só um agente de IA espera: ele recebe
+"em uso por …" enquanto houver alguém conectado.
 
 ### Arquivos
 
