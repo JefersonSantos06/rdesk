@@ -11,8 +11,8 @@ use rdesk_common::config::{AuthPref, HostConfig, HostEntry, NetworkConfig, Trans
 use rdesk_common::transport::{self, Connection, ConnectionError, Endpoint, Role, close};
 use rdesk_host::{HostHandle, HostState, Reporter, RunOpts};
 use rdesk_proto::{
-    EXT_REV, ExtClient, ExtHost, Feature, InputEvent, Key, MAX_CONTROL_MSG, MouseButton, ScreenRect, Side, StreamOpen,
-    expect_msg, read_msg, write_msg,
+    EXT_REV, ExtClient, ExtHost, Feature, GroupMsg, InputEvent, Key, MAX_CONTROL_MSG, MouseButton, ScreenRect, Side,
+    StreamOpen, expect_msg, read_msg, write_msg,
 };
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -232,10 +232,30 @@ async fn group_sessions_live_beside_the_normal_one() {
     assert_eq!(pushed, Some((Side::Left, 0, 300)));
     assert_eq!(host.handle.status().group.len(), 3);
     // The normal session hears neither.
-    let (_nw, mut nr) = extensions(&normal).await;
+    let (mut nw, mut nr) = extensions(&normal).await;
     if let Some(m) = next(&mut nr, Duration::from_secs(1)).await {
         assert!(!matches!(m, ExtHost::Screens { .. } | ExtHost::EdgePush { .. }), "the normal session got {m:?}");
     }
+
+    // group_mail_reaches_the_hosts_status: a group session's mail lands in the host's status,
+    // with who sent it; a normal session's does not.
+    let (mut gw, mut gr) = g2.open_bi().await.unwrap();
+    write_msg(&mut gw, &StreamOpen::Extensions).await.unwrap();
+    write_msg(&mut gw, &ExtClient::Hello { rev: EXT_REV }).await.unwrap();
+    let ExtHost::Hello { features, .. } = expect_msg::<_, ExtHost>(&mut gr, MAX_CONTROL_MSG).await.unwrap() else {
+        panic!("no hello")
+    };
+    assert!(features.contains(&Feature::GroupMail), "{features:?}");
+    write_msg(&mut nw, &ExtClient::Group(GroupMsg::Stop { id: 6 })).await.unwrap();
+    write_msg(&mut gw, &ExtClient::Group(GroupMsg::Stop { id: 7 })).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while host.handle.status().group_mail.is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mail = host.handle.status().group_mail;
+    assert_eq!(mail.len(), 1, "{mail:?}");
+    assert_eq!((mail[0].seq, mail[0].from_user, &mail[0].msg), (1, None, &GroupMsg::Stop { id: 7 }));
+    assert!(mail[0].from.contains("group-test"), "{}", mail[0].from);
 
     // a_group_session_reconnecting_replaces_itself: the first group client again.
     let g1_again = login(&host, &g1_ep, rdesk_proto::ALPN_GROUP).await;

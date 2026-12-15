@@ -176,6 +176,7 @@ pub async fn run(
         Kind::Normal => auth.access,
         Kind::Group(_) => perms.access(),
     };
+    let from_user = auth.user.as_ref().map(|u| u.user_id);
     let (owner, group) = match kind {
         Kind::Normal => (input::NORMAL, false),
         Kind::Group(o) => (o, true),
@@ -638,6 +639,7 @@ pub async fn run(
                                     clipboard,
                                     clip_images,
                                     who: who.clone(),
+                                    from_user,
                                     lock_on_end,
                                     switch,
                                     reporter: reporter.clone(),
@@ -847,6 +849,8 @@ struct ExtCtx<'a> {
     group: bool,
     /// Whose input this session's is ([`input::NORMAL`] for the normal session).
     owner: input::Owner,
+    /// Its account on the server, for the group mail it brings.
+    from_user: Option<i64>,
     /// This computer's screens, for a group session.
     screens: watch::Receiver<Vec<ScreenRect>>,
     reporter: crate::control::Reporter,
@@ -875,6 +879,7 @@ where
         group,
         owner,
         screens,
+        from_user,
     } = ctx;
     let (screen, input) = (perms.has(Perm::Screen), perms.has(Perm::Input));
     let (power, privacy) = (perms.has(Perm::Power), perms.has(Perm::Privacy));
@@ -952,6 +957,10 @@ where
     // A keyboard-and-mouse group: the screens, edge pushes, entering at a point.
     if rev >= 11 && group {
         features.push(Feature::Group);
+    }
+    // Mail for this computer's app about the group.
+    if rev >= 12 && group {
+        features.push(Feature::GroupMail);
     }
     write_msg(w, &ExtHost::Hello { rev: rev.min(EXT_REV), features }).await?;
     // What the session may do, in detail, for clients that know it.
@@ -1141,6 +1150,7 @@ where
                 ExtClient::Touch(points) if input => injector_local.send(InputCmd::Touch(points)),
                 ExtClient::Locks { caps, num } if input => injector_local.send(InputCmd::Locks { caps, num }),
                 ExtClient::EnterAt { x, y } if group && input => injector_local.enter_at(owner, x, y),
+                ExtClient::Group(msg) if group => reporter.group_mail(who.clone(), from_user, msg),
                 ExtClient::Lock if can_lock => {
                     if let Err(e) = tokio::task::spawn_blocking(crate::lock::lock).await? {
                         let text = tf!("Could not lock it: {e:#}", "Não foi possível bloqueá-lo: {e:#}");

@@ -78,11 +78,30 @@ pub struct HostStatus {
     /// Keyboard-and-mouse group sessions, beside `session`.
     #[serde(default)]
     pub group: Vec<SessionInfo>,
+    /// Mail for this computer's app from keyboard-and-mouse group sessions, newest last; at
+    /// most [`MAX_GROUP_MAIL`].
+    #[serde(default)]
+    pub group_mail: Vec<GroupMail>,
     /// Newest last; at most [`MAX_EVENTS`].
     pub events: VecDeque<HostEvent>,
 }
 
 pub const MAX_EVENTS: usize = 100;
+
+pub const MAX_GROUP_MAIL: usize = 16;
+
+/// Mail a group session brought for this computer's app ([`rdesk_proto::ExtClient::Group`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupMail {
+    /// Numbered from 1 by this host process: the app takes each once.
+    pub seq: u64,
+    pub at: SystemTime,
+    /// Who sent it, as the session shows them.
+    pub from: String,
+    /// Their account on the server (`None`: a login without it).
+    pub from_user: Option<i64>,
+    pub msg: rdesk_proto::GroupMsg,
+}
 
 /// Where the server writes its status; cheap to clone.
 #[derive(Clone)]
@@ -152,6 +171,16 @@ impl Reporter {
     }
 
     /// The keyboard-and-mouse group sessions now.
+    /// Mail from a group session for this computer's app.
+    pub fn group_mail(&self, from: String, from_user: Option<i64>, msg: rdesk_proto::GroupMsg) {
+        self.update(|st| {
+            let seq = st.group_mail.last().map_or(1, |m| m.seq + 1);
+            st.group_mail.push(GroupMail { seq, at: SystemTime::now(), from, from_user, msg });
+            let extra = st.group_mail.len().saturating_sub(MAX_GROUP_MAIL);
+            st.group_mail.drain(..extra);
+        });
+    }
+
     pub fn group(&self, list: Vec<SessionInfo>) {
         self.update(|st| st.group = list);
     }

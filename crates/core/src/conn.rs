@@ -1134,7 +1134,7 @@ async fn once(
                 _ => transport::close_summary(&conn),
             };
             tracing::warn!("session lost after {} s: {why}", dialed.elapsed().as_secs());
-            session_end(&conn)
+            session_end(&conn, &opts.name)
         }
     }
 }
@@ -1155,24 +1155,30 @@ fn replaced_message(reason: &[u8]) -> String {
     }
 }
 
+/// A session the host ended ([`close::KICKED`]), by its reason.
+fn kicked_end(reason: &[u8], host: &str) -> End {
+    End::Fatal(match reason {
+        b"idle" => t!(
+            "The session ended after a while with no activity (a setting of that computer).",
+            "A sessão terminou depois de um tempo sem atividade (um ajuste daquele computador)."
+        )
+        .into(),
+        // A keyboard-and-mouse group session, when an AI agent took the computer's one session.
+        b"agent" => tf!(
+            "An AI agent started working on {host}: it left the keyboard-and-mouse group.",
+            "Um agente de IA começou a trabalhar em {host}: ele saiu do grupo de teclado e mouse."
+        ),
+        _ => t!("The session was ended from the host computer.", "A sessão foi encerrada no computador host.").into(),
+    })
+}
+
 /// What to do after the connection under a session ended (it did not end by quitting).
-fn session_end(conn: &Connection) -> End {
+fn session_end(conn: &Connection, host: &str) -> End {
     match conn.close_reason() {
         Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::REPLACED => {
             End::Fatal(replaced_message(&a.reason))
         }
-        Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::KICKED && &a.reason[..] == b"idle" => {
-            End::Fatal(
-                t!(
-                    "The session ended after a while with no activity (a setting of that computer).",
-                    "A sessão terminou depois de um tempo sem atividade (um ajuste daquele computador)."
-                )
-                .into(),
-            )
-        }
-        Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::KICKED => End::Fatal(
-            t!("The session was ended from the host computer.", "A sessão foi encerrada no computador host.").into(),
-        ),
+        Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::KICKED => kicked_end(&a.reason, host),
         Some(ConnectionError::ApplicationClosed(a)) if a.error_code == close::DENIED => End::Fatal(
             t!(
                 "The person at that computer did not allow the connection.",
@@ -1738,6 +1744,7 @@ async fn extensions(
                     ExtClient::Lock | ExtClient::LockOnEnd { .. } => can(Feature::Lock),
                     ExtClient::AllowAgents { .. } => can(Feature::AllowAgents),
                     ExtClient::EnterAt { .. } => can(Feature::Group),
+                    ExtClient::Group(_) => can(Feature::GroupMail),
                     ExtClient::Hello { .. } => false,
                 };
                 if allowed {
@@ -2015,6 +2022,14 @@ pub fn take_updates(view: &SharedView) -> Update {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_taking_over_says_so() {
+        match kicked_end(b"agent", "casa") {
+            End::Fatal(m) => assert!(m.contains("AI agent") || m.contains("agente de IA"), "{m}"),
+            _ => panic!("an agent taking over is retried"),
+        }
+    }
 
     #[test]
     fn group_unsupported_is_final() {

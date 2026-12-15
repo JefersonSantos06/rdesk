@@ -275,5 +275,31 @@ fn group_variants_come_after_the_older_ones() {
         tag(encode(&ExtClient::AllowAgents { on: true }).unwrap()) + 1
     );
     assert_eq!(ALPN_GROUP, b"rdesk-group/1");
-    assert_eq!(EXT_REV, 11);
+}
+
+#[test]
+fn group_mail_round_trips() {
+    let plan = GroupPlan {
+        id: 7,
+        members: vec![
+            GroupPlace { host: [1; 32], name: "Este Mac".into(), x: 0, y: 0 },
+            GroupPlace { host: [2; 32], name: "Casa".into(), x: -1920, y: 120 },
+        ],
+    };
+    for m in [GroupMsg::Start(plan), GroupMsg::Lead { id: 7, by: [2; 32] }, GroupMsg::Stop { id: 7 }] {
+        let m = ExtClient::Group(m);
+        assert_eq!(roundtrip(&m), m);
+    }
+}
+
+/// Group mail comes after everything from rev 11.
+#[test]
+fn group_mail_comes_after_rev_11() {
+    let tag = |b: Vec<u8>| b[4];
+    assert_eq!(tag(encode(&Feature::GroupMail).unwrap()), tag(encode(&Feature::Group).unwrap()) + 1);
+    assert_eq!(
+        tag(encode(&ExtClient::Group(GroupMsg::Stop { id: 1 })).unwrap()),
+        tag(encode(&ExtClient::EnterAt { x: 0, y: 0 }).unwrap()) + 1
+    );
+    assert_eq!(EXT_REV, 12);
 }

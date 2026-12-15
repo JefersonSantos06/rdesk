@@ -474,6 +474,9 @@ pub enum ExtClient {
     /// A group session's pointer comes onto this computer here, in the coordinates of
     /// [`ExtHost::Screens`] ([`Feature::Group`]).
     EnterAt { x: i32, y: i32 },
+    /// Mail for the app on this computer about a keyboard-and-mouse group
+    /// ([`Feature::GroupMail`]); the host only passes it on.
+    Group(GroupMsg),
 }
 
 /// One finger in [`ExtClient::Touch`]: the same `id` from when it touches until it lifts.
@@ -541,6 +544,35 @@ pub enum Side {
     Right,
     Top,
     Bottom,
+}
+
+/// A computer in a keyboard-and-mouse group, and where its screen coordinates start in the
+/// group's arrangement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupPlace {
+    /// Its host ID.
+    pub host: [u8; 32],
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// A keyboard-and-mouse group: its computers, as arranged by whoever started it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupPlan {
+    pub id: u64,
+    pub members: Vec<GroupPlace>,
+}
+
+/// Mail between the apps of a keyboard-and-mouse group ([`ExtClient::Group`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupMsg {
+    /// The group starts (again, when the arrangement changes or a computer comes back).
+    Start(GroupPlan),
+    /// The computer `by` is being used now: it leads.
+    Lead { id: u64, by: [u8; 32] },
+    /// The group ends, everywhere.
+    Stop { id: u64 },
 }
 
 /// A screen, in the coordinates the computer's pointer moves in.
@@ -623,6 +655,9 @@ pub enum Feature {
     /// ([`ExtHost::Screens`]), edge pushes ([`ExtHost::EdgePush`]) and entering at a point
     /// ([`ExtClient::EnterAt`]). Listed only to group sessions.
     Group,
+    /// Mail for this computer's app about the group ([`ExtClient::Group`]). Listed only to
+    /// group sessions.
+    GroupMail,
 }
 
 /// What [`ExtClient::Power`] asks for.
@@ -639,8 +674,9 @@ pub enum PowerAction {
 /// typing as text; 4: lock keys; 5: locking the computer; 6: the session's permissions;
 /// 7: terminals that outlive a dropped link; 8: moving the pointer by an offset; 9: commands
 /// without a terminal and files written at a path; 10: turning AI agents on from a session;
-/// 11: group sessions: screens, edge pushes, entering at a point).
-pub const EXT_REV: u16 = 11;
+/// 11: group sessions: screens, edge pushes, entering at a point; 12: group mail between
+/// apps, through the hosts).
+pub const EXT_REV: u16 = 12;
 
 /// The client's side of a terminal stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
