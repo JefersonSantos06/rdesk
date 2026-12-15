@@ -14,6 +14,8 @@ mod autostart;
 mod computers;
 #[cfg(feature = "host")]
 mod extend;
+#[cfg(feature = "host")]
+mod extend_panel;
 #[cfg(test)]
 pub(crate) mod gallery;
 mod groups;
@@ -51,6 +53,8 @@ pub(crate) enum AppCmd {
     Quit,
     ToggleHost,
     CopyFingerprint,
+    /// The keyboard-and-mouse group: stop it if it runs, else open its panel.
+    Group,
 }
 
 /// The pages of the window. A page asks to show another by setting its `go_to`.
@@ -134,6 +138,12 @@ struct App {
     /// A keyboard-and-mouse group here.
     #[cfg(feature = "host")]
     extend: extend::Extend,
+    /// The arrangement panel, while open.
+    #[cfg(feature = "host")]
+    extend_panel: Option<extend_panel::Panel>,
+    /// This system can capture the keyboard and mouse.
+    #[cfg(feature = "host")]
+    extend_capture: bool,
     settings: settings::SettingsPage,
     tray: Option<tray::Tray>,
     toasts: Toasts,
@@ -205,6 +215,10 @@ impl App {
             host,
             #[cfg(feature = "host")]
             extend: extend::Extend::new(ctx.clone()),
+            #[cfg(feature = "host")]
+            extend_panel: None,
+            #[cfg(feature = "host")]
+            extend_capture: crate::extend::capture::available(),
             settings: settings::SettingsPage::new(exe.clone()),
             visible: !hidden || tray.is_none(),
             local_mode,
@@ -221,9 +235,24 @@ impl App {
 
     /// The group mail this computer's host brought, and the group running here.
     #[cfg(feature = "host")]
-    fn poll_group(&mut self) {
-        let Some(me) = self.host.me() else { return };
+    fn poll_group(&mut self, ctx: &egui::Context) {
         let mail = self.host.group_mail();
+        let asked = self.extend.pending.is_some();
+        let toasts = self.with_here(|extend, here| extend.poll(&mail, here)).unwrap_or_default();
+        for text in toasts {
+            self.toasts.push(text, false);
+        }
+        // Someone asks: the window shows, even from the tray.
+        if !asked && self.extend.pending.is_some() && !self.visible {
+            self.show_window(ctx);
+        }
+        self.host.set_fast_status(self.extend.running());
+    }
+
+    /// `f` with how this app sees itself, once its host runs.
+    #[cfg(feature = "host")]
+    fn with_here<R>(&mut self, f: impl FnOnce(&mut extend::Extend, &extend::Here) -> R) -> Option<R> {
+        let me = self.host.me()?;
         let (machines, session, rt) = (self.computers.machine_list(), self.account.session().cloned(), self.host.rt());
         let here = extend::Here {
             me,
@@ -232,10 +261,90 @@ impl App {
             machines: &machines,
             rt: &rt,
         };
-        for text in self.extend.poll(&mail, &here) {
-            self.toasts.push(text, false);
+        Some(f(&mut self.extend, &here))
+    }
+
+    /// This computer's name in a group.
+    #[cfg(feature = "host")]
+    fn my_name(&self) -> String {
+        self.host.this_machine.as_ref().map(|m| m.name.clone()).unwrap_or_else(rdesk_common::local_hostname)
+    }
+
+    /// Opens the arrangement panel.
+    #[cfg(feature = "host")]
+    fn open_extend(&mut self) {
+        let Some(me) = self.host.me() else { return };
+        let size = crate::extend::capture::open()
+            .map(|c| {
+                let s = c.screens();
+                let w =
+                    s.iter().map(|r| r.x + r.w as i32).max().unwrap_or(1920) - s.iter().map(|r| r.x).min().unwrap_or(0);
+                let h =
+                    s.iter().map(|r| r.y + r.h as i32).max().unwrap_or(1080) - s.iter().map(|r| r.y).min().unwrap_or(0);
+                (w, h)
+            })
+            .unwrap_or((1920, 1080));
+        let may_join = self.may_join(me);
+        self.extend_panel =
+            Some(extend_panel::Panel::open((me, self.my_name()), size, &extend::Saved::load(), &may_join));
+    }
+
+    /// The computers on now whose keyboard and mouse this account may use.
+    #[cfg(feature = "host")]
+    fn may_join(&self, me: [u8; 32]) -> Vec<([u8; 32], String)> {
+        let list = self.computers.machine_list();
+        list.iter()
+            .filter(|m| m.online)
+            .filter_map(|m| rdesk_common::config::parse_host_id(&m.endpoint_id).ok().map(|h| (h, m)))
+            .filter(|(h, _)| *h != me && extend::dialable(&list, h).is_some())
+            .map(|(h, m)| (h, m.name.clone()))
+            .collect()
+    }
+
+    /// The arrangement panel and the invitation, over the page.
+    #[cfg(feature = "host")]
+    fn group_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(me) = self.host.me() {
+            let may_join = self.may_join(me);
+            let running = self.extend.running();
+            let action = self.extend_panel.as_mut().and_then(|p| p.show(ctx, running, &may_join));
+            let me = (me, self.my_name());
+            match action {
+                Some(extend_panel::Action::Start(saved)) => {
+                    if let Err(e) = saved.save() {
+                        self.toasts.push(format!("{e:#}"), true);
+                    }
+                    let id = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(1, |d| d.as_nanos() as u64);
+                    let plan = saved.plan(id, me, &self.computers.machine_list());
+                    if let Some(Err(e)) = self.with_here(|extend, here| extend.start(plan, here)) {
+                        self.toasts.push(format!("{e:#}"), true);
+                    }
+                }
+                Some(extend_panel::Action::Replan(saved)) => {
+                    let _ = saved.save();
+                    if let Some(st) = self.extend.state() {
+                        self.extend.replan(saved.plan(st.id, me, &self.computers.machine_list()));
+                    }
+                }
+                Some(extend_panel::Action::Stop) => self.extend.stop(),
+                Some(extend_panel::Action::Close) => self.extend_panel = None,
+                None => {}
+            }
         }
-        self.host.set_fast_status(self.extend.running());
+        let Some(pending) = self.extend.pending.clone() else { return };
+        let me = self.host.me().unwrap_or_default();
+        let (who, names) = (pending.who.clone(), extend::others(&pending.plan, me));
+        match extend_panel::invite(ctx, &who, &names) {
+            Some(true) => {
+                if let Some(Err(e)) = self.with_here(|extend, here| extend.accept(here)) {
+                    self.toasts.push(format!("{e:#}"), true);
+                }
+            }
+            Some(false) => self.extend.decline(),
+            None => {}
+        }
     }
 
     fn show_window(&mut self, ctx: &egui::Context) {
@@ -266,6 +375,16 @@ impl App {
                     self.host.toggle();
                 } else {
                     self.show_window(ctx);
+                }
+            }
+            AppCmd::Group =>
+            {
+                #[cfg(feature = "host")]
+                if self.extend.running() {
+                    self.extend.stop();
+                } else {
+                    self.show_window(ctx);
+                    self.open_extend();
                 }
             }
             AppCmd::CopyFingerprint => {
@@ -590,7 +709,7 @@ impl eframe::App for App {
             self.computers.this_host = self.host.this_id();
             self.computers.this_registered = self.host.registration_text();
             self.host.this_machine = self.computers.this_machine();
-            self.poll_group();
+            self.poll_group(ctx);
             if std::mem::take(&mut self.computers.register_here) {
                 self.host.ask_register();
             }
@@ -602,8 +721,24 @@ impl eframe::App for App {
                 self.page = Page::Computers;
             }
             let (summary, on) = (self.host.summary(), self.host.running());
+            self.computers.extend_available = self.extend_capture && on && !self.extend.running();
+            if std::mem::take(&mut self.computers.open_extend) {
+                self.open_extend();
+            }
+            let extend = match self.extend.state() {
+                Some(st) => tray::Extend::On(
+                    st.members
+                        .iter()
+                        .filter(|(h, ..)| Some(*h) != self.host.me())
+                        .map(|(_, n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                None if self.extend_capture && on => tray::Extend::Off,
+                None => tray::Extend::Unavailable,
+            };
             if let Some(t) = &mut self.tray {
-                t.update(&summary, on);
+                t.update(&summary, on, extend);
             }
         }
 
@@ -706,6 +841,8 @@ impl eframe::App for App {
         if let Some(page) = wanted {
             self.go(page, &ctx);
         }
+        #[cfg(feature = "host")]
+        self.group_dialogs(&ctx);
         self.toasts.show(&ctx);
     }
 

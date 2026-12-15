@@ -46,6 +46,8 @@ fn all() -> Vec<Screen> {
     v.extend(super::add_computer::gallery());
     #[cfg(feature = "host")]
     v.extend(super::host_page::gallery());
+    #[cfg(feature = "host")]
+    v.extend(super::extend_panel::gallery());
     v.extend(super::account::gallery());
     v.extend(super::settings::gallery());
     v.extend(super::groups::gallery());

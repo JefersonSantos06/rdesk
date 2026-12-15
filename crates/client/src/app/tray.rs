@@ -7,7 +7,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use rdesk_common::i18n::{self, Lang};
-use rdesk_common::t;
+use rdesk_common::{t, tf};
 
 use super::AppCmd;
 
@@ -18,9 +18,23 @@ pub struct Tray {
     status: MenuItem,
     toggle: MenuItem,
     fingerprint: MenuItem,
+    group_status: MenuItem,
+    group: MenuItem,
     quit: MenuItem,
-    /// What the menu shows now: the host summary, whether it is on, and the language.
-    last: Option<(String, bool, Lang)>,
+    /// What the menu shows now: the host summary, whether it is on, the keyboard-and-mouse
+    /// group, and the language.
+    last: Option<(String, bool, Extend, Lang)>,
+}
+
+/// The keyboard-and-mouse group, as the tray shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Extend {
+    /// It cannot run here now.
+    Unavailable,
+    /// It may be started.
+    Off,
+    /// It runs, with these computers.
+    On(String),
 }
 
 impl Tray {
@@ -31,6 +45,8 @@ impl Tray {
         let status = MenuItem::with_id("status", "", false, None);
         let toggle = MenuItem::with_id("toggle", "", host_supported, None);
         let fp = MenuItem::with_id("fingerprint", "", host_supported, None);
+        let group_status = MenuItem::with_id("group-status", "", false, None);
+        let group = MenuItem::with_id("group", "", false, None);
         let quit = MenuItem::with_id("quit", "", true, None);
         let menu = Menu::new();
         menu.append_items(&[
@@ -39,6 +55,9 @@ impl Tray {
             &status,
             &toggle,
             &fp,
+            &PredefinedMenuItem::separator(),
+            &group_status,
+            &group,
             &PredefinedMenuItem::separator(),
             &quit,
         ])
@@ -60,6 +79,7 @@ impl Tray {
                 "open" => AppCmd::Show,
                 "toggle" => AppCmd::ToggleHost,
                 "fingerprint" => AppCmd::CopyFingerprint,
+                "group" => AppCmd::Group,
                 "quit" => AppCmd::Quit,
                 _ => return,
             };
@@ -77,19 +97,29 @@ impl Tray {
                 ctx.request_repaint();
             }
         }));
-        let mut tray = Self { icon, open, status, toggle, fingerprint: fp, quit, last: None };
-        tray.update(t!("off", "desligado"), false);
+        let mut tray = Self { icon, open, status, toggle, fingerprint: fp, group_status, group, quit, last: None };
+        tray.update(t!("off", "desligado"), false, Extend::Unavailable);
         Ok(tray)
     }
 
     /// Reflect the host state in the menu and tooltip (cheap to call every frame).
     #[cfg_attr(not(feature = "host"), allow(dead_code))]
-    pub fn update(&mut self, summary: &str, host_on: bool) {
-        let now = (summary.to_string(), host_on, i18n::lang());
+    pub fn update(&mut self, summary: &str, host_on: bool, extend: Extend) {
+        let now = (summary.to_string(), host_on, extend, i18n::lang());
         if self.last.as_ref() == Some(&now) {
             return;
         }
-        if self.last.as_ref().is_none_or(|l| l.2 != now.2) {
+        let extend = &now.2;
+        self.group_status.set_text(match extend {
+            Extend::On(names) => tf!("Keyboard and mouse: {names}", "Teclado e mouse: {names}"),
+            _ => t!("Keyboard and mouse: not shared", "Teclado e mouse: não compartilhados").into(),
+        });
+        self.group.set_text(match extend {
+            Extend::On(_) => t!("Stop the group", "Parar o grupo"),
+            _ => t!("Extend keyboard and mouse…", "Estender teclado e mouse…"),
+        });
+        self.group.set_enabled(*extend != Extend::Unavailable);
+        if self.last.as_ref().is_none_or(|l| l.3 != now.3) {
             self.open.set_text(t!("Open rdesk", "Abrir o rdesk"));
             self.fingerprint.set_text(t!("Copy host ID", "Copiar o ID do host"));
             self.quit.set_text(t!("Quit rdesk", "Sair do rdesk"));

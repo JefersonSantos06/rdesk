@@ -507,6 +507,10 @@ pub(super) struct Computers {
     pub(super) this_registered: Option<String>,
     /// Asks the This computer page to register it, or to unregister it (taken by the window).
     pub(super) register_here: bool,
+    /// The keyboard-and-mouse group can be started here (set by the app).
+    pub(super) extend_available: bool,
+    /// The person asked for the arrangement panel.
+    pub(super) open_extend: bool,
     pub(super) unregister_here: bool,
     /// The app restarts as administrator: quit (taken by the window).
     pub(super) quit_requested: bool,
@@ -553,6 +557,8 @@ impl Computers {
             this_host: None,
             this_registered: None,
             register_here: false,
+            extend_available: false,
+            open_extend: false,
             unregister_here: false,
             quit_requested: false,
             limit: None,
@@ -1135,6 +1141,16 @@ impl Computers {
                 });
             },
             |ui| {
+                if self.extend_available
+                    && ui::secondary(ui, ui::with_icon(icons::KEYBOARD, t!("Extend keyboard and mouse…", "Estender teclado e mouse…")))
+                        .on_hover_text(t!(
+                            "Use this keyboard and mouse on your other computers too: the pointer crosses to them by the screen edges.",
+                            "Use este teclado e mouse nos seus outros computadores também: o ponteiro passa para eles pelas bordas da tela."
+                        ))
+                        .clicked()
+                {
+                    self.open_extend = true;
+                }
                 if ui::secondary(ui, ui::with_icon(icons::PLUS, t!("Add", "Adicionar")))
                     .on_hover_text(t!("Add a computer", "Adicionar um computador"))
                     .clicked()
