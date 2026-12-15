@@ -152,6 +152,8 @@ pub(super) struct Here<'a> {
     pub loaded: bool,
     /// Keyboard-and-mouse group sessions into this computer now.
     pub group_sessions: usize,
+    /// The person's "swap Cmd and Ctrl" setting.
+    pub swap_cmd_ctrl: bool,
 }
 
 /// What to do with a piece of group mail.
@@ -251,7 +253,8 @@ impl Extend {
         self.pending = None;
         self.quit();
         self.see(here);
-        let capture: Option<Arc<dyn Capture>> = capture::open().ok().map(Arc::from);
+        let capture: std::result::Result<Arc<dyn Capture>, String> =
+            capture::open().map(Arc::from).map_err(|e| format!("{e:#}"));
         let (machines, session) = (self.machines.clone(), self.session.clone());
         let dial = Box::new(move |p: &GroupPlace| {
             let list = machines.lock().unwrap();
@@ -263,7 +266,8 @@ impl Extend {
             notices.lock().unwrap().push(text);
             ctx.request_repaint();
         });
-        let setup = Setup { me: here.me, plan, capture, dial, password: None, notify };
+        let swap_cmd_ctrl = here.swap_cmd_ctrl;
+        let setup = Setup { me: here.me, plan, capture, dial, password: None, notify, swap_cmd_ctrl };
         self.running = Some(driver::start(setup, here.rt)?);
         self.alone_since = None;
         Ok(())
@@ -550,6 +554,7 @@ mod tests {
             rt: rt.handle(),
             loaded,
             group_sessions: 1,
+            swap_cmd_ctrl: false,
         };
         extend.poll(&[], &here(false));
         extend.poll(std::slice::from_ref(&start), &here(false));

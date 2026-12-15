@@ -75,6 +75,13 @@ pub fn swap_cmd_ctrl(k: Key) -> Key {
     }
 }
 
+/// A key as it goes to a computer running `host_os`, typed on one running `this_os`: a Mac
+/// keyboard's Cmd/Ctrl swap (`swap`, the person's setting) applies only from a Mac to
+/// another system.
+pub fn for_host(key: Key, this_os: &str, host_os: &str, swap: bool) -> Key {
+    if swap && this_os == "macos" && host_os != "macos" { swap_cmd_ctrl(key) } else { key }
+}
+
 /// The lock keys on this keyboard, where the system says (Windows, macOS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Locks {
@@ -136,6 +143,14 @@ mod tests {
         assert_eq!(map(KeyCode::KeyA), Some(Key::KeyA));
         assert_eq!(map(KeyCode::SuperLeft), Some(Key::MetaLeft));
         assert_eq!(map(KeyCode::IntlRo), Some(Key::IntlRo));
+    }
+
+    #[test]
+    fn keys_cross_as_the_person_chose() {
+        assert_eq!(for_host(Key::MetaLeft, "macos", "windows", true), Key::ControlLeft);
+        assert_eq!(for_host(Key::MetaLeft, "macos", "windows", false), Key::MetaLeft);
+        assert_eq!(for_host(Key::MetaLeft, "macos", "macos", true), Key::MetaLeft, "Mac to Mac stays");
+        assert_eq!(for_host(Key::ControlLeft, "windows", "macos", true), Key::ControlLeft, "only a Mac keyboard swaps");
     }
 
     #[cfg(windows)]

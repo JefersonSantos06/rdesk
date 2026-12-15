@@ -262,6 +262,7 @@ impl App {
             rt: &rt,
             loaded: session.is_some() && self.computers.list_loaded(),
             group_sessions: self.host.group_sessions(),
+            swap_cmd_ctrl: false,
         };
         Some(f(&mut self.extend, &here))
     }

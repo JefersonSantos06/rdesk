@@ -1,7 +1,7 @@
 //! A keyboard-and-mouse group run by the app's driver, against a real host in this process:
 //! the pointer crosses onto it and back, and Parar ends the group there.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rdesk_client::conn::{ConnectOpts, Extensions};
@@ -21,12 +21,16 @@ struct Remembers {
     at: Option<(i32, i32)>,
 }
 
+/// Where host B last put its pointer.
+static B_AT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
 impl rdesk_host::input::Backend for Remembers {
     fn key(&mut self, _: Key, _: bool) -> anyhow::Result<()> {
         Ok(())
     }
     fn mouse_abs(&mut self, x: i32, y: i32) -> anyhow::Result<()> {
         self.at = Some((x, y));
+        *B_AT.lock().unwrap() = Some((x, y));
         Ok(())
     }
     fn button(&mut self, _: MouseButton, _: bool) -> anyhow::Result<()> {
@@ -102,7 +106,7 @@ async fn a_group_crosses_to_a_real_host_and_back() {
         ],
     };
     let fake = Arc::new(Fake::new(vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }]));
-    let setup = |capture: Option<Arc<dyn Capture>>| {
+    let setup = |capture: Result<Arc<dyn Capture>, String>| {
         let addr = addr.clone();
         Setup {
             me: A,
@@ -111,9 +115,10 @@ async fn a_group_crosses_to_a_real_host_and_back() {
             dial: Box::new(move |p: &GroupPlace| Some(opts(p.host, &addr))),
             password: Some(zeroize::Zeroizing::new(PASSWORD.into())),
             notify: Box::new(|_| {}),
+            swap_cmd_ctrl: false,
         }
     };
-    let running = driver::start(setup(Some(fake.clone())), &tokio::runtime::Handle::current()).unwrap();
+    let running = driver::start(setup(Ok(fake.clone())), &tokio::runtime::Handle::current()).unwrap();
 
     // B joins, and hears the group.
     let up = || running.state().members.iter().any(|(h, _, m)| *h == b && *m == Member::Up);
@@ -138,6 +143,19 @@ async fn a_group_crosses_to_a_real_host_and_back() {
     assert!(until(Duration::from_secs(5), back).await, "{:?}", fake.calls());
     assert_eq!(running.state().at, Where::Home);
 
+    // this_computers_new_screens_reach_the_group: a screen twice as tall here; half-way down
+    // it is half-way down B (with the old screen it would be B's bottom row).
+    fake.set_screens(vec![ScreenRect { x: 0, y: 0, w: 1920, h: 2160 }]);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    *B_AT.lock().unwrap() = None;
+    assert_eq!(fake.push(Local::Edge { side: Side::Right, x: 1919, y: 1080 }), Verdict::Swallow);
+    let entered = || B_AT.lock().unwrap().is_some_and(|(_, y)| y == 360);
+    assert!(until(Duration::from_secs(5), entered).await, "{:?}", B_AT.lock().unwrap());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fake.push(Local::Motion { dx: -40, dy: 0 }), Verdict::Swallow);
+    let back = || fake.calls().ends_with(&[FakeCall::Warp(1919, 1080), FakeCall::Grab(false)]);
+    assert!(until(Duration::from_secs(5), back).await, "{:?}", fake.calls());
+
     // Parar: B hears it, and its session ends.
     running.stop();
     assert!(
@@ -149,7 +167,7 @@ async fn a_group_crosses_to_a_real_host_and_back() {
 
     // a_computer_without_capture_only_receives: it still joins and carries the mail.
     let before = host.status().group_mail.len();
-    let running = driver::start(setup(None), &tokio::runtime::Handle::current()).unwrap();
+    let running = driver::start(setup(Err("test".into())), &tokio::runtime::Handle::current()).unwrap();
     assert!(until(Duration::from_secs(30), || host.status().group_mail.len() > before).await);
     assert_eq!(host.status().group_mail.last().unwrap().msg, GroupMsg::Start(plan.clone()));
     assert!(!running.state().leading);

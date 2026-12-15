@@ -102,14 +102,14 @@ pub enum FakeCall {
 
 /// A capture that only sees the input it is handed ([`Fake::push`]).
 pub struct Fake {
-    screens: Vec<ScreenRect>,
+    screens: Mutex<Vec<ScreenRect>>,
     sink: Mutex<Option<Sink>>,
     calls: Mutex<Vec<FakeCall>>,
 }
 
 impl Fake {
     pub fn new(screens: Vec<ScreenRect>) -> Self {
-        Fake { screens, sink: Mutex::new(None), calls: Mutex::new(Vec::new()) }
+        Fake { screens: Mutex::new(screens), sink: Mutex::new(None), calls: Mutex::new(Vec::new()) }
     }
 
     /// Input, as if from this computer's keyboard or mouse (`Pass` when not started).
@@ -120,6 +120,11 @@ impl Fake {
         }
     }
 
+    /// This computer's screens change (a monitor plugged in or out).
+    pub fn set_screens(&self, screens: Vec<ScreenRect>) {
+        *self.screens.lock().unwrap() = screens;
+    }
+
     /// Everything it was asked to do, in order.
     pub fn calls(&self) -> Vec<FakeCall> {
         self.calls.lock().unwrap().clone()
@@ -128,7 +133,7 @@ impl Fake {
 
 impl Capture for Fake {
     fn screens(&self) -> Vec<ScreenRect> {
-        self.screens.clone()
+        self.screens.lock().unwrap().clone()
     }
     fn start(&self, sink: Sink) -> Result<()> {
         *self.sink.lock().unwrap() = Some(sink);

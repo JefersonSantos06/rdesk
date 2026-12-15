@@ -7,15 +7,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use rdesk_common::t;
-use rdesk_proto::{ExtClient, GroupMsg, GroupPlace, GroupPlan};
+use rdesk_common::{t, tf};
+use rdesk_proto::{ExtClient, GroupMsg, GroupPlace, GroupPlan, InputEvent};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use super::capture::Capture;
 use super::coordinator::{Coordinator, Out, Where};
-use super::geometry::HostId;
+use super::geometry::{HostId, ScreenRect};
 use crate::conn::{self, Cmd, ConnectOpts, PasswordAnswer, Status, UiEvent};
+use crate::keys;
+
+/// How often this computer's screens are looked at again.
+const SCREENS_EVERY: Duration = Duration::from_secs(2);
 
 /// How long mail sent as the group ends has to leave before the sessions close.
 const LAST_MAIL: Duration = Duration::from_millis(500);
@@ -28,15 +32,17 @@ pub struct Setup {
     /// This computer.
     pub me: HostId,
     pub plan: GroupPlan,
-    /// This computer's keyboard and mouse; `None`: it only receives (it never leads, but its
-    /// sessions still carry the group's mail).
-    pub capture: Option<Arc<dyn Capture>>,
+    /// This computer's keyboard and mouse; an error (why, as people read it): it only
+    /// receives (it never leads, but its sessions still carry the group's mail).
+    pub capture: std::result::Result<Arc<dyn Capture>, String>,
     /// How to reach a computer of the group with this app's account; `None`: not at all.
     pub dial: Dial,
     /// The other computers' password (tests only: the app's sessions use tickets).
     pub password: Option<Zeroizing<String>>,
     /// Tell the person here.
     pub notify: Box<dyn Fn(String) + Send + Sync>,
+    /// The person's "swap Cmd and Ctrl" setting, for a Mac keyboard typing on other systems.
+    pub swap_cmd_ctrl: bool,
 }
 
 /// A computer of the group, as this one sees it.
@@ -126,11 +132,22 @@ impl Drop for Running {
 /// Starts the group here.
 pub fn start(setup: Setup, rt: &tokio::runtime::Handle) -> Result<Running> {
     let screens = setup.capture.as_ref().map(|c| c.screens()).unwrap_or_default();
+    let my_screens = screens.clone();
     let coord = Arc::new(Mutex::new(Coordinator::new(setup.me, setup.plan.clone(), screens)));
     let (tx, rx) = mpsc::unbounded_channel();
     let members: Members = Arc::new(Mutex::new(Vec::new()));
     let ended = Arc::new(AtomicBool::new(false));
-    if let Some(capture) = &setup.capture {
+    let capture = match setup.capture {
+        Ok(capture) => Some(capture),
+        Err(why) => {
+            (setup.notify)(tf!(
+                "This computer only receives in the keyboard-and-mouse group: {why}",
+                "Este computador só recebe no grupo de teclado e mouse: {why}"
+            ));
+            None
+        }
+    };
+    if let Some(capture) = &capture {
         let (coord, tx) = (coord.clone(), tx.clone());
         capture.start(Box::new(move |ev| {
             let (verdict, outs) = coord.lock().unwrap().local(ev);
@@ -139,16 +156,13 @@ pub fn start(setup: Setup, rt: &tokio::runtime::Handle) -> Result<Running> {
             }
             verdict
         }))?;
-    } else {
-        (setup.notify)(t!(
-            "This computer only receives in the keyboard-and-mouse group: its keyboard and mouse cannot be shared from here yet.",
-            "Este computador só recebe no grupo de teclado e mouse: o teclado e o mouse dele ainda não podem ser compartilhados daqui."
-        )
-        .into());
     }
     let mut driver = Driver {
         me: setup.me,
-        capture: setup.capture,
+        capture,
+        my_screens,
+        swap_cmd_ctrl: setup.swap_cmd_ctrl,
+        os: HashMap::new(),
         dial: setup.dial,
         password: setup.password,
         notify: setup.notify,
@@ -172,6 +186,11 @@ fn name_of(plan: &GroupPlan, h: HostId) -> String {
 struct Driver {
     me: HostId,
     capture: Option<Arc<dyn Capture>>,
+    /// This computer's screens, as last told to the coordinator.
+    my_screens: Vec<ScreenRect>,
+    swap_cmd_ctrl: bool,
+    /// Each member's system, once its session says.
+    os: HashMap<HostId, String>,
     dial: Dial,
     password: Option<Zeroizing<String>>,
     notify: Box<dyn Fn(String) + Send + Sync>,
@@ -184,7 +203,19 @@ struct Driver {
 
 impl Driver {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Ev>) {
-        while let Some(ev) = rx.recv().await {
+        let mut tick = tokio::time::interval(SCREENS_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let ev = tokio::select! {
+                ev = rx.recv() => match ev {
+                    Some(ev) => ev,
+                    None => return,
+                },
+                _ = tick.tick() => {
+                    self.check_my_screens();
+                    continue;
+                }
+            };
             // A new plan tries again the computers that were out of the old one.
             let new_plan = matches!(ev, Ev::Replan(_) | Ev::Mail(GroupMsg::Start(_)));
             let outs = match ev {
@@ -207,10 +238,24 @@ impl Driver {
         }
     }
 
+    /// A monitor plugged in or out here: the coordinator crosses by the screens as they are.
+    fn check_my_screens(&mut self) {
+        let Some(c) = &self.capture else { return };
+        let now = c.screens();
+        if !now.is_empty() && now != self.my_screens {
+            self.coord.lock().unwrap().my_screens(now.clone());
+            self.my_screens = now;
+        }
+    }
+
     /// What a member's session says, for the coordinator.
     fn member(&mut self, h: HostId, ev: UiEvent) -> Vec<Out> {
         let mut c = self.coord.lock().unwrap();
         match ev {
+            UiEvent::Connected(info) => {
+                self.os.insert(h, info.os);
+                vec![]
+            }
             UiEvent::Status(Status::Connected { .. }) => {
                 self.set(h, Member::Up);
                 c.link(h, true)
@@ -297,6 +342,16 @@ impl Driver {
     }
 
     fn send(&self, h: HostId, cmd: Cmd) {
+        let cmd = match cmd {
+            Cmd::Input(InputEvent::Key { key, down }) => {
+                let os = self.os.get(&h).map_or("", String::as_str);
+                Cmd::Input(InputEvent::Key {
+                    key: keys::for_host(key, std::env::consts::OS, os, self.swap_cmd_ctrl),
+                    down,
+                })
+            }
+            other => other,
+        };
         if let Some(s) = self.sessions.get(&h) {
             let _ = s.cmd.send(cmd);
         }
