@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::capture::{Capturer, MonitorDesc};
-use crate::input::{Injector, InputCmd};
+use crate::input::{self, Injector, InputCmd};
 use crate::power::KeepAwake;
 use crate::video::{self, VideoSettings, VideoStats};
 
@@ -131,6 +131,19 @@ fn screens(monitors: &[MonitorDesc]) -> Vec<crate::capture::InputRect> {
     monitors.iter().map(|m| m.input_rect).collect()
 }
 
+/// What a session is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The computer's one session ([`rdesk_proto::ALPN`]).
+    Normal,
+    /// A keyboard-and-mouse group session ([`rdesk_proto::ALPN_GROUP`]), its input kept apart
+    /// as this owner's.
+    Group(input::Owner),
+}
+
+/// All a group session may do, at most.
+pub const GROUP_PERMS: Perms = Perms::of(&[Perm::Input, Perm::Clipboard]);
+
 pub async fn run(
     conn: transport::Connection,
     mut ctrl_w: transport::SendStream,
@@ -138,12 +151,24 @@ pub async fn run(
     auth: Authenticated,
     shared: Arc<Shared>,
     monitors: Vec<MonitorDesc>,
+    kind: Kind,
 ) -> Result<Ended> {
     let peer = transport::describe_peer(&conn);
-    let access = auth.access;
     // What the login was given, less what this computer allows ([allow]) and, on a computer
     // with no screen now, what needs one: each thing a session does checks its permission.
-    let perms = auth.perms;
+    // A group session only types, points and shares the clipboard.
+    let perms = match kind {
+        Kind::Normal => auth.perms,
+        Kind::Group(_) => auth.perms.intersect(GROUP_PERMS),
+    };
+    let access = match kind {
+        Kind::Normal => auth.access,
+        Kind::Group(_) => perms.access(),
+    };
+    let (owner, group) = match kind {
+        Kind::Normal => (input::NORMAL, false),
+        Kind::Group(o) => (o, true),
+    };
     let tunnels = perms.has(Perm::Tunnel);
     let activity = Activity::new();
     // Lock the computer when it ends: this computer's setting, or the client's wish.
@@ -167,7 +192,7 @@ pub async fn run(
     transport::log_paths(&conn, "client");
     let _awake = KeepAwake::start();
     let injector = shared.injector.clone();
-    injector.event(InputEvent::ReleaseAll);
+    injector.event_from(owner, InputEvent::ReleaseAll);
 
     // A terminal- or files-only session (or a computer without a screen) needs no monitor.
     let initial = match pick_initial(&monitors) {
@@ -175,7 +200,8 @@ pub async fn run(
         None if access.screen => return Err(anyhow!("no monitors")),
         None => None,
     };
-    if let Some(m) = &initial {
+    // The shown screen is the normal session's (a group session moves by offsets).
+    if let Some(m) = initial.as_ref().filter(|_| !group) {
         injector.send(InputCmd::Monitor(m.input_rect));
     }
     injector.send(InputCmd::Screens(screens(&monitors)));
@@ -263,7 +289,9 @@ pub async fn run(
                             injector.send(InputCmd::Screens(screens(&list)));
                         }
                         if let Some(m) = list.iter().find(|m| m.info.id == id) {
-                            injector.send(InputCmd::Monitor(m.input_rect));
+                            if !group {
+                                injector.send(InputCmd::Monitor(m.input_rect));
+                            }
                             settings_tx.send_modify(|s| s.monitor = id);
                             let _ = out.send(HostMsg::Monitors { monitors: infos(&list), active: id });
                         } else {
@@ -363,9 +391,12 @@ pub async fn run(
                                     }
                                     // View-only sessions: everything is read and dropped.
                                     if perms.has(Perm::Input) {
-                                        injector.event(ev);
+                                        injector.event_from(owner, ev);
                                     }
                                 }
+                            }
+                            StreamOpen::Acks | StreamOpen::Acks2(_) if group => {
+                                return Err(anyhow!("a keyboard-and-mouse group session has no picture"));
                             }
                             open @ (StreamOpen::Acks | StreamOpen::Acks2(_)) => {
                                 if let StreamOpen::Acks2(caps) = open {
@@ -421,7 +452,7 @@ pub async fn run(
         let (shells, session_id) = (shared.shells.clone(), auth.session_id);
         let (reporter, who) = (reporter.clone(), who.clone());
         // Turning AI agents on or off here: a person who could do it by hand.
-        let switch = crate::agents::may_switch(agent, perms).then(|| shared.clone());
+        let switch = (!group && crate::agents::may_switch(agent, perms)).then(|| shared.clone());
         tasks.spawn(async move {
             loop {
                 let (mut w, r) = match conn.accept_bi().await {
@@ -575,6 +606,7 @@ pub async fn run(
                                     lock_on_end,
                                     switch,
                                     reporter: reporter.clone(),
+                                    group,
                                 };
                                 serve_extensions(&mut r, &mut w, ext).await
                             }
@@ -683,7 +715,7 @@ pub async fn run(
         _ = conn.closed() => "connection closed".into(),
     };
     tasks.abort_all();
-    injector.event(InputEvent::ReleaseAll);
+    injector.event_from(owner, InputEvent::ReleaseAll);
     // The client's own close may come just after its streams end.
     let close = match conn.close_reason() {
         Some(r) => Some(r),
@@ -774,6 +806,8 @@ struct ExtCtx<'a> {
     lock_on_end: Arc<AtomicBool>,
     /// Where AI agents are turned on or off, when this session may ([`ExtClient::AllowAgents`]).
     switch: Option<Arc<Shared>>,
+    /// A keyboard-and-mouse group session ([`Kind::Group`]).
+    group: bool,
     reporter: crate::control::Reporter,
 }
 
@@ -797,6 +831,7 @@ where
         lock_on_end,
         switch,
         reporter,
+        group,
     } = ctx;
     let (screen, input) = (perms.has(Perm::Screen), perms.has(Perm::Input));
     let (power, privacy) = (perms.has(Perm::Power), perms.has(Perm::Privacy));
@@ -870,6 +905,10 @@ where
     // Turning AI agents on or off here, for a person who could do it by hand.
     if rev >= 10 && switch.is_some() {
         features.push(Feature::AllowAgents);
+    }
+    // A keyboard-and-mouse group: the screens, edge pushes, entering at a point.
+    if rev >= 11 && group {
+        features.push(Feature::Group);
     }
     write_msg(w, &ExtHost::Hello { rev: rev.min(EXT_REV), features }).await?;
     // What the session may do, in detail, for clients that know it.

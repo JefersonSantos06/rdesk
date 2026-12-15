@@ -75,6 +75,9 @@ pub struct HostStatus {
     #[serde(default)]
     pub removed: Option<String>,
     pub session: Option<SessionInfo>,
+    /// Keyboard-and-mouse group sessions, beside `session`.
+    #[serde(default)]
+    pub group: Vec<SessionInfo>,
     /// Newest last; at most [`MAX_EVENTS`].
     pub events: VecDeque<HostEvent>,
 }
@@ -146,6 +149,11 @@ impl Reporter {
 
     pub fn session(&self, s: Option<SessionInfo>) {
         self.update(|st| st.session = s);
+    }
+
+    /// The keyboard-and-mouse group sessions now.
+    pub fn group(&self, list: Vec<SessionInfo>) {
+        self.update(|st| st.group = list);
     }
 
     /// A terminal opened (+1) or closed (-1) in the current session (`admin`: with

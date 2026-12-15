@@ -14,14 +14,14 @@ use rdesk_common::config::{self, DirectConfig, HostConfig, format_host_id};
 use rdesk_common::ticket::{TicketPolicy, TicketUser};
 use rdesk_common::transport::{self, Connection, HostIdentity, Incoming, IncomingAddr, Role, close};
 use rdesk_common::{t, tf};
-use rdesk_proto::{ClientMsg, HostInfo, HostMsg, MAX_CONTROL_MSG, expect_msg, write_msg};
+use rdesk_proto::{ClientMsg, HostInfo, HostMsg, MAX_CONTROL_MSG, Perm, expect_msg, write_msg};
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
 use crate::capture::Capturer;
 use crate::control::{Ctl, HostState, Reporter, SessionInfo};
 use crate::input::Injector;
-use crate::session::{self, Shared};
+use crate::session::{self, Kind, Shared};
 
 #[derive(Default, Clone)]
 pub struct RunOpts {
@@ -59,6 +59,25 @@ struct Current {
 /// `None` is a login without the server (this computer's own password or key), a person.
 /// A person takes over from anyone; an AI agent only from itself (its old link half-dead): it
 /// waits for a person, or another agent, to finish.
+/// A keyboard-and-mouse group session, beside [`Current`] and the other members.
+struct Member {
+    conn: Connection,
+    task: tokio::task::JoinHandle<()>,
+    user: Option<TicketUser>,
+    /// The client's endpoint: its group session coming back replaces this one.
+    endpoint: [u8; 32],
+    /// Whose keys and buttons its input is ([`crate::input::Owner`]).
+    owner: crate::input::Owner,
+    /// What the status shows of it.
+    info: SessionInfo,
+}
+
+/// A keyboard-and-mouse group session may join beside the computer's one session: not while
+/// an AI agent works in it (`normal_alive`: that session has not ended).
+fn group_admits(normal: Option<&TicketUser>, normal_alive: bool) -> bool {
+    !(normal_alive && normal.is_some_and(|u| u.agent.is_some()))
+}
+
 fn may_take_over(old: Option<&TicketUser>, new: Option<&TicketUser>) -> bool {
     match new {
         Some(n) if n.agent.is_some() => old.is_some_and(|o| o.identity() == n.identity()),
@@ -110,6 +129,10 @@ pub(crate) struct Server {
     resume: ResumeStore,
     handshakes: Semaphore,
     current: Mutex<Option<Current>>,
+    /// Keyboard-and-mouse group sessions. Locked after `current` when both are.
+    group: Mutex<Vec<Member>>,
+    /// The next group session's input owner (0 is the normal session's).
+    next_owner: std::sync::atomic::AtomicU64,
 }
 
 impl Server {
@@ -128,6 +151,8 @@ impl Server {
         &self.shared.agents.changed
     }
 
+    /// Someone holds the computer's one session (group sessions do not count: they do not
+    /// hold off updates or locking).
     pub(crate) async fn in_session(&self) -> bool {
         self.current.lock().await.as_ref().is_some_and(|c| c.conn.close_reason().is_none())
     }
@@ -151,20 +176,63 @@ impl Server {
                 );
                 c.conn.close(close::KICKED, b"this computer was removed from its rdesk server");
                 *cur = None;
-                return;
+            } else {
+                self.reporter.event(
+                    tf!(
+                        "{}: access removed on the server, session ended",
+                        "{}: acesso removido no servidor, sessão encerrada",
+                        u.email
+                    ),
+                    true,
+                );
+                c.conn.close(close::KICKED, b"your access to this computer was removed");
+                self.shared.shells.close_session(&c.session_id);
+                *cur = None;
             }
+        }
+        let mut list = self.group.lock().await;
+        let before = list.len();
+        list.retain(|m| {
+            let Some(u) = m.user.as_ref().filter(|u| policy.is_revoked(u)) else { return true };
             self.reporter.event(
                 tf!(
-                    "{}: access removed on the server, session ended",
-                    "{}: acesso removido no servidor, sessão encerrada",
+                    "{}: access removed on the server, keyboard-and-mouse group session ended",
+                    "{}: acesso removido no servidor, sessão do grupo de teclado e mouse encerrada",
                     u.email
                 ),
                 true,
             );
-            c.conn.close(close::KICKED, b"your access to this computer was removed");
-            self.shared.shells.close_session(&c.session_id);
-            *cur = None;
+            let reason: &[u8] = if policy.removed() {
+                b"this computer was removed from its rdesk server"
+            } else {
+                b"your access to this computer was removed"
+            };
+            m.conn.close(close::KICKED, reason);
+            false
+        });
+        if list.len() != before {
+            self.show_group(&list);
         }
+    }
+
+    fn show_group(&self, list: &[Member]) {
+        self.reporter.group(list.iter().map(|m| m.info.clone()).collect());
+    }
+
+    /// A group session ended: off the list (a newer one may have replaced it already).
+    async fn leave_group(&self, owner: crate::input::Owner) {
+        let mut list = self.group.lock().await;
+        list.retain(|m| m.owner != owner);
+        self.show_group(&list);
+    }
+
+    /// Close every group session.
+    async fn close_group(&self, code: transport::VarInt, reason: &[u8]) {
+        let mut list = self.group.lock().await;
+        for m in list.drain(..) {
+            m.conn.close(code, reason);
+        }
+        self.show_group(&list);
     }
 }
 
@@ -250,8 +318,16 @@ fn start_notice(reporter: &Reporter, ctl: mpsc::UnboundedSender<Ctl>) {
         let mut shown: Option<String> = None;
         loop {
             // A new terminal (or one as administrator) changes the text: the bar opens again.
-            let text =
-                reporter.snapshot().session.map(|s| tf!("{} connected{}", "{} conectado{}", s.client, s.extras()));
+            let st = reporter.snapshot();
+            let one = st.session.map(|s| tf!("{} connected{}", "{} conectado{}", s.client, s.extras()));
+            let group = (!st.group.is_empty()).then(|| {
+                let names = st.group.iter().map(|s| s.client.as_str()).collect::<Vec<_>>().join(", ");
+                tf!("Keyboard-and-mouse group: {names}", "Grupo de teclado e mouse: {names}")
+            });
+            let text = match (one, group) {
+                (Some(one), Some(group)) => Some(format!("{one} · {group}")),
+                (one, group) => one.or(group),
+            };
             if text != shown {
                 crate::win::notice::show(text.clone());
                 shown = text;
@@ -455,6 +531,8 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
         resume: ResumeStore::default(),
         handshakes: Semaphore::new(4),
         current: Mutex::new(None),
+        group: Mutex::new(Vec::new()),
+        next_owner: std::sync::atomic::AtomicU64::new(1),
         reporter: reporter.clone(),
     });
 
@@ -542,10 +620,21 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
             cur.conn.close(close::KICKED, b"the host ended the session");
             server.shared.shells.close_session(&cur.session_id);
         }
+        if !server.group.lock().await.is_empty() {
+            reporter.event(
+                t!(
+                    "Keyboard-and-mouse group ended from this computer",
+                    "Grupo de teclado e mouse encerrado neste computador"
+                ),
+                false,
+            );
+        }
+        server.close_group(close::KICKED, b"the host ended the session").await;
     }
     if let Some(cur) = server.current.lock().await.take() {
         cur.conn.close(close::SHUTDOWN, b"host shutting down");
     }
+    server.close_group(close::SHUTDOWN, b"host shutting down").await;
     // The host stops, but not always its process (the app's own host): no shell outlives it.
     server.shared.shells.close_all();
     // Closes what is left gracefully, then releases the sockets: they stay bound until the last
@@ -725,6 +814,8 @@ impl Server {
             None => authed.client_name.clone(),
         };
         let resume = matches!(authed.kind, AuthKind::Resume);
+        // A keyboard-and-mouse group session lives beside the one session, never in its place.
+        let group = conn.alpn() == rdesk_proto::ALPN_GROUP;
         let label_of =
             |old: &Current| old.user.as_ref().map(|a| a.label()).unwrap_or_else(|| t!("someone", "alguém").into());
         let in_the_way = |cur: &Option<Current>| {
@@ -746,7 +837,29 @@ impl Server {
             conn.close(close::BUSY, reason.as_bytes());
             anyhow::anyhow!("{peer}: busy ({reason})")
         };
-        if let Some(label) = in_the_way(&*self.current.lock().await) {
+        let group_ok =
+            |cur: &Option<Current>| cur.as_ref().is_none_or(|c| group_admits(c.user.as_ref(), !c.task.is_finished()));
+        let agent_busy = || {
+            let reason = t!("an AI agent is working here", "um agente de IA está trabalhando aqui");
+            self.reporter.event(
+                tf!(
+                    "{who} tried to join the keyboard-and-mouse group while an AI agent works here",
+                    "{who} tentou entrar no grupo de teclado e mouse enquanto um agente de IA trabalha aqui"
+                ),
+                false,
+            );
+            conn.close(close::BUSY, reason.as_bytes());
+            anyhow::anyhow!("{peer}: busy ({reason})")
+        };
+        if group {
+            if !authed.perms.has(Perm::Input) {
+                conn.close(close::DENIED, b"no keyboard and mouse");
+                bail!("{peer}: a keyboard-and-mouse group session without keyboard and mouse");
+            }
+            if !group_ok(&*self.current.lock().await) {
+                return Err(agent_busy());
+            }
+        } else if let Some(label) = in_the_way(&*self.current.lock().await) {
             return Err(busy(label));
         }
         // Asking the person at the computer: not for a reconnect. The server's ticket may
@@ -769,11 +882,25 @@ impl Server {
             }
         }
         let mut cur = self.current.lock().await;
-        if let Some(label) = in_the_way(&cur) {
-            return Err(busy(label));
-        }
         let mut displaced = Vec::new();
-        if let Some(old) = cur.take() {
+        let mut members = None;
+        if group {
+            if !group_ok(&cur) {
+                return Err(agent_busy());
+            }
+            let mut list = self.group.lock().await;
+            // The same client coming back (its link dropped, or it rejoined): it replaces itself.
+            if let Some(i) = list.iter().position(|m| m.endpoint == peer_id) {
+                let old = list.remove(i);
+                if !old.task.is_finished() {
+                    tracing::info!("group session from {peer} replaces its previous one");
+                }
+                old.conn.close(close::REPLACED, &transport::taken_over_reason(&who));
+            }
+            members = Some(list);
+        } else if let Some(label) = in_the_way(&cur) {
+            return Err(busy(label));
+        } else if let Some(old) = cur.take() {
             tracing::info!("new session from {peer} replaces the previous one");
             if !old.task.is_finished() {
                 displaced = old.displaced.clone();
@@ -793,6 +920,15 @@ impl Server {
                 self.shared.shells.close_session(&old.session_id);
             }
         }
+        // An AI agent works alone: the group's sessions end (their clients know why).
+        if !group && authed.user.as_ref().is_some_and(|u| u.agent.is_some()) {
+            self.close_group(close::KICKED, b"agent").await;
+        }
+        let kind = if group {
+            Kind::Group(self.next_owner.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        } else {
+            Kind::Normal
+        };
         let method = match &authed.kind {
             AuthKind::PublicKey { fingerprint } => format!("key {fingerprint}"),
             AuthKind::Password => "password".to_string(),
@@ -803,6 +939,7 @@ impl Server {
             AuthKind::Ticket { local: None } => "server ticket".to_string(),
             AuthKind::Ticket { local: Some(l) } => format!("server ticket + {l}"),
         };
+        let method = if group { format!("{method}, keyboard-and-mouse group") } else { method };
         let user = authed.user.clone();
         let access = authed.access;
         let session_hex = hex_bytes(&authed.session_id);
@@ -833,18 +970,27 @@ impl Server {
         };
         let info = SessionInfo { client, peer, method, since: SystemTime::now(), terminals: 0, admin_terminals: 0 };
         if !matches!(authed.kind, AuthKind::Resume) {
-            self.reporter.event(
-                tf!("{} connected from {} ({})", "{} conectado de {} ({})", info.client, info.peer, info.method),
-                false,
-            );
+            let text = if group {
+                tf!(
+                    "{} joined the keyboard-and-mouse group from {}",
+                    "{} entrou no grupo de teclado e mouse de {}",
+                    info.client,
+                    info.peer
+                )
+            } else {
+                tf!("{} connected from {} ({})", "{} conectado de {} ({})", info.client, info.peer, info.method)
+            };
+            self.reporter.event(text, false);
         }
-        self.reporter.session(Some(info.clone()));
+        if !group {
+            self.reporter.session(Some(info.clone()));
+        }
         SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let shared = self.shared.clone();
         let reporter = self.reporter.clone();
         let c2 = conn.clone();
         let me = self.clone();
-        if monitors.is_empty() && !self.screenless {
+        if monitors.is_empty() && !self.screenless && !group {
             // A computer that has one, without it now: say why the picture is missing.
             let text = t!(
                 "This computer shows no screen right now (no monitor connected, or its desktop is not running): \
@@ -855,9 +1001,10 @@ impl Server {
             let _ = write_msg(&mut w, &HostMsg::Notice { text: text.into() }).await;
         }
         let session_id = authed.session_id;
+        let member_info = info.clone();
         let task = tokio::spawn(async move {
             let shells = shared.shells.clone();
-            match session::run(c2, w, r, authed, shared, monitors).await {
+            match session::run(c2, w, r, authed, shared, monitors, kind).await {
                 Ok(ended) => {
                     // Left on purpose: its terminals end too (after a dropped link they wait).
                     if ended.how == session::End::Left {
@@ -869,7 +1016,10 @@ impl Server {
                 }
                 Err(e) => tracing::warn!("session error: {e:#}"),
             }
-            reporter.session_ended(&info.peer, info.since);
+            match kind {
+                Kind::Normal => reporter.session_ended(&info.peer, info.since),
+                Kind::Group(owner) => me.leave_group(owner).await,
+            }
             SESSIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             me.records
                 .lock()
@@ -877,7 +1027,13 @@ impl Server {
                 .push(rdesk_proto::api::AccessRecord { ended_at: Some(unix_now()), ..end_record });
             me.sync_now.notify_one();
         });
-        *cur = Some(Current { conn, session_id, task, user, endpoint: peer_id, displaced });
+        match (members, kind) {
+            (Some(mut list), Kind::Group(owner)) => {
+                list.push(Member { conn, task, user, endpoint: peer_id, owner, info: member_info });
+                self.show_group(&list);
+            }
+            _ => *cur = Some(Current { conn, session_id, task, user, endpoint: peer_id, displaced }),
+        }
         self.sync_now.notify_one();
         Ok(())
     }
@@ -902,6 +1058,20 @@ mod tests {
             ask: false,
             agent: agent.map(|a| AgentMark { id: a, name: format!("agent {a}") }),
         }
+    }
+
+    #[test]
+    fn group_waits_for_an_agent() {
+        assert!(!group_admits(Some(&user(1, Some(7))), true));
+        // An agent's session that ended holds nothing.
+        assert!(group_admits(Some(&user(1, Some(7))), false));
+    }
+
+    #[test]
+    fn group_lives_beside_a_person() {
+        assert!(group_admits(Some(&user(1, None)), true));
+        assert!(group_admits(None, true), "a login without the server (password, key)");
+        assert!(group_admits(None, false));
     }
 
     #[test]
