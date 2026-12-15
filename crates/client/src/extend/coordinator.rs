@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rdesk_common::tf;
 use rdesk_proto::{GroupMsg, GroupPlan, InputEvent, Key, MouseButton};
 
 use super::geometry::{Crossing, HostId, Placed, ScreenRect, Side, cross};
@@ -145,9 +146,119 @@ impl Coordinator {
             return (Verdict::Pass, vec![]);
         }
         self.modifiers(ev);
-        match self.at {
+        // Whoever is touched leads.
+        let mut outs = Vec::new();
+        if !self.leading {
+            self.leading = true;
+            outs.push(Out::Announce(GroupMsg::Lead { id: self.plan.id, by: self.me }));
+        }
+        let (verdict, more) = match self.at {
             Where::Home => self.at_home(ev),
             Where::At(h) => self.away(h, ev),
+        };
+        outs.extend(more);
+        (verdict, outs)
+    }
+
+    /// Whether this computer is the one being used.
+    pub fn leading(&self) -> bool {
+        self.leading
+    }
+
+    /// The link to `host` came up or went down.
+    pub fn link(&mut self, host: HostId, up: bool) -> Vec<Out> {
+        if self.ended || host == self.me || self.out.contains_key(&host) {
+            return vec![];
+        }
+        let name = self.name(host);
+        if up {
+            let mut outs = vec![Out::AnnounceTo(host, GroupMsg::Start(self.plan.clone()))];
+            if self.down.remove(&host) {
+                outs.push(Out::Notice(tf!(
+                    "{name} is back in the keyboard-and-mouse group.",
+                    "{name} voltou ao grupo de teclado e mouse."
+                )));
+            }
+            return outs;
+        }
+        if !self.down.insert(host) {
+            return vec![];
+        }
+        // Its screens come again with the next session.
+        self.screens.remove(&host);
+        if self.at != Where::At(host) {
+            return vec![];
+        }
+        // No `ReleaseAll`: the host lets go of a session's keys when it ends.
+        let mut outs = self.home_at(None, self.left);
+        outs.push(Out::Notice(tf!(
+            "Lost the connection to {name}: the pointer is back here.",
+            "A conexão com {name} caiu: o ponteiro voltou para cá."
+        )));
+        outs
+    }
+
+    /// `host` will not be in the group (refused, too old, an AI agent there…): a wall until a
+    /// new plan.
+    pub fn refused(&mut self, host: HostId, why: String) -> Vec<Out> {
+        if self.ended || host == self.me {
+            return vec![];
+        }
+        self.out.insert(host, why.clone());
+        let mut outs = if self.at == Where::At(host) { self.home_at(None, self.left) } else { vec![] };
+        let name = self.name(host);
+        outs.push(Out::Notice(tf!(
+            "{name} left the keyboard-and-mouse group: {why}",
+            "{name} saiu do grupo de teclado e mouse: {why}"
+        )));
+        outs
+    }
+
+    /// Mail from another computer of the group.
+    pub fn mail(&mut self, msg: GroupMsg) -> Vec<Out> {
+        if self.ended {
+            return vec![];
+        }
+        match msg {
+            GroupMsg::Start(plan) if plan.id == self.plan.id => self.take_plan(plan),
+            GroupMsg::Lead { id, by } if id == self.plan.id && by != self.me => {
+                self.leading = false;
+                self.home()
+            }
+            GroupMsg::Stop { id } if id == self.plan.id => self.end(None),
+            _ => vec![],
+        }
+    }
+
+    /// Parar here: the group ends everywhere.
+    pub fn stop(&mut self) -> Vec<Out> {
+        if self.ended {
+            return vec![];
+        }
+        self.end(Some(GroupMsg::Stop { id: self.plan.id }))
+    }
+
+    /// The app is closing: the group ends here, the others carry on.
+    pub fn quit(&mut self) -> Vec<Out> {
+        if self.ended {
+            return vec![];
+        }
+        self.end(None)
+    }
+
+    fn end(&mut self, tell: Option<GroupMsg>) -> Vec<Out> {
+        let mut outs = self.home();
+        outs.extend(tell.map(Out::Announce));
+        outs.push(Out::Ended);
+        self.ended = true;
+        outs
+    }
+
+    /// The pointer comes home to where it left, if it is away.
+    fn home(&mut self) -> Vec<Out> {
+        match self.at {
+            Where::At(h) => self.come_back(h),
+            Where::Home => vec![],
         }
     }
 
@@ -451,5 +562,110 @@ mod tests {
             vec![Send(B, InputEvent::ReleaseAll), Warp(1919, 540), Grab(false), Announce(GroupMsg::Start(p))]
         );
         assert_eq!(c.where_(), Where::Home);
+    }
+
+    #[test]
+    fn touching_here_makes_this_computer_lead() {
+        let mut c = Coordinator::new(A, plan(), vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }]);
+        assert!(!c.leading());
+        assert_eq!(
+            c.local(Local::Motion { dx: 3, dy: 0 }),
+            (Verdict::Pass, vec![Announce(GroupMsg::Lead { id: 5, by: A })])
+        );
+        assert!(c.leading());
+        assert_eq!(c.local(Local::Motion { dx: 3, dy: 0 }), (Verdict::Pass, vec![]));
+    }
+
+    #[test]
+    fn someone_else_leading_brings_the_pointer_home() {
+        let mut c = away();
+        assert_eq!(
+            c.mail(GroupMsg::Lead { id: 5, by: B }),
+            vec![Send(B, InputEvent::ReleaseAll), Warp(1919, 540), Grab(false)]
+        );
+        assert_eq!(c.where_(), Where::Home);
+        assert!(!c.leading());
+        // Touched again: it leads again.
+        assert_eq!(c.local(Local::Motion { dx: 1, dy: 0 }).1, vec![Announce(GroupMsg::Lead { id: 5, by: A })]);
+    }
+
+    #[test]
+    fn a_drop_brings_the_pointer_home_and_walls_that_computer() {
+        let mut c = away();
+        let outs = c.link(B, false);
+        assert_eq!(&outs[..2], &[Warp(1919, 540), Grab(false)]);
+        assert!(matches!(&outs[2], Notice(n) if n.contains("Casa")), "{outs:?}");
+        assert_eq!(outs.len(), 3);
+        assert_eq!(c.where_(), Where::Home);
+        assert_eq!(c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 }), (Verdict::Pass, vec![]));
+    }
+
+    #[test]
+    fn a_computer_back_gets_the_group_again() {
+        let mut c = coordinator();
+        assert_eq!(c.link(B, true), vec![AnnounceTo(B, GroupMsg::Start(plan()))]);
+        c.link(B, false);
+        let outs = c.link(B, true);
+        assert_eq!(outs[0], AnnounceTo(B, GroupMsg::Start(plan())));
+        assert!(matches!(&outs[1], Notice(n) if n.contains("Casa")), "{outs:?}");
+        // A wall until its screens come again.
+        assert_eq!(c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 }), (Verdict::Pass, vec![]));
+        c.screens(B, vec![ScreenRect { x: 0, y: 0, w: 1280, h: 720 }]);
+        assert_eq!(c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 }).1, vec![Grab(true), Enter(B, 0, 360)]);
+    }
+
+    #[test]
+    fn a_refusal_is_a_wall_with_a_notice() {
+        let mut c = away();
+        let outs = c.refused(B, "too old".into());
+        assert_eq!(&outs[..2], &[Warp(1919, 540), Grab(false)]);
+        assert!(matches!(&outs[2], Notice(n) if n.contains("Casa") && n.contains("too old")), "{outs:?}");
+        assert_eq!(c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 }), (Verdict::Pass, vec![]));
+        // Its link coming up does not let it back.
+        c.link(B, true);
+        c.screens(B, vec![ScreenRect { x: 0, y: 0, w: 1280, h: 720 }]);
+        assert_eq!(c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 }), (Verdict::Pass, vec![]));
+    }
+
+    #[test]
+    fn stop_here_tells_everyone_and_ends() {
+        let mut c = away();
+        assert_eq!(
+            c.stop(),
+            vec![
+                Send(B, InputEvent::ReleaseAll),
+                Warp(1919, 540),
+                Grab(false),
+                Announce(GroupMsg::Stop { id: 5 }),
+                Ended
+            ]
+        );
+        assert_eq!(c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 }), (Verdict::Pass, vec![]));
+        assert_eq!(c.stop(), vec![]);
+    }
+
+    #[test]
+    fn stop_from_elsewhere_ends_without_telling() {
+        let mut c = coordinator();
+        assert_eq!(c.mail(GroupMsg::Stop { id: 5 }), vec![Ended]);
+    }
+
+    #[test]
+    fn quitting_here_ends_only_here() {
+        let mut c = away();
+        assert_eq!(c.quit(), vec![Send(B, InputEvent::ReleaseAll), Warp(1919, 540), Grab(false), Ended]);
+    }
+
+    #[test]
+    fn mail_for_another_group_is_ignored() {
+        let mut c = away();
+        assert_eq!(c.mail(GroupMsg::Stop { id: 6 }), vec![]);
+        assert_eq!(c.mail(GroupMsg::Lead { id: 6, by: B }), vec![]);
+        assert_eq!(c.where_(), Where::At(B));
+        // A new arrangement of this group is taken without announcing it again.
+        let mut p = plan();
+        p.members[1].y = 100;
+        assert_eq!(c.mail(GroupMsg::Start(p.clone())), vec![]);
+        assert_eq!(c.plan(), &p);
     }
 }
