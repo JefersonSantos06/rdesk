@@ -725,7 +725,8 @@ impl Server {
             None => authed.client_name.clone(),
         };
         let resume = matches!(authed.kind, AuthKind::Resume);
-        let label_of = |old: &Current| old.user.as_ref().map(|a| a.label()).unwrap_or_else(|| t!("someone", "alguém").into());
+        let label_of =
+            |old: &Current| old.user.as_ref().map(|a| a.label()).unwrap_or_else(|| t!("someone", "alguém").into());
         let in_the_way = |cur: &Option<Current>| {
             cur.as_ref()
                 .filter(|old| !old.task.is_finished())
@@ -735,7 +736,11 @@ impl Server {
         let busy = |label: String| {
             let reason = tf!("in use by {}", "em uso por {}", label);
             self.reporter.event(
-                tf!("{who} tried to connect while {} is connected", "{who} tentou conectar enquanto {} está conectado", label),
+                tf!(
+                    "{who} tried to connect while {} is connected",
+                    "{who} tentou conectar enquanto {} está conectado",
+                    label
+                ),
                 false,
             );
             conn.close(close::BUSY, reason.as_bytes());
