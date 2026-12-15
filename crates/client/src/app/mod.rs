@@ -262,7 +262,7 @@ impl App {
             rt: &rt,
             loaded: session.is_some() && self.computers.list_loaded(),
             group_sessions: self.host.group_sessions(),
-            swap_cmd_ctrl: false,
+            swap_cmd_ctrl: self.settings.swap_cmd_ctrl(),
         };
         Some(f(&mut self.extend, &here))
     }
@@ -277,19 +277,18 @@ impl App {
     #[cfg(feature = "host")]
     fn open_extend(&mut self) {
         let Some(me) = self.host.me() else { return };
-        let size = crate::extend::capture::open()
-            .map(|c| {
-                let s = c.screens();
-                let w =
-                    s.iter().map(|r| r.x + r.w as i32).max().unwrap_or(1920) - s.iter().map(|r| r.x).min().unwrap_or(0);
-                let h =
-                    s.iter().map(|r| r.y + r.h as i32).max().unwrap_or(1080) - s.iter().map(|r| r.y).min().unwrap_or(0);
-                (w, h)
-            })
-            .unwrap_or((1920, 1080));
+        let s = crate::extend::capture::screens();
+        let size = if s.is_empty() {
+            (1920, 1080)
+        } else {
+            let w = s.iter().map(|r| r.x + r.w as i32).max().unwrap_or(1920) - s.iter().map(|r| r.x).min().unwrap_or(0);
+            let h = s.iter().map(|r| r.y + r.h as i32).max().unwrap_or(1080) - s.iter().map(|r| r.y).min().unwrap_or(0);
+            (w, h)
+        };
+        let missing = crate::extend::capture::ready().err().map(|e| format!("{e:#}"));
         let may_join = self.may_join(me);
         self.extend_panel =
-            Some(extend_panel::Panel::open((me, self.my_name()), size, &extend::Saved::load(), &may_join));
+            Some(extend_panel::Panel::open((me, self.my_name()), size, &extend::Saved::load(), &may_join, missing));
     }
 
     /// The computers on now whose keyboard and mouse this account may use.
@@ -334,6 +333,13 @@ impl App {
                 }
                 Some(extend_panel::Action::Stop) => self.extend.stop(),
                 Some(extend_panel::Action::Close) => self.extend_panel = None,
+                Some(extend_panel::Action::Allow) => {
+                    // The system shows its own dialogs; the text stays until they are given.
+                    let _ = crate::extend::capture::open();
+                    if let Some(p) = self.extend_panel.as_mut() {
+                        p.missing = crate::extend::capture::ready().err().map(|e| format!("{e:#}"));
+                    }
+                }
                 None => {}
             }
         }

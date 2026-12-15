@@ -153,8 +153,8 @@ struct State {
 
 fn permission_text() -> anyhow::Error {
     anyhow!(t!(
-        "To share this Mac's keyboard and mouse, allow rdesk in System Settings → Privacy & Security → Accessibility and Input Monitoring, then start again.",
-        "Para compartilhar o teclado e o mouse deste Mac, permita o rdesk em Ajustes do Sistema → Privacidade e Segurança → Acessibilidade e Monitoramento de Entrada, e comece de novo."
+        "To share this Mac's keyboard and mouse, allow rdesk in System Settings > Privacy & Security > Accessibility and Input Monitoring, then start again.",
+        "Para compartilhar o teclado e o mouse deste Mac, permita o rdesk em Ajustes do Sistema > Privacidade e Segurança > Acessibilidade e Monitoramento de Entrada, e comece de novo."
     ))
 }
 

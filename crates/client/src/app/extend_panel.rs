@@ -55,6 +55,8 @@ pub(super) enum Action {
     Replan(Saved),
     Stop,
     Close,
+    /// Ask the system for the permissions this computer's keyboard and mouse still need.
+    Allow,
 }
 
 pub(super) struct Panel {
@@ -62,11 +64,20 @@ pub(super) struct Panel {
     boxes: Vec<Placed>,
     /// While dragging: the scale and where the plane's (0, 0) is drawn.
     frozen: Option<(f32, egui::Pos2)>,
+    /// Why this computer's keyboard and mouse cannot be shared yet (it would only receive).
+    pub(super) missing: Option<String>,
 }
 
 impl Panel {
-    /// This computer (its screens' bounds) and the computers saved around it that may join.
-    pub(super) fn open(me: (HostId, String), size: (i32, i32), saved: &Saved, may_join: &[(HostId, String)]) -> Self {
+    /// This computer (its screens' bounds) and the computers saved around it that may join;
+    /// `missing`: why this computer's keyboard and mouse cannot be shared yet.
+    pub(super) fn open(
+        me: (HostId, String),
+        size: (i32, i32),
+        saved: &Saved,
+        may_join: &[(HostId, String)],
+        missing: Option<String>,
+    ) -> Self {
         let at = |h: &HostId| saved.place(h);
         let (x, y) = at(&me.0).unwrap_or((0, 0));
         let mut boxes = vec![Placed { host: me.0, name: me.1, x: x as f32, y: y as f32, w: size.0, h: size.1 }];
@@ -83,7 +94,7 @@ impl Panel {
                 });
             }
         }
-        Panel { boxes, frozen: None }
+        Panel { boxes, frozen: None, missing }
     }
 
     /// The arrangement as it stands.
@@ -118,6 +129,7 @@ impl Panel {
     /// Draws the panel; `running`: the group runs now.
     pub(super) fn show(&mut self, ctx: &egui::Context, running: bool, may_join: &[(HostId, String)]) -> Option<Action> {
         let mut moved = false;
+        let mut allow = false;
         let r = ui::dialog_with_footer(
             ctx,
             "extend-panel",
@@ -134,6 +146,13 @@ impl Panel {
                 ui.add_space(ui::space::S);
                 moved = self.canvas(ui);
                 ui.add_space(ui::space::S);
+                if let Some(missing) = &self.missing {
+                    ui::caption(ui, missing);
+                    if ui::secondary(ui, t!("Allow…", "Permitir…")).clicked() {
+                        allow = true;
+                    }
+                    ui.add_space(ui::space::S);
+                }
                 let mut remove = None;
                 for (i, b) in self.boxes.iter().enumerate().skip(1) {
                     ui.horizontal(|ui| {
@@ -174,6 +193,9 @@ impl Panel {
                 }
             },
         );
+        if allow {
+            return Some(Action::Allow);
+        }
         match r.inner.1 {
             Some(ui::DialogButton::Primary) if running => return Some(Action::Stop),
             Some(ui::DialogButton::Primary) if self.others() > 0 => return Some(Action::Start(self.saved())),
@@ -291,11 +313,24 @@ pub(super) fn gallery() -> Vec<super::gallery::Screen> {
     };
     vec![
         screen("extend-panel", move || {
-            let mut panel = Panel::open((ids[0], names[0].into()), (3024, 1964), &saved, &may_join);
+            let mut panel = Panel::open((ids[0], names[0].into()), (3024, 1964), &saved, &may_join, None);
             let may_join = may_join.clone();
             move |ui: &mut egui::Ui| {
                 page(ui, |ui| ui::page_title(ui, "Computadores", None));
                 panel.show(ui.ctx(), false, &may_join);
+            }
+        }),
+        screen("extend-permission", move || {
+            let ids: Vec<HostId> = (1..=1u8).map(|n| [n; 32]).collect();
+            let missing = t!(
+                "To share this Mac's keyboard and mouse, allow rdesk in System Settings > Privacy & Security > Accessibility and Input Monitoring, then start again.",
+                "Para compartilhar o teclado e o mouse deste Mac, permita o rdesk em Ajustes do Sistema > Privacidade e Segurança > Acessibilidade e Monitoramento de Entrada, e comece de novo."
+            );
+            let mut panel =
+                Panel::open((ids[0], names[0].into()), (3024, 1964), &Saved::default(), &[], Some(missing.into()));
+            move |ui: &mut egui::Ui| {
+                page(ui, |ui| ui::page_title(ui, "Computadores", None));
+                panel.show(ui.ctx(), false, &[]);
             }
         }),
         screen("extend-invite", || {
