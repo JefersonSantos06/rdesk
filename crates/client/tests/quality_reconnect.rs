@@ -82,6 +82,7 @@ async fn frame_rate_is_kept_across_a_reconnect() {
         extensions: Extensions::default(),
         device_key: None,
         audio: None,
+        group: false,
     };
     let handle = conn::spawn(opts, move |ev| {
         if let UiEvent::PasswordNeeded { reply, .. } = &ev {

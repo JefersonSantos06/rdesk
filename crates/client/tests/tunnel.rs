@@ -67,6 +67,7 @@ async fn a_tunnel_carries_a_tcp_connection() {
         extensions: Extensions::default(),
         device_key: None,
         audio: None,
+        group: false,
     };
     let handle = conn::spawn(opts, move |ev| {
         if let UiEvent::PasswordNeeded { reply, .. } = &ev {

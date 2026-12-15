@@ -93,6 +93,7 @@ async fn a_dropped_link_does_not_close_the_terminal() {
         extensions: Extensions::default(),
         device_key: None,
         audio: None,
+        group: false,
     };
     let handle = conn::spawn(opts, move |ev| {
         if let UiEvent::PasswordNeeded { reply, .. } = &ev {

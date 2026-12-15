@@ -49,6 +49,7 @@ async fn the_computer_caps_what_sessions_may_do() {
         extensions: Extensions { auto_quality: true, ..Default::default() },
         device_key: None,
         audio: None,
+        group: false,
     };
     let handle = conn::spawn(opts, move |ev| {
         if let UiEvent::PasswordNeeded { reply, .. } = &ev {

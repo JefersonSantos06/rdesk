@@ -56,6 +56,7 @@ async fn connect(fake_input: bool) -> (Session, Vec<Feature>) {
         extensions: Extensions { cursor: true, auto_quality: true, ..Default::default() },
         device_key: None,
         audio: None,
+        group: false,
     });
     assert!(!opts.video && opts.audio.is_none());
     let handle = conn::spawn(opts, move |ev| {

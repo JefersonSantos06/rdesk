@@ -527,6 +527,9 @@ pub struct ConnectOpts {
     pub device_key: Option<Arc<dyn rdesk_common::auth::ExternalSigner>>,
     /// Play the computer's sound here (`None`: never asked for).
     pub audio: Option<AudioSink>,
+    /// A keyboard-and-mouse group session ([`rdesk_proto::ALPN_GROUP`]): beside the computer's
+    /// one session, with no picture or sound. Built on `input_only::connect_opts` in the app.
+    pub group: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -645,7 +648,12 @@ pub fn test_handle() -> Handle {
 }
 
 /// Start the connection manager on its own thread with its own tokio runtime.
-pub fn spawn(opts: ConnectOpts, notify: impl Fn(UiEvent) + Send + Sync + 'static) -> Handle {
+pub fn spawn(mut opts: ConnectOpts, notify: impl Fn(UiEvent) + Send + Sync + 'static) -> Handle {
+    // A group session has no picture or sound to ask for.
+    if opts.group {
+        opts.video = false;
+        opts.audio = None;
+    }
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let view = Arc::new(Mutex::new(View::new()));
     let v2 = view.clone();
@@ -661,6 +669,22 @@ pub fn spawn(opts: ConnectOpts, notify: impl Fn(UiEvent) + Send + Sync + 'static
         })
         .expect("spawn network thread");
     Handle { cmd: cmd_tx, view, thread, links: watching }
+}
+
+/// What a failed connection attempt means: retrying cannot help without a way to reach the
+/// computer, when someone else answers, or when its rdesk is too old for a group session.
+fn connect_end(e: &anyhow::Error, host: &str) -> End {
+    let msg = format!("{e:#}");
+    if msg.starts_with(transport::GROUP_UNSUPPORTED) {
+        End::Fatal(tf!(
+            "The rdesk on {host} is too old for keyboard-and-mouse groups: update it there.",
+            "O rdesk em {host} é antigo demais para grupos de teclado e mouse: atualize-o lá."
+        ))
+    } else if msg.contains("no way to reach") || msg.starts_with(transport::WRONG_HOST_ID) {
+        End::Fatal(msg)
+    } else {
+        End::Retry(msg)
+    }
 }
 
 enum End {
@@ -988,14 +1012,12 @@ async fn once(
         direct.insert(0, opts.entry.addr.clone());
     }
     let dialed = Instant::now();
-    let c = match transport::connect_with(&ep, opts.id, &direct, &opts.net, Duration::from_secs(8)).await {
+    let alpn = if opts.group { rdesk_proto::ALPN_GROUP } else { rdesk_proto::ALPN };
+    let c = match transport::connect_as(&ep, opts.id, &direct, &opts.net, Duration::from_secs(8), alpn).await {
         Ok(c) => c,
         Err(e) => {
-            let msg = format!("{e:#}");
-            tracing::warn!("could not reach the host after {} ms: {msg}", dialed.elapsed().as_millis());
-            // Retrying cannot help without a way to reach it, or when someone else answers.
-            let fatal = msg.contains("no way to reach") || msg.starts_with(transport::WRONG_HOST_ID);
-            return if fatal { End::Fatal(msg) } else { End::Retry(msg) };
+            tracing::warn!("could not reach the host after {} ms: {e:#}", dialed.elapsed().as_millis());
+            return connect_end(&e, &opts.name);
         }
     };
     let conn = c.conn.clone();
@@ -1993,6 +2015,22 @@ pub fn take_updates(view: &SharedView) -> Update {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_unsupported_is_final() {
+        let e = anyhow::anyhow!("{}: abcdef0123 has an rdesk from before groups", transport::GROUP_UNSUPPORTED);
+        match connect_end(&e, "casa") {
+            End::Fatal(m) => assert!(m.contains("too old") || m.contains("antigo demais"), "{m}"),
+            _ => panic!("an old computer is retried"),
+        }
+    }
+
+    #[test]
+    fn an_unreachable_host_is_retried_and_a_wrong_one_is_final() {
+        assert!(matches!(connect_end(&anyhow::anyhow!("no answer from abc within 8s"), "casa"), End::Retry(_)));
+        let wrong = anyhow::anyhow!("{}: the computer that answered is not abc", transport::WRONG_HOST_ID);
+        assert!(matches!(connect_end(&wrong, "casa"), End::Fatal(_)));
+    }
 
     #[test]
     fn replaced_names_who_took_over() {

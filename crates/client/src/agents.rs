@@ -68,6 +68,7 @@ pub async fn allow_agents(session: &Session, m: &Machine, on: bool) -> Result<Op
         extensions: Extensions { auto_quality: false, cursor_shape: false, ..Default::default() },
         device_key: None,
         audio: None,
+        group: false,
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let handle = conn::spawn(opts, move |e| {

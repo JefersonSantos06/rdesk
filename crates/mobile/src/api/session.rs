@@ -310,6 +310,7 @@ impl RdSession {
             },
             device_key: self.device_key.lock().unwrap().clone(),
             audio: None,
+            group: false,
         };
         let shared = self.shared.clone();
         let sink = Arc::new(sink);

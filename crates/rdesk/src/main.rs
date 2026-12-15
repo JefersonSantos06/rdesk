@@ -1991,6 +1991,7 @@ fn connect(a: ConnectArgs) -> Result<()> {
         },
         device_key: None,
         audio: None,
+        group: false,
     };
     if a.headless {
         return rdesk_client::headless::run(

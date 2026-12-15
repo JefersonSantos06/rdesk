@@ -58,6 +58,7 @@ async fn picture_is_scaled_and_the_pointer_reported() {
         },
         device_key: None,
         audio: Some(sink),
+        group: false,
     };
     let handle = conn::spawn(opts, move |ev| {
         if let UiEvent::PasswordNeeded { reply, .. } = &ev {

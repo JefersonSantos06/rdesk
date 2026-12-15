@@ -388,6 +388,7 @@ impl Mcp {
             extensions: Extensions { max_size: Some((SCREEN_BOX, SCREEN_BOX)), audio: false, ..Default::default() },
             device_key: None,
             audio: None,
+            group: false,
         };
         let (tell, seen) = watch::channel(Seen::default());
         let listing: Arc<Mutex<Option<tokio::sync::oneshot::Sender<Listing>>>> = Arc::default();

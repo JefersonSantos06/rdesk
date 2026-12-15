@@ -993,6 +993,7 @@ mod tests {
             extensions: conn::Extensions { auto_quality: true, cursor_shape: true, ..Default::default() },
             device_key: None,
             audio: Some(Arc::new(|_| {})),
+            group: false,
         };
         let o = connect_opts(opts);
         assert!(!o.video && o.audio.is_none() && !o.extensions.audio);
