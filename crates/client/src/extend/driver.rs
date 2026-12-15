@@ -1,0 +1,347 @@
+//! The group running: this computer's capture and one group session to each other computer,
+//! wired to the coordinator.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use rdesk_common::t;
+use rdesk_proto::{ExtClient, GroupMsg, GroupPlace, GroupPlan};
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+use super::capture::Capture;
+use super::coordinator::{Coordinator, Out, Where};
+use super::geometry::HostId;
+use crate::conn::{self, Cmd, ConnectOpts, PasswordAnswer, Status, UiEvent};
+
+/// How long mail sent as the group ends has to leave before the sessions close.
+const LAST_MAIL: Duration = Duration::from_millis(500);
+
+/// How to reach a computer of the group with this app's account; `None`: not at all.
+pub type Dial = Box<dyn Fn(&GroupPlace) -> Option<ConnectOpts> + Send>;
+
+/// What a group needs to run here.
+pub struct Setup {
+    /// This computer.
+    pub me: HostId,
+    pub plan: GroupPlan,
+    /// This computer's keyboard and mouse; `None`: it only receives (it never leads, but its
+    /// sessions still carry the group's mail).
+    pub capture: Option<Arc<dyn Capture>>,
+    /// How to reach a computer of the group with this app's account; `None`: not at all.
+    pub dial: Dial,
+    /// The other computers' password (tests only: the app's sessions use tickets).
+    pub password: Option<Zeroizing<String>>,
+    /// Tell the person here.
+    pub notify: Box<dyn Fn(String) + Send + Sync>,
+}
+
+/// A computer of the group, as this one sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Member {
+    Me,
+    Connecting,
+    Up,
+    Down,
+    /// Not in the group, and why.
+    Out(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct State {
+    pub id: u64,
+    pub at: Where,
+    pub leading: bool,
+    pub members: Vec<(HostId, String, Member)>,
+}
+
+enum Ev {
+    Member(HostId, UiEvent),
+    Outs(Vec<Out>),
+    Mail(GroupMsg),
+    Replan(GroupPlan),
+    Stop,
+    Quit,
+}
+
+type Members = Arc<Mutex<Vec<(HostId, String, Member)>>>;
+
+/// A group running here. Dropping it leaves the group here, as [`Running::quit`].
+pub struct Running {
+    tx: mpsc::UnboundedSender<Ev>,
+    coord: Arc<Mutex<Coordinator>>,
+    members: Members,
+    ended: Arc<AtomicBool>,
+}
+
+impl Running {
+    /// Mail for this group from another computer.
+    pub fn mail(&self, msg: GroupMsg) {
+        let _ = self.tx.send(Ev::Mail(msg));
+    }
+
+    /// The arrangement changed here.
+    pub fn replan(&self, plan: GroupPlan) {
+        let _ = self.tx.send(Ev::Replan(plan));
+    }
+
+    /// Parar: the group ends everywhere.
+    pub fn stop(&self) {
+        let _ = self.tx.send(Ev::Stop);
+    }
+
+    /// This computer leaves; the others carry on.
+    pub fn quit(&self) {
+        let _ = self.tx.send(Ev::Quit);
+    }
+
+    /// Whether the group is over here.
+    pub fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    pub fn state(&self) -> State {
+        let c = self.coord.lock().unwrap();
+        State { id: c.plan().id, at: c.where_(), leading: c.leading(), members: self.members.lock().unwrap().clone() }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Ev::Quit);
+    }
+}
+
+/// Starts the group here.
+pub fn start(setup: Setup, rt: &tokio::runtime::Handle) -> Result<Running> {
+    let screens = setup.capture.as_ref().map(|c| c.screens()).unwrap_or_default();
+    let coord = Arc::new(Mutex::new(Coordinator::new(setup.me, setup.plan.clone(), screens)));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let members: Members = Arc::new(Mutex::new(Vec::new()));
+    let ended = Arc::new(AtomicBool::new(false));
+    if let Some(capture) = &setup.capture {
+        let (coord, tx) = (coord.clone(), tx.clone());
+        capture.start(Box::new(move |ev| {
+            let (verdict, outs) = coord.lock().unwrap().local(ev);
+            if !outs.is_empty() {
+                let _ = tx.send(Ev::Outs(outs));
+            }
+            verdict
+        }))?;
+    } else {
+        (setup.notify)(t!(
+            "This computer only receives in the keyboard-and-mouse group: its keyboard and mouse cannot be shared from here yet.",
+            "Este computador só recebe no grupo de teclado e mouse: o teclado e o mouse dele ainda não podem ser compartilhados daqui."
+        )
+        .into());
+    }
+    let mut driver = Driver {
+        me: setup.me,
+        capture: setup.capture,
+        dial: setup.dial,
+        password: setup.password,
+        notify: setup.notify,
+        coord: coord.clone(),
+        members: members.clone(),
+        sessions: HashMap::new(),
+        tx: tx.clone(),
+        ended: ended.clone(),
+    };
+    members.lock().unwrap().push((setup.me, name_of(&setup.plan, setup.me), Member::Me));
+    let _guard = rt.enter();
+    driver.sync();
+    rt.spawn(driver.run(rx));
+    Ok(Running { tx, coord, members, ended })
+}
+
+fn name_of(plan: &GroupPlan, h: HostId) -> String {
+    plan.members.iter().find(|m| m.host == h).map(|m| m.name.clone()).unwrap_or_default()
+}
+
+struct Driver {
+    me: HostId,
+    capture: Option<Arc<dyn Capture>>,
+    dial: Dial,
+    password: Option<Zeroizing<String>>,
+    notify: Box<dyn Fn(String) + Send + Sync>,
+    coord: Arc<Mutex<Coordinator>>,
+    members: Members,
+    sessions: HashMap<HostId, conn::Handle>,
+    tx: mpsc::UnboundedSender<Ev>,
+    ended: Arc<AtomicBool>,
+}
+
+impl Driver {
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Ev>) {
+        while let Some(ev) = rx.recv().await {
+            let outs = match ev {
+                Ev::Member(h, ev) => self.member(h, ev),
+                Ev::Outs(outs) => outs,
+                Ev::Mail(msg) => self.coord.lock().unwrap().mail(msg),
+                Ev::Replan(plan) => self.coord.lock().unwrap().replan(plan),
+                Ev::Stop => self.coord.lock().unwrap().stop(),
+                Ev::Quit => self.coord.lock().unwrap().quit(),
+            };
+            let over = self.run_outs(outs);
+            if over {
+                self.end().await;
+                return;
+            }
+            self.sync();
+        }
+    }
+
+    /// What a member's session says, for the coordinator.
+    fn member(&mut self, h: HostId, ev: UiEvent) -> Vec<Out> {
+        let mut c = self.coord.lock().unwrap();
+        match ev {
+            UiEvent::Status(Status::Connected { .. }) => {
+                self.set(h, Member::Up);
+                c.link(h, true)
+            }
+            UiEvent::Status(Status::Reconnecting | Status::Retrying(_)) | UiEvent::Reconnecting { .. } => {
+                if self.state(h) == Some(Member::Up) {
+                    self.set(h, Member::Down);
+                    c.link(h, false)
+                } else {
+                    vec![]
+                }
+            }
+            UiEvent::GroupScreens { rects, .. } => {
+                c.screens(h, rects);
+                vec![]
+            }
+            UiEvent::EdgePush { side, x, y } => c.edge_push(h, side, x, y),
+            UiEvent::Fatal(why) => {
+                self.set(h, Member::Out(why.clone()));
+                self.sessions.remove(&h);
+                c.refused(h, why)
+            }
+            _ => vec![],
+        }
+    }
+
+    fn state(&self, h: HostId) -> Option<Member> {
+        self.members.lock().unwrap().iter().find(|(m, _, _)| *m == h).map(|(_, _, s)| s.clone())
+    }
+
+    fn set(&self, h: HostId, state: Member) {
+        if let Some(m) = self.members.lock().unwrap().iter_mut().find(|(m, _, _)| *m == h) {
+            m.2 = state;
+        }
+    }
+
+    /// One session to each computer of the plan, and none to those no longer in it.
+    fn sync(&mut self) {
+        let plan = self.coord.lock().unwrap().plan().clone();
+        let gone: Vec<HostId> = self
+            .members
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(h, _, _)| *h)
+            .filter(|h| *h != self.me && !plan.members.iter().any(|m| m.host == *h))
+            .collect();
+        for h in gone {
+            if let Some(s) = self.sessions.remove(&h) {
+                let _ = s.cmd.send(Cmd::Quit);
+            }
+            self.members.lock().unwrap().retain(|(m, _, _)| *m != h);
+        }
+        for place in &plan.members {
+            if place.host == self.me || self.state(place.host).is_some() {
+                continue;
+            }
+            let state = self.dial_one(place);
+            self.members.lock().unwrap().push((place.host, place.name.clone(), state));
+        }
+    }
+
+    fn dial_one(&mut self, place: &GroupPlace) -> Member {
+        let h = place.host;
+        let Some(opts) = (self.dial)(place) else {
+            let why = t!("not reachable with your account", "fora do alcance da sua conta").to_string();
+            let outs = self.coord.lock().unwrap().refused(h, why.clone());
+            self.run_outs(outs);
+            return Member::Out(why);
+        };
+        let mut opts = crate::input_only::connect_opts(opts);
+        opts.group = true;
+        opts.clipboard = true;
+        let (tx, password) = (self.tx.clone(), self.password.clone());
+        let handle = conn::spawn(opts, move |ev| {
+            if let UiEvent::PasswordNeeded { reply, .. } = &ev {
+                reply.send(password.clone().map(|password| PasswordAnswer { password, remember: false }));
+                return;
+            }
+            let _ = tx.send(Ev::Member(h, ev));
+        });
+        self.sessions.insert(h, handle);
+        Member::Connecting
+    }
+
+    fn send(&self, h: HostId, cmd: Cmd) {
+        if let Some(s) = self.sessions.get(&h) {
+            let _ = s.cmd.send(cmd);
+        }
+    }
+
+    /// Does what the coordinator said; `true` when the group is over here.
+    fn run_outs(&mut self, outs: Vec<Out>) -> bool {
+        let mut over = false;
+        for out in outs {
+            match out {
+                Out::Send(h, ev) => self.send(h, Cmd::Input(ev)),
+                Out::Enter(h, x, y) => {
+                    self.send(h, Cmd::Ext(ExtClient::EnterAt { x, y }));
+                    if let Some(c) = &self.capture {
+                        let (caps, num) = c.locks();
+                        self.send(h, Cmd::Ext(ExtClient::Locks { caps, num: Some(num) }));
+                    }
+                }
+                Out::Grab(on) => {
+                    if let Some(c) = &self.capture {
+                        c.grab(on);
+                    }
+                }
+                Out::Warp(x, y) => {
+                    if let Some(c) = &self.capture {
+                        c.warp(x, y);
+                    }
+                }
+                Out::Announce(msg) => {
+                    let up: Vec<HostId> = self
+                        .members
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|(_, _, s)| *s == Member::Up)
+                        .map(|(h, _, _)| *h)
+                        .collect();
+                    for h in up {
+                        self.send(h, Cmd::Ext(ExtClient::Group(msg.clone())));
+                    }
+                }
+                Out::AnnounceTo(h, msg) => self.send(h, Cmd::Ext(ExtClient::Group(msg))),
+                Out::Notice(text) => (self.notify)(text),
+                Out::Ended => over = true,
+            }
+        }
+        over
+    }
+
+    /// The group is over here: input back, the last mail out, the sessions closed.
+    async fn end(&mut self) {
+        if let Some(c) = &self.capture {
+            c.stop();
+        }
+        self.ended.store(true, Ordering::SeqCst);
+        tokio::time::sleep(LAST_MAIL).await;
+        for (_, s) in self.sessions.drain() {
+            let _ = s.cmd.send(Cmd::Quit);
+        }
+    }
+}
