@@ -228,7 +228,7 @@ async fn bind_once(key: Option<SecretKey>, net: &NetworkConfig, t: &TransportTun
     }
     let port = host_port(role);
     if is_host {
-        b = b.alpns(vec![rdesk_proto::ALPN.to_vec()]);
+        b = b.alpns(vec![rdesk_proto::ALPN.to_vec(), rdesk_proto::ALPN_GROUP.to_vec()]);
     }
     // A host listens on its port; a client on any. Without IPv6, no IPv6 socket at all: then no
     // IPv6 address is offered for hole punching and no IPv6 path is ever tried.
@@ -309,6 +309,23 @@ pub async fn connect_with(
     net: &NetworkConfig,
     timeout: Duration,
 ) -> Result<Connected> {
+    connect_as(endpoint, id, direct, net, timeout, rdesk_proto::ALPN).await
+}
+
+/// Start of the error when a host is too old for a group session ([`rdesk_proto::ALPN_GROUP`]):
+/// final, retrying cannot help.
+pub const GROUP_UNSUPPORTED: &str = "too old for keyboard-and-mouse groups";
+
+/// Like [`connect_with`], for the connection kind `alpn` ([`rdesk_proto::ALPN`] or
+/// [`rdesk_proto::ALPN_GROUP`]).
+pub async fn connect_as(
+    endpoint: &Endpoint,
+    id: [u8; 32],
+    direct: &[String],
+    net: &NetworkConfig,
+    timeout: Duration,
+    alpn: &[u8],
+) -> Result<Connected> {
     let host =
         EndpointId::from_bytes(&id).map_err(|_| anyhow!("{} is not a valid host ID", config::format_host_id(&id)))?;
     let mut addr = EndpointAddr::new(host);
@@ -346,8 +363,13 @@ pub async fn connect_with(
     if addr.is_empty() && endpoint.address_lookup().map(|l| l.is_empty()).unwrap_or(true) {
         bail!("no way to reach this computer: sign in to your rdesk server (rdesk login), or give its address");
     }
-    let conn = match tokio::time::timeout(timeout, endpoint.connect(addr, rdesk_proto::ALPN)).await {
+    let conn = match tokio::time::timeout(timeout, endpoint.connect(addr, alpn)).await {
         Ok(Ok(c)) => c,
+        // A host that does not offer this kind of connection ends the TLS handshake with
+        // "no application protocol" (alert 120): one from before groups.
+        Ok(Err(e)) if alpn == rdesk_proto::ALPN_GROUP && caused_by(&e, "doesn't support any known protocol") => {
+            bail!("{GROUP_UNSUPPORTED}: {} has an rdesk from before groups", host.fmt_short());
+        }
         Ok(Err(e)) => {
             if wrong_peer(&e) {
                 bail!(
@@ -382,6 +404,18 @@ async fn own_addrs(endpoint: &Endpoint) -> Vec<std::net::IpAddr> {
 }
 
 /// The computer that answered holds another ID (its certificate is not the one asked for).
+/// `e`, or one of its causes, says `text`.
+fn caused_by(e: &iroh::endpoint::ConnectError, text: &str) -> bool {
+    let mut cause: Option<&dyn std::error::Error> = Some(e);
+    while let Some(c) = cause {
+        if c.to_string().contains(text) {
+            return true;
+        }
+        cause = c.source();
+    }
+    false
+}
+
 fn wrong_peer(e: &iroh::endpoint::ConnectError) -> bool {
     let mut cause: Option<&dyn std::error::Error> = Some(e);
     while let Some(c) = cause {
@@ -577,6 +611,84 @@ mod tests {
         assert_eq!(resolve("127.0.0.1:9", 7420).await.unwrap(), "127.0.0.1:9".parse().unwrap());
         assert_eq!(resolve("::1", 7420).await.unwrap(), "[::1]:7420".parse().unwrap());
         assert_eq!(resolve("localhost:9", 7420).await.unwrap().port(), 9);
+    }
+
+    /// A host endpoint on a free local port, and that port.
+    async fn local_host(alpns: Option<Vec<Vec<u8>>>) -> (Endpoint, u16) {
+        let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let ep = match alpns {
+            None => bind(
+                Some(SecretKey::generate()),
+                &NetworkConfig::default(),
+                &TransportTuning::default(),
+                Role::Host { port },
+            )
+            .await
+            .unwrap(),
+            // A host from before groups: only the normal protocol.
+            Some(alpns) => Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .secret_key(SecretKey::generate())
+                .alpns(alpns)
+                .clear_ip_transports()
+                .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+                .unwrap()
+                .bind()
+                .await
+                .unwrap(),
+        };
+        (ep, port)
+    }
+
+    #[tokio::test]
+    async fn a_host_accepts_both_protocols() {
+        let (host, port) = local_host(None).await;
+        let id = *host.id().as_bytes();
+        let accept = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let conn = host.accept().await.unwrap().await.unwrap();
+                seen.push(conn.alpn().to_vec());
+            }
+            seen
+        });
+        let client = bind(None, &NetworkConfig::default(), &TransportTuning::default(), Role::Client).await.unwrap();
+        let direct = vec![format!("127.0.0.1:{port}")];
+        let net = NetworkConfig::default();
+        let a = connect_as(&client, id, &direct, &net, Duration::from_secs(10), rdesk_proto::ALPN).await.unwrap();
+        let b = connect_as(&client, id, &direct, &net, Duration::from_secs(10), rdesk_proto::ALPN_GROUP).await.unwrap();
+        let seen = accept.await.unwrap();
+        assert_eq!(seen, vec![rdesk_proto::ALPN.to_vec(), rdesk_proto::ALPN_GROUP.to_vec()]);
+        drop((a, b));
+    }
+
+    #[tokio::test]
+    async fn an_old_host_refuses_a_group_connection_clearly() {
+        let (host, port) = local_host(Some(vec![rdesk_proto::ALPN.to_vec()])).await;
+        let id = *host.id().as_bytes();
+        let _accept = tokio::spawn(async move {
+            let mut kept = Vec::new();
+            while let Some(incoming) = host.accept().await {
+                if let Ok(conn) = incoming.await {
+                    kept.push(conn);
+                }
+            }
+        });
+        let client = bind(None, &NetworkConfig::default(), &TransportTuning::default(), Role::Client).await.unwrap();
+        let direct = vec![format!("127.0.0.1:{port}")];
+        let Err(e) = connect_as(
+            &client,
+            id,
+            &direct,
+            &NetworkConfig::default(),
+            Duration::from_secs(10),
+            rdesk_proto::ALPN_GROUP,
+        )
+        .await
+        else {
+            panic!("an old host let a group session in");
+        };
+        assert!(format!("{e:#}").starts_with(GROUP_UNSUPPORTED), "{e:#}");
     }
 
     #[test]
