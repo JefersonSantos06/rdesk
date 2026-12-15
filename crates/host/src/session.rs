@@ -16,7 +16,7 @@ use rdesk_common::transport;
 use rdesk_common::{t, tf};
 use rdesk_proto::{
     ClientMsg, EXT_REV, ExtClient, ExtHost, Feature, FileReq, FileResp, FrameAck, HostMsg, InputEvent, MAX_CONTROL_MSG,
-    MAX_SMALL_MSG, MonitorInfo, Perm, Perms, StreamOpen, TermClient, expect_msg, read_msg, write_msg,
+    MAX_SMALL_MSG, MonitorInfo, Perm, Perms, ScreenRect, Side, StreamOpen, TermClient, expect_msg, read_msg, write_msg,
 };
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{mpsc, watch};
@@ -131,6 +131,14 @@ fn screens(monitors: &[MonitorDesc]) -> Vec<crate::capture::InputRect> {
     monitors.iter().map(|m| m.input_rect).collect()
 }
 
+/// The same rectangles as [`screens`], as a group session is told them.
+fn screen_rects(monitors: &[MonitorDesc]) -> Vec<ScreenRect> {
+    screens(monitors).into_iter().map(|r| ScreenRect { x: r.x, y: r.y, w: r.w, h: r.h }).collect()
+}
+
+/// A group session hears at most one edge push per side this often.
+const EDGE_PUSH_EVERY: Duration = Duration::from_millis(20);
+
 /// What a session is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -206,6 +214,8 @@ pub async fn run(
     }
     injector.send(InputCmd::Screens(screens(&monitors)));
     let initial_id = initial.as_ref().map(|m| m.info.id).unwrap_or(0);
+    // The screens, for a group session's extensions stream (again when they change).
+    let screens_tx = Arc::new(watch::channel(screen_rects(&monitors)).0);
     let monitors = Arc::new(tokio::sync::Mutex::new(monitors));
 
     let (settings_tx, settings_rx) = watch::channel(VideoSettings {
@@ -265,6 +275,7 @@ pub async fn run(
         let monitors = monitors.clone();
         let capturer = shared.capturer.clone();
         let settings_tx = settings_tx.clone();
+        let screens_tx = screens_tx.clone();
         let clipboard = clipboard.clone();
         let activity = activity.clone();
         let (reporter, who) = (reporter.clone(), who.clone());
@@ -287,6 +298,7 @@ pub async fn run(
                         {
                             *list = fresh;
                             injector.send(InputCmd::Screens(screens(&list)));
+                            screens_tx.send_replace(screen_rects(&list));
                         }
                         if let Some(m) = list.iter().find(|m| m.info.id == id) {
                             if !group {
@@ -453,6 +465,7 @@ pub async fn run(
         let (reporter, who) = (reporter.clone(), who.clone());
         // Turning AI agents on or off here: a person who could do it by hand.
         let switch = (!group && crate::agents::may_switch(agent, perms)).then(|| shared.clone());
+        let screens_tx = screens_tx.clone();
         tasks.spawn(async move {
             loop {
                 let (mut w, r) = match conn.accept_bi().await {
@@ -469,6 +482,7 @@ pub async fn run(
                 let (report_rx, capturer) = (report_rx.clone(), capturer.clone());
                 let (clipboard, clip_images) = (clipboard.clone(), clip_images.clone());
                 let (shells, switch) = (shells.clone(), switch.clone());
+                let screens = screens_tx.subscribe();
                 tokio::spawn(async move {
                     let res: Result<()> = async {
                         match expect_msg::<_, StreamOpen>(&mut r, MAX_SMALL_MSG).await? {
@@ -607,6 +621,8 @@ pub async fn run(
                                     switch,
                                     reporter: reporter.clone(),
                                     group,
+                                    owner,
+                                    screens,
                                 };
                                 serve_extensions(&mut r, &mut w, ext).await
                             }
@@ -808,6 +824,10 @@ struct ExtCtx<'a> {
     switch: Option<Arc<Shared>>,
     /// A keyboard-and-mouse group session ([`Kind::Group`]).
     group: bool,
+    /// Whose input this session's is ([`input::NORMAL`] for the normal session).
+    owner: input::Owner,
+    /// This computer's screens, for a group session.
+    screens: watch::Receiver<Vec<ScreenRect>>,
     reporter: crate::control::Reporter,
 }
 
@@ -832,6 +852,8 @@ where
         switch,
         reporter,
         group,
+        owner,
+        screens,
     } = ctx;
     let (screen, input) = (perms.has(Perm::Screen), perms.has(Perm::Input));
     let (power, privacy) = (perms.has(Perm::Power), perms.has(Perm::Privacy));
@@ -923,6 +945,53 @@ where
     let images_tx = tx.clone();
     let notices = tx.clone();
     let injector_local = injector.clone();
+    // A group session: the screens (again when they change), and its own edge pushes.
+    let group_task = (group && rev >= 11).then(|| {
+        let (tx, injector) = (tx.clone(), injector.clone());
+        let (mut screens, mut edges) = (screens, injector.subscribe_edges());
+        tokio::spawn(async move {
+            let exact = injector.edges_exact().await;
+            let rects = screens.borrow_and_update().clone();
+            if tx.send(ExtHost::Screens { rects, exact }).await.is_err() {
+                return;
+            }
+            let mut last: [Option<Instant>; 4] = [None; 4];
+            let mut watching = true;
+            loop {
+                tokio::select! {
+                    changed = screens.changed(), if watching => {
+                        if changed.is_err() {
+                            watching = false;
+                            continue;
+                        }
+                        let rects = screens.borrow_and_update().clone();
+                        if tx.send(ExtHost::Screens { rects, exact }).await.is_err() {
+                            return;
+                        }
+                    }
+                    push = edges.recv() => match push {
+                        Ok(p) if p.owner == owner => {
+                            let i = match p.side {
+                                Side::Left => 0,
+                                Side::Right => 1,
+                                Side::Top => 2,
+                                Side::Bottom => 3,
+                            };
+                            if last[i].is_some_and(|t| t.elapsed() < EDGE_PUSH_EVERY) {
+                                continue;
+                            }
+                            last[i] = Some(Instant::now());
+                            if tx.send(ExtHost::EdgePush { side: p.side, x: p.x, y: p.y }).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    },
+                }
+            }
+        })
+    });
     let mut images_task: Option<tokio::task::JoinHandle<()>> = None;
     let poller = {
         let (follow, tx) = (follow.clone(), tx.clone());
@@ -1050,6 +1119,7 @@ where
                 ExtClient::Nav(action) if input => injector_local.send(InputCmd::Nav(action)),
                 ExtClient::Touch(points) if input => injector_local.send(InputCmd::Touch(points)),
                 ExtClient::Locks { caps, num } if input => injector_local.send(InputCmd::Locks { caps, num }),
+                ExtClient::EnterAt { x, y } if group && input => injector_local.enter_at(owner, x, y),
                 ExtClient::Lock if can_lock => {
                     if let Err(e) = tokio::task::spawn_blocking(crate::lock::lock).await? {
                         let text = tf!("Could not lock it: {e:#}", "Não foi possível bloqueá-lo: {e:#}");
@@ -1135,6 +1205,9 @@ where
     };
     poller.abort();
     shapes.abort();
+    if let Some(t) = group_task {
+        t.abort();
+    }
     if let Some(t) = images_task {
         t.abort();
     }
@@ -1175,4 +1248,38 @@ async fn terminal_backend_as_user(_: TermClient) -> Result<crate::shells::Backen
 
 pub fn hex(b: &[u8]) -> String {
     b.iter().take(4).map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::InputRect;
+
+    fn monitor(id: u32, r: InputRect) -> MonitorDesc {
+        MonitorDesc {
+            info: MonitorInfo {
+                id,
+                name: format!("m{id}"),
+                x: r.x,
+                y: r.y,
+                width: r.w,
+                height: r.h,
+                scale: 1.0,
+                primary: id == 1,
+            },
+            input_rect: r,
+        }
+    }
+
+    #[test]
+    fn screen_rects_match_the_injectors_screens() {
+        let list = [
+            monitor(1, InputRect { x: 0, y: 0, w: 1920, h: 1080 }),
+            monitor(2, InputRect { x: -1280, y: 200, w: 1280, h: 1024 }),
+        ];
+        let rects = screen_rects(&list);
+        let given: Vec<_> = screens(&list).into_iter().map(|r| ScreenRect { x: r.x, y: r.y, w: r.w, h: r.h }).collect();
+        assert_eq!(rects, given);
+        assert_eq!(rects[1], ScreenRect { x: -1280, y: 200, w: 1280, h: 1024 });
+    }
 }
