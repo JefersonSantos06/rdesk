@@ -10,7 +10,7 @@
 //! The thread remembers which keys and buttons are held so they can all be
 //! released when a session ends: a lost key-up must never leave Ctrl stuck.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -25,13 +25,19 @@ use crate::elevation;
 /// At most one "your input is being blocked" notice per this interval.
 const NOTICE_EVERY: Duration = Duration::from_secs(10);
 
+/// Who sent an input event: each session holds its own keys and buttons, and letting go of
+/// everything ([`InputEvent::ReleaseAll`], the session's end) lets go of its own only.
+pub type Owner = u64;
+/// The computer's one session (and everything that is not a group session).
+pub const NORMAL: Owner = 0;
+
 pub enum InputCmd {
     /// Map normalized coordinates onto this rectangle from now on.
     Monitor(InputRect),
     /// Every screen of this computer, in the coordinates of [`Backend::mouse_abs`]: where a
     /// pointer moved by an offset ([`InputEvent::MouseMoveBy`]) may go.
     Screens(Vec<InputRect>),
-    Event(InputEvent),
+    Event(Owner, InputEvent),
     /// Where the pointer is on the current monitor (see [`Pointer`]).
     Pointer(tokio::sync::oneshot::Sender<Pointer>),
     /// Block the computer's own keyboard and mouse (Windows, with administrator rights), or
@@ -122,7 +128,11 @@ impl Injector {
     }
 
     pub fn event(&self, ev: InputEvent) {
-        self.send(InputCmd::Event(ev));
+        self.event_from(NORMAL, ev);
+    }
+
+    pub fn event_from(&self, owner: Owner, ev: InputEvent) {
+        self.send(InputCmd::Event(owner, ev));
     }
 
     /// Where the pointer is now (see [`Pointer`]).
@@ -143,6 +153,7 @@ fn is_press(cmd: &InputCmd) -> bool {
     matches!(
         cmd,
         InputCmd::Event(
+            _,
             InputEvent::MouseButton { down: true, .. } | InputEvent::Key { down: true, .. } | InputEvent::Text { .. }
         )
     )
@@ -362,9 +373,15 @@ struct State {
     /// there while they keep coming (the system may not have moved it yet when asked, and
     /// every move would lose some), and from where the pointer is after a pause.
     moved_to: Option<((i32, i32), Instant)>,
+    /// What each session holds down.
+    held: BTreeMap<Owner, Held>,
+    scroll_acc: (f32, f32),
+}
+
+#[derive(Default)]
+struct Held {
     keys: BTreeSet<Key>,
     buttons: Vec<MouseButton>,
-    scroll_acc: (f32, f32),
 }
 
 /// Moves by an offset this close together start from where the last one put the pointer.
@@ -405,7 +422,7 @@ impl State {
                 };
                 let _ = reply.send(p);
             }
-            InputCmd::Event(ev) => match ev {
+            InputCmd::Event(owner, ev) => match ev {
                 InputEvent::MouseMove { x, y } => {
                     if let Some(r) = self.rect {
                         let (px, py) = map_point(r, x, y);
@@ -415,12 +432,16 @@ impl State {
                 }
                 InputEvent::MouseMoveBy { dx, dy } => self.move_by(b, dx.into(), dy.into())?,
                 InputEvent::MouseButton { button, down } => {
+                    let held = self.held.entry(owner).or_default();
                     if down {
-                        if !self.buttons.contains(&button) {
-                            self.buttons.push(button);
+                        if !held.buttons.contains(&button) {
+                            held.buttons.push(button);
                         }
                     } else {
-                        self.buttons.retain(|&x| x != button);
+                        held.buttons.retain(|&x| x != button);
+                        if self.button_held(button) {
+                            return Ok(());
+                        }
                     }
                     b.button(button, down)?;
                 }
@@ -438,16 +459,18 @@ impl State {
                     if down && key == Key::Delete && self.ctrl_alt() && b.secure_attention()? {
                         return Ok(());
                     }
+                    // Every press goes on (a held key repeats); a key goes up once nobody holds it.
+                    let held = self.held.entry(owner).or_default();
                     if down {
-                        self.keys.insert(key);
-                    } else if !self.keys.remove(&key) {
-                        // Releasing a key we never pressed is harmless but pointless.
+                        held.keys.insert(key);
+                    } else if !held.keys.remove(&key) || self.key_held(key) {
+                        // Releasing a key this session never pressed is harmless but pointless.
                         return Ok(());
                     }
                     b.key(key, down)?;
                 }
                 InputEvent::Text { text } => b.text(&text)?,
-                InputEvent::ReleaseAll => self.release_all(b),
+                InputEvent::ReleaseAll => self.release(b, owner),
             },
         }
         Ok(())
@@ -476,7 +499,7 @@ impl State {
     fn match_lock(&mut self, b: &mut dyn Backend, key: Key, want: Option<bool>, now: Option<bool>) -> Result<()> {
         if let (Some(want), Some(now)) = (want, now)
             && want != now
-            && !self.keys.contains(&key)
+            && !self.key_held(key)
         {
             b.key(key, true)?;
             b.key(key, false)?;
@@ -485,21 +508,40 @@ impl State {
     }
 
     fn ctrl_alt(&self) -> bool {
-        let held = |a, b| self.keys.contains(&a) || self.keys.contains(&b);
+        let held = |a, b| self.key_held(a) || self.key_held(b);
         held(Key::ControlLeft, Key::ControlRight) && held(Key::AltLeft, Key::AltRight)
     }
 
-    fn release_all(&mut self, b: &mut dyn Backend) {
+    /// Some session holds `key` down.
+    fn key_held(&self, key: Key) -> bool {
+        self.held.values().any(|h| h.keys.contains(&key))
+    }
+
+    fn button_held(&self, button: MouseButton) -> bool {
+        self.held.values().any(|h| h.buttons.contains(&button))
+    }
+
+    /// Let go of everything `owner` holds, except what another session still holds.
+    fn release(&mut self, b: &mut dyn Backend, owner: Owner) {
+        let held = self.held.remove(&owner).unwrap_or_default();
         // Release non-modifiers first so modifiers don't trigger shortcuts on the way up.
-        let mut keys: Vec<Key> = std::mem::take(&mut self.keys).into_iter().collect();
+        let mut keys: Vec<Key> = held.keys.into_iter().filter(|&k| !self.key_held(k)).collect();
         keys.sort_by_key(|k| k.is_modifier());
         for k in keys {
             let _ = b.key(k, false);
         }
-        for btn in std::mem::take(&mut self.buttons) {
+        for btn in held.buttons.into_iter().filter(|&x| !self.button_held(x)) {
             let _ = b.button(btn, false);
         }
         self.scroll_acc = (0.0, 0.0);
+    }
+
+    /// Let go of everything every session holds (the input thread is ending).
+    fn release_all(&mut self, b: &mut dyn Backend) {
+        let owners: Vec<Owner> = self.held.keys().copied().collect();
+        for owner in owners {
+            self.release(b, owner);
+        }
     }
 }
 
@@ -942,7 +984,7 @@ mod tests {
                 (Key::AltLeft, false),
                 (Key::ControlRight, false),
             ] {
-                s.handle(b, InputCmd::Event(InputEvent::Key { key, down })).unwrap();
+                s.handle(b, InputCmd::Event(NORMAL, InputEvent::Key { key, down })).unwrap();
             }
         };
         let rec = Rec::default();
@@ -1005,10 +1047,13 @@ mod tests {
 
     #[test]
     fn presses_are_what_we_check() {
-        assert!(is_press(&InputCmd::Event(InputEvent::MouseButton { button: MouseButton::Left, down: true })));
-        assert!(!is_press(&InputCmd::Event(InputEvent::MouseButton { button: MouseButton::Left, down: false })));
-        assert!(is_press(&InputCmd::Event(InputEvent::Key { key: Key::KeyA, down: true })));
-        assert!(!is_press(&InputCmd::Event(InputEvent::MouseMove { x: 1, y: 1 })));
+        assert!(is_press(&InputCmd::Event(NORMAL, InputEvent::MouseButton { button: MouseButton::Left, down: true })));
+        assert!(!is_press(&InputCmd::Event(
+            NORMAL,
+            InputEvent::MouseButton { button: MouseButton::Left, down: false }
+        )));
+        assert!(is_press(&InputCmd::Event(NORMAL, InputEvent::Key { key: Key::KeyA, down: true })));
+        assert!(!is_press(&InputCmd::Event(NORMAL, InputEvent::MouseMove { x: 1, y: 1 })));
     }
 
     #[test]
@@ -1070,7 +1115,7 @@ mod tests {
         let mut b = Pointing { at: Some((100, 100)), ..Default::default() };
         let mut s = State::default();
         s.handle(&mut b, InputCmd::Screens(vec![screen])).unwrap();
-        let by = |dx, dy| InputCmd::Event(InputEvent::MouseMoveBy { dx, dy });
+        let by = |dx, dy| InputCmd::Event(NORMAL, InputEvent::MouseMoveBy { dx, dy });
         s.handle(&mut b, by(10, -5)).unwrap();
         s.handle(&mut b, by(10, -5)).unwrap();
         s.handle(&mut b, by(0, 0)).unwrap();
@@ -1122,7 +1167,8 @@ mod tests {
     fn systems_that_move_by_an_offset_do_it_themselves() {
         let rec = Rec::default();
         let mut s = State::default();
-        s.handle(&mut Relative(rec.clone()), InputCmd::Event(InputEvent::MouseMoveBy { dx: -7, dy: 3 })).unwrap();
+        s.handle(&mut Relative(rec.clone()), InputCmd::Event(NORMAL, InputEvent::MouseMoveBy { dx: -7, dy: 3 }))
+            .unwrap();
         assert_eq!(rec.0.lock().unwrap().clone(), ["by -7 3"]);
     }
 
@@ -1145,11 +1191,56 @@ mod tests {
             InputEvent::MouseButton { button: MouseButton::Left, down: true },
             InputEvent::ReleaseAll,
         ] {
-            s.handle(&mut b, InputCmd::Event(ev)).unwrap();
+            s.handle(&mut b, InputCmd::Event(NORMAL, ev)).unwrap();
         }
         let log = rec.0.lock().unwrap().clone();
         assert_eq!(log[3..], ["key KeyC false", "key ControlLeft false", "btn Left false"].map(String::from));
-        assert!(s.keys.is_empty() && s.buttons.is_empty());
+        assert!(s.held.is_empty());
+    }
+
+    fn log(rec: &Rec) -> Vec<String> {
+        rec.0.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn release_all_of_one_owner_keeps_the_others_keys() {
+        let rec = Rec::default();
+        let mut b = rec.clone();
+        let mut s = State::default();
+        s.handle(&mut b, InputCmd::Event(NORMAL, InputEvent::Key { key: Key::ShiftLeft, down: true })).unwrap();
+        s.handle(&mut b, InputCmd::Event(5, InputEvent::Key { key: Key::KeyA, down: true })).unwrap();
+        s.handle(&mut b, InputCmd::Event(5, InputEvent::ReleaseAll)).unwrap();
+        assert_eq!(log(&rec), ["key ShiftLeft true", "key KeyA true", "key KeyA false"].map(String::from));
+    }
+
+    #[test]
+    fn a_key_two_owners_hold_goes_up_when_both_let_go() {
+        let rec = Rec::default();
+        let mut b = rec.clone();
+        let mut s = State::default();
+        let key = |down| InputEvent::Key { key: Key::ControlLeft, down };
+        s.handle(&mut b, InputCmd::Event(1, key(true))).unwrap();
+        s.handle(&mut b, InputCmd::Event(2, key(true))).unwrap();
+        s.handle(&mut b, InputCmd::Event(1, key(false))).unwrap();
+        assert_eq!(log(&rec), ["key ControlLeft true", "key ControlLeft true"].map(String::from));
+        s.handle(&mut b, InputCmd::Event(2, key(false))).unwrap();
+        assert_eq!(log(&rec).last().unwrap(), "key ControlLeft false");
+        assert_eq!(log(&rec).len(), 3);
+    }
+
+    #[test]
+    fn buttons_are_kept_per_owner_too() {
+        let rec = Rec::default();
+        let mut b = rec.clone();
+        let mut s = State::default();
+        s.handle(&mut b, InputCmd::Event(NORMAL, InputEvent::MouseButton { button: MouseButton::Left, down: true }))
+            .unwrap();
+        s.handle(&mut b, InputCmd::Event(5, InputEvent::MouseButton { button: MouseButton::Right, down: true }))
+            .unwrap();
+        s.handle(&mut b, InputCmd::Event(5, InputEvent::ReleaseAll)).unwrap();
+        assert_eq!(log(&rec), ["btn Left true", "btn Right true", "btn Right false"].map(String::from));
+        s.handle(&mut b, InputCmd::Event(NORMAL, InputEvent::ReleaseAll)).unwrap();
+        assert_eq!(log(&rec).last().unwrap(), "btn Left false");
     }
 
     #[test]
@@ -1157,9 +1248,9 @@ mod tests {
         let rec = Rec::default();
         let mut b = rec.clone();
         let mut s = State::default();
-        s.handle(&mut b, InputCmd::Event(InputEvent::Key { key: Key::KeyA, down: false })).unwrap();
+        s.handle(&mut b, InputCmd::Event(NORMAL, InputEvent::Key { key: Key::KeyA, down: false })).unwrap();
         for _ in 0..3 {
-            s.handle(&mut b, InputCmd::Event(InputEvent::Scroll { dx: 0.0, dy: 0.4 })).unwrap();
+            s.handle(&mut b, InputCmd::Event(NORMAL, InputEvent::Scroll { dx: 0.0, dy: 0.4 })).unwrap();
         }
         assert_eq!(rec.0.lock().unwrap().clone(), vec!["scroll 0 1".to_string()]);
     }
@@ -1214,7 +1305,7 @@ mod tests {
         assert_eq!(b.caps, Some(true));
 
         // Held by the client (the keys menu): left alone.
-        s.handle(&mut b, InputCmd::Event(InputEvent::Key { key: Key::CapsLock, down: true })).unwrap();
+        s.handle(&mut b, InputCmd::Event(NORMAL, InputEvent::Key { key: Key::CapsLock, down: true })).unwrap();
         s.handle(&mut b, InputCmd::Locks { caps: true, num: Some(true) }).unwrap();
         assert_eq!(rec.0.lock().unwrap().len(), 5);
 
