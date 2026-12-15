@@ -2,6 +2,10 @@
 //! system later; until then only a fake, for tests and development.
 
 pub mod decode;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as platform;
 
 use std::sync::Mutex;
 
@@ -67,6 +71,7 @@ pub fn open() -> Result<Box<dyn Capture>> {
 }
 
 /// Systems without a capture yet.
+#[cfg(not(windows))]
 mod platform {
     use anyhow::{Result, anyhow};
     use rdesk_common::t;
