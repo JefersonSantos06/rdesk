@@ -273,10 +273,24 @@ pub async fn connect_with(
     if let Some(url) = relay.clone() {
         addr = addr.with_relay_url(url);
     }
+    // This computer's own addresses (with a relay, which reaches the host anyway).
+    let own = if relay.is_some() { own_addrs(endpoint).await } else { Vec::new() };
     for d in direct.iter().map(|d| d.trim()).filter(|d| !d.is_empty()) {
         match resolve_all(d, rdesk_proto::DEFAULT_PORT).await {
             Ok(list) => {
                 for sa in list {
+                    // A host reports every address it has, virtual network adapters (VirtualBox,
+                    // Hyper-V, WSL) included, and those carry the same addresses on many
+                    // computers. One that is also this computer's leads here, to this
+                    // computer's own host if it has one: it answers with another ID, and the
+                    // connection fails instead of going through the relay.
+                    if own.contains(&sa.ip()) {
+                        tracing::debug!(
+                            "{sa}, reported by {}, is an address of this computer: skipped",
+                            host.fmt_short()
+                        );
+                        continue;
+                    }
                     addr = addr.with_ip_addr(sa);
                 }
             }
@@ -292,14 +306,13 @@ pub async fn connect_with(
     let conn = match tokio::time::timeout(timeout, endpoint.connect(addr, rdesk_proto::ALPN)).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
-            let e = anyhow!(e);
-            if format!("{e:#}").contains("invalid peer certificate") {
+            if wrong_peer(&e) {
                 bail!(
                     "{WRONG_HOST_ID}: the computer that answered is not {} (check the ID and the address)",
                     host.fmt_short()
                 );
             }
-            return Err(e.context(format!("connecting to {}", host.fmt_short())));
+            return Err(anyhow!(e).context(format!("connecting to {}", host.fmt_short())));
         }
         Err(_) => bail!(
             "no answer from {} within {timeout:?} (is its host on? check the ID{})",
@@ -309,6 +322,32 @@ pub async fn connect_with(
     };
     let ek = exporter(&conn)?;
     Ok(Connected { host_fingerprint: *conn.remote_id().as_bytes(), conn, ek })
+}
+
+/// This computer's own IP addresses, loopback aside (an address given on purpose, as in
+/// tests). Waits a moment for the endpoint to find them, right after it was made.
+async fn own_addrs(endpoint: &Endpoint) -> Vec<std::net::IpAddr> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        let ips: Vec<std::net::IpAddr> =
+            endpoint.addr().ip_addrs().map(|a| a.ip()).filter(|ip| !ip.is_loopback()).collect();
+        if !ips.is_empty() || tokio::time::Instant::now() >= deadline {
+            return ips;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The computer that answered holds another ID (its certificate is not the one asked for).
+fn wrong_peer(e: &iroh::endpoint::ConnectError) -> bool {
+    let mut cause: Option<&dyn std::error::Error> = Some(e);
+    while let Some(c) = cause {
+        if c.to_string().contains("invalid peer certificate") {
+            return true;
+        }
+        cause = c.source();
+    }
+    false
 }
 
 pub fn exporter(conn: &Connection) -> Result<[u8; 32]> {
