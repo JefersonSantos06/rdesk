@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde.workspace = true
 rdesk-proto.workspace = true
 rdesk-common.workspace = true
 rdesk-core = { workspace = true, features = ["h264"] }

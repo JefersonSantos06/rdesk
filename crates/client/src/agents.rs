@@ -34,7 +34,9 @@ enum Ev {
 
 /// Turn AI agents on or off on `m`, as `session`'s user. Returns what agents may do there
 /// at most now (`None`: it refuses them).
-pub async fn allow_agents(session: &Session, m: &Machine, on: bool) -> Result<Option<Perms>> {
+/// A session to `m` as this app opens one for its own work (no picture, no clipboard): with
+/// `session`'s tickets and `m`'s extra lock as saved here.
+pub(crate) fn machine_opts(session: &Session, m: &Machine) -> Result<ConnectOpts> {
     let id = parse_host_id(&m.endpoint_id)?;
     let cfg: ClientConfig = config::load_toml(config::CLIENT_CONFIG).unwrap_or_default();
     // Its extra lock's login (password, SSH key), as saved here for it.
@@ -53,7 +55,7 @@ pub async fn allow_agents(session: &Session, m: &Machine, on: bool) -> Result<Op
         });
         f
     }));
-    let opts = ConnectOpts {
+    Ok(ConnectOpts {
         name: m.name.clone(),
         ask_password_in_ui: true,
         entry,
@@ -69,7 +71,11 @@ pub async fn allow_agents(session: &Session, m: &Machine, on: bool) -> Result<Op
         device_key: None,
         audio: None,
         group: false,
-    };
+    })
+}
+
+pub async fn allow_agents(session: &Session, m: &Machine, on: bool) -> Result<Option<Perms>> {
+    let opts = machine_opts(session, m)?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let handle = conn::spawn(opts, move |e| {
         let ev = match e {

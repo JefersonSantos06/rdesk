@@ -12,6 +12,8 @@ mod admin;
 mod agent_keys;
 mod autostart;
 mod computers;
+#[cfg(feature = "host")]
+mod extend;
 #[cfg(test)]
 pub(crate) mod gallery;
 mod groups;
@@ -129,6 +131,9 @@ struct App {
     computers: computers::Computers,
     #[cfg(feature = "host")]
     host: host_page::HostPage,
+    /// A keyboard-and-mouse group here.
+    #[cfg(feature = "host")]
+    extend: extend::Extend,
     settings: settings::SettingsPage,
     tray: Option<tray::Tray>,
     toasts: Toasts,
@@ -198,6 +203,8 @@ impl App {
             computers: computers::Computers::new(exe.clone(), shared, wtx),
             #[cfg(feature = "host")]
             host,
+            #[cfg(feature = "host")]
+            extend: extend::Extend::new(ctx.clone()),
             settings: settings::SettingsPage::new(exe.clone()),
             visible: !hidden || tray.is_none(),
             local_mode,
@@ -212,6 +219,25 @@ impl App {
         }
     }
 
+    /// The group mail this computer's host brought, and the group running here.
+    #[cfg(feature = "host")]
+    fn poll_group(&mut self) {
+        let Some(me) = self.host.me() else { return };
+        let mail = self.host.group_mail();
+        let (machines, session, rt) = (self.computers.machine_list(), self.account.session().cloned(), self.host.rt());
+        let here = extend::Here {
+            me,
+            user: session.as_ref().map(|s| s.user.id),
+            session: session.as_ref(),
+            machines: &machines,
+            rt: &rt,
+        };
+        for text in self.extend.poll(&mail, &here) {
+            self.toasts.push(text, false);
+        }
+        self.host.set_fast_status(self.extend.running());
+    }
+
     fn show_window(&mut self, ctx: &egui::Context) {
         self.visible = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -222,7 +248,10 @@ impl App {
     fn quit(&mut self, ctx: &egui::Context) {
         self.quitting = true;
         #[cfg(feature = "host")]
-        self.host.shutdown();
+        {
+            self.extend.quit();
+            self.host.shutdown();
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -561,6 +590,7 @@ impl eframe::App for App {
             self.computers.this_host = self.host.this_id();
             self.computers.this_registered = self.host.registration_text();
             self.host.this_machine = self.computers.this_machine();
+            self.poll_group();
             if std::mem::take(&mut self.computers.register_here) {
                 self.host.ask_register();
             }
@@ -681,6 +711,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         #[cfg(feature = "host")]
-        self.host.shutdown();
+        {
+            self.extend.quit();
+            self.host.shutdown();
+        }
     }
 }

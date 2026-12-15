@@ -515,6 +515,14 @@ pub(super) struct Computers {
 }
 
 impl Computers {
+    /// The computers this account sees, as last listed.
+    pub(super) fn machine_list(&self) -> Vec<Machine> {
+        match &self.shared.lock().unwrap().machines {
+            Some(Ok(l)) => l.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     pub(super) fn new(exe: PathBuf, shared: Arc<Mutex<Snapshot>>, tx: mpsc::UnboundedSender<WorkerCmd>) -> Self {
         Self {
             exe,

@@ -299,6 +299,27 @@ impl HostPage {
         self.reporter.snapshot()
     }
 
+    /// This computer's host ID, once its host runs.
+    pub(super) fn me(&self) -> Option<[u8; 32]> {
+        self.reporter.snapshot().fingerprint
+    }
+
+    /// Mail from keyboard-and-mouse group sessions, as the host keeps it.
+    pub(super) fn group_mail(&self) -> Vec<rdesk_host::control::GroupMail> {
+        self.reporter.snapshot().group_mail
+    }
+
+    pub(super) fn rt(&self) -> tokio::runtime::Handle {
+        self.rt.handle().clone()
+    }
+
+    /// The service's status, often while a group runs here.
+    pub(super) fn set_fast_status(&self, on: bool) {
+        if let Some(s) = &self.service {
+            s.set_fast(on);
+        }
+    }
+
     pub(super) fn running(&self) -> bool {
         if self.by_service() {
             return matches!(self.status().state, HostState::Listening(_) | HostState::Starting);

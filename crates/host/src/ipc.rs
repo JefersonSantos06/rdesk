@@ -83,10 +83,13 @@ async fn expect_ok(req: Request) -> Result<()> {
 /// The app's view of the host run by the service: polls its status into `reporter`.
 pub struct RemoteHost {
     task: tokio::task::JoinHandle<()>,
+    fast: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RemoteHost {
     pub fn start(rt: &tokio::runtime::Handle, reporter: Reporter) -> Self {
+        let fast = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let quick = fast.clone();
         let task = rt.spawn(async move {
             loop {
                 let status = match tokio::time::timeout(Duration::from_secs(3), request(&Request::Status)).await {
@@ -103,10 +106,17 @@ impl RemoteHost {
                     },
                 };
                 reporter.replace(status);
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                let quick = quick.load(std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(if quick { Duration::from_millis(200) } else { Duration::from_secs(1) }).await;
             }
         });
-        Self { task }
+        Self { task, fast }
+    }
+
+    /// Ask the service for its status often (a keyboard-and-mouse group runs here: its mail
+    /// comes in the status).
+    pub fn set_fast(&self, on: bool) {
+        self.fast.store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub async fn disconnect(&self) -> Result<()> {

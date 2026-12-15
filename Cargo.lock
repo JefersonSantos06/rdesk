@@ -6840,6 +6840,7 @@ dependencies = [
  "rdesk-proto",
  "rfd",
  "rpassword",
+ "serde",
  "serde_json",
  "ssh-key",
  "tempfile",
