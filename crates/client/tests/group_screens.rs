@@ -82,7 +82,7 @@ async fn a_monitor_plugged_in_reaches_the_group() {
     };
 
     let one = ScreenRect { x: 0, y: 0, w: 1920, h: 1080 };
-    assert_eq!(next_screens(&mut r).await, Some((vec![one.clone()], true)));
+    assert_eq!(next_screens(&mut r).await, Some((vec![one], true)));
     PLUGGED.store(true, Ordering::SeqCst);
     let two = ScreenRect { x: 1920, y: 0, w: 1280, h: 1024 };
     assert_eq!(next_screens(&mut r).await, Some((vec![one, two], true)));
