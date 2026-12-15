@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rdesk_common::tf;
+use rdesk_common::{t, tf};
 use rdesk_proto::{GroupMsg, GroupPlace, GroupPlan, InputEvent, Key, MouseButton};
 
 use super::geometry::{Crossing, HostId, Placed, ScreenRect, Side, cross};
@@ -35,6 +35,9 @@ pub enum Local {
         dx: f32,
         dy: f32,
     },
+    /// The system stopped showing this computer's input (a password field, the lock screen,
+    /// the capture turned off by the system).
+    Lost,
 }
 
 /// What the capture does with the input it saw.
@@ -143,10 +146,30 @@ impl Coordinator {
         }
     }
 
+    /// This computer's screens changed (a monitor plugged in or out).
+    pub fn my_screens(&mut self, rects: Vec<ScreenRect>) {
+        if !rects.is_empty() {
+            self.screens.insert(self.me, rects);
+        }
+    }
+
     /// This computer's physical input.
     pub fn local(&mut self, ev: Local) -> (Verdict, Vec<Out>) {
         if self.ended {
             return (Verdict::Pass, vec![]);
+        }
+        // Not a touch: the pointer only comes home if it was away.
+        if ev == Local::Lost {
+            let Where::At(h) = self.at else { return (Verdict::Pass, vec![]) };
+            let mut outs = self.come_back(h);
+            outs.push(Out::Notice(
+                t!(
+                    "The pointer came back here: this computer stopped showing its keyboard to rdesk (a password field or the lock screen).",
+                    "O cursor voltou para cá: este computador deixou de mostrar o teclado ao rdesk (um campo de senha ou a tela de bloqueio)."
+                )
+                .into(),
+            ));
+            return (Verdict::Pass, outs);
         }
         self.modifiers(ev);
         // Whoever is touched leads.
@@ -337,7 +360,7 @@ impl Coordinator {
     fn away(&mut self, h: HostId, ev: Local) -> (Verdict, Vec<Out>) {
         let outs = match ev {
             Local::Motion { dx, dy } => moves(dx, dy).into_iter().map(|e| Out::Send(h, e)).collect(),
-            Local::Edge { .. } => vec![],
+            Local::Edge { .. } | Local::Lost => vec![],
             Local::Scroll { dx, dy } => vec![Out::Send(h, InputEvent::Scroll { dx, dy })],
             Local::Key { key: Key::Escape, down: true } if self.ctrl.contains(&true) && self.alt.contains(&true) => {
                 add(&mut self.orphans, Held::Key(Key::Escape));
@@ -898,5 +921,30 @@ mod tests {
         assert_eq!(c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 }), (Verdict::Pass, vec![]));
         c.mail(GroupMsg::Start(plan()));
         assert_eq!(c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 }).1, vec![Grab(true), Enter(B, 0, 360)]);
+    }
+
+    #[test]
+    fn losing_the_capture_brings_the_pointer_home() {
+        let mut c = away();
+        let (_, outs) = c.local(Local::Lost);
+        assert_eq!(outs[..3], [Send(B, InputEvent::ReleaseAll), Warp(1919, 540), Grab(false)]);
+        assert!(matches!(outs[3], Notice(_)));
+        assert_eq!(c.where_(), Where::Home);
+    }
+
+    #[test]
+    fn losing_the_capture_at_home_does_nothing() {
+        let mut c = Coordinator::new(A, plan(), vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }]);
+        c.screens(B, vec![ScreenRect { x: 0, y: 0, w: 1280, h: 720 }]);
+        // Not a touch either: no one is told this computer leads.
+        assert_eq!(c.local(Local::Lost), (Verdict::Pass, vec![]));
+    }
+
+    #[test]
+    fn this_computers_new_screens_move_its_edges() {
+        let mut c = coordinator();
+        c.my_screens(vec![ScreenRect { x: 0, y: 0, w: 2560, h: 1440 }]);
+        // Half-way down the new screen is half-way down B (with the old 1080 it would be 480).
+        assert_eq!(c.local(Local::Edge { side: Side::Right, x: 2559, y: 720 }).1, vec![Grab(true), Enter(B, 0, 360)]);
     }
 }
