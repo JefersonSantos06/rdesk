@@ -139,6 +139,9 @@ fn screen_rects(monitors: &[MonitorDesc]) -> Vec<ScreenRect> {
 /// A group session hears at most one edge push per side this often.
 const EDGE_PUSH_EVERY: Duration = Duration::from_millis(20);
 
+/// How often a group session looks for monitors plugged in or out.
+const SCREENS_EVERY: Duration = Duration::from_secs(2);
+
 /// What a session is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -349,6 +352,24 @@ pub async fn run(
                         });
                     }
                     other => return Err(anyhow!("unexpected message after auth: {other:?}")),
+                }
+            }
+        });
+    }
+
+    // A group session: monitors plugged in or out change where its pointer may go.
+    if group {
+        let (monitors, injector, screens_tx) = (monitors.clone(), injector.clone(), screens_tx.clone());
+        let capturer = shared.capturer.clone();
+        tasks.spawn(async move {
+            loop {
+                tokio::time::sleep(SCREENS_EVERY).await;
+                let Ok(fresh) = capturer.monitors().await else { continue };
+                let mut list = monitors.lock().await;
+                if screens(&fresh) != screens(&list) {
+                    *list = fresh;
+                    injector.send(InputCmd::Screens(screens(&list)));
+                    screens_tx.send_replace(screen_rects(&list));
                 }
             }
         });
