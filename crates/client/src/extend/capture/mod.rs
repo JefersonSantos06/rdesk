@@ -1,10 +1,11 @@
 //! This computer's keyboard and mouse, taken while a group runs. The real captures come per
 //! system later; until then only a fake, for tests and development.
 
+pub mod decode;
+
 use std::sync::Mutex;
 
-use anyhow::{Result, anyhow};
-use rdesk_common::t;
+use anyhow::Result;
 
 use super::coordinator::{Local, Verdict};
 use super::geometry::ScreenRect;
@@ -28,20 +29,68 @@ pub trait Capture: Send + Sync {
     fn stop(&self);
 }
 
-/// The capture for this system.
-pub fn open() -> Result<Box<dyn Capture>> {
-    if std::env::var("RDESK_FAKE_CAPTURE").is_ok_and(|v| v == "1") {
-        return Ok(Box::new(Fake::new(vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }])));
-    }
-    Err(anyhow!(t!(
-        "Keyboard and mouse capture is not available on this system yet.",
-        "A captura de teclado e mouse ainda não está disponível neste sistema."
-    )))
+fn fake() -> bool {
+    std::env::var("RDESK_FAKE_CAPTURE").is_ok_and(|v| v == "1")
 }
 
-/// Whether [`open`] would give a capture here.
+/// The fake's one screen.
+const FAKE_SCREEN: ScreenRect = ScreenRect { x: 0, y: 0, w: 1920, h: 1080 };
+
+/// Whether this system has a capture (or the fake is on): the group can be started here.
 pub fn available() -> bool {
-    open().is_ok()
+    fake() || cfg!(any(windows, target_os = "macos"))
+}
+
+/// Whether the capture's permissions are given; asks nothing.
+pub fn ready() -> Result<()> {
+    if fake() {
+        return Ok(());
+    }
+    platform::ready()
+}
+
+/// This computer's screens, in the coordinates its pointer moves in; no capture needed.
+pub fn screens() -> Vec<ScreenRect> {
+    if fake() {
+        return vec![FAKE_SCREEN];
+    }
+    platform::screens()
+}
+
+/// The capture for this system; it may ask the system for its permissions, and says which
+/// are missing. Takes nothing until [`Capture::start`].
+pub fn open() -> Result<Box<dyn Capture>> {
+    if fake() {
+        return Ok(Box::new(Fake::new(vec![FAKE_SCREEN])));
+    }
+    platform::open()
+}
+
+/// Systems without a capture yet.
+mod platform {
+    use anyhow::{Result, anyhow};
+    use rdesk_common::t;
+
+    use super::{Capture, ScreenRect};
+
+    fn not_here() -> anyhow::Error {
+        anyhow!(t!(
+            "Keyboard and mouse capture is not available on this system yet.",
+            "A captura de teclado e mouse ainda não está disponível neste sistema."
+        ))
+    }
+
+    pub fn ready() -> Result<()> {
+        Err(not_here())
+    }
+
+    pub fn screens() -> Vec<ScreenRect> {
+        vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }]
+    }
+
+    pub fn open() -> Result<Box<dyn Capture>> {
+        Err(not_here())
+    }
 }
 
 /// What a [`Fake`] capture was asked to do.

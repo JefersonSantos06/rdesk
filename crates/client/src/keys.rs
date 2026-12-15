@@ -39,6 +39,28 @@ pub fn map(code: KeyCode) -> Option<Key> {
     )
 }
 
+/// A Windows keyboard's set-1 scan code (`extended`: the 0xE0 prefix) → protocol key.
+#[cfg(windows)]
+pub fn from_windows_scan(scan: u32, extended: bool) -> Option<Key> {
+    use egui_winit::winit::keyboard::PhysicalKey;
+    use egui_winit::winit::platform::scancode::PhysicalKeyExtScancode as _;
+    match PhysicalKey::from_scancode(scan | if extended { 0xE000 } else { 0 }) {
+        PhysicalKey::Code(code) => map(code),
+        PhysicalKey::Unidentified(_) => None,
+    }
+}
+
+/// A Mac's virtual key code → protocol key.
+#[cfg(target_os = "macos")]
+pub fn from_mac_keycode(code: u16) -> Option<Key> {
+    use egui_winit::winit::keyboard::PhysicalKey;
+    use egui_winit::winit::platform::scancode::PhysicalKeyExtScancode as _;
+    match PhysicalKey::from_scancode(u32::from(code)) {
+        PhysicalKey::Code(code) => map(code),
+        PhysicalKey::Unidentified(_) => None,
+    }
+}
+
 /// Mac keyboard → PC host, so shortcuts feel native: Cmd is Ctrl, the left Option is
 /// the Windows key and Control is Alt. The right Option stays AltGr (accents and
 /// symbols on international layouts).
@@ -114,6 +136,25 @@ mod tests {
         assert_eq!(map(KeyCode::KeyA), Some(Key::KeyA));
         assert_eq!(map(KeyCode::SuperLeft), Some(Key::MetaLeft));
         assert_eq!(map(KeyCode::IntlRo), Some(Key::IntlRo));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scan_codes() {
+        assert_eq!(from_windows_scan(0x1E, false), Some(Key::KeyA));
+        assert_eq!(from_windows_scan(0x4B, true), Some(Key::ArrowLeft));
+        assert_eq!(from_windows_scan(0x5B, true), Some(Key::MetaLeft));
+        assert_eq!(from_windows_scan(0x1D, true), Some(Key::ControlRight));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_key_codes() {
+        assert_eq!(from_mac_keycode(0x00), Some(Key::KeyA));
+        assert_eq!(from_mac_keycode(0x37), Some(Key::MetaLeft));
+        assert_eq!(from_mac_keycode(0x3A), Some(Key::AltLeft));
+        assert_eq!(from_mac_keycode(0x3B), Some(Key::ControlLeft));
+        assert_eq!(from_mac_keycode(0x7B), Some(Key::ArrowLeft));
     }
 
     #[test]

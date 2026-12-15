@@ -1,0 +1,203 @@
+//! What the systems' input readings mean, the same everywhere: where the pointer leaves this
+//! computer's screens, wheels, buttons and Mac modifiers. No system calls here.
+
+use rdesk_proto::MouseButton;
+
+use crate::extend::geometry::{ScreenRect, Side};
+
+/// Whether a pointer move at home leaves this computer's screens, and where: `at` is where the
+/// system says the pointer now is (clipped to the screens or not), `(dx, dy)` the move. On the
+/// outermost pixel of a side and moving out of it is an edge, so a system that clips the
+/// pointer before telling still crosses. Returns the side and `at` clamped onto the screen.
+pub fn edge(screens: &[ScreenRect], at: (i32, i32), dx: i32, dy: i32) -> Option<(Side, i32, i32)> {
+    let inside = |p: (i32, i32)| screens.iter().any(|r| holds(r, p));
+    let (horizontal, vertical, screen) = match screens.iter().find(|r| holds(r, at)) {
+        Some(r) => {
+            let (right, bottom) = (r.x + r.w as i32 - 1, r.y + r.h as i32 - 1);
+            let h = if dx < 0 && at.0 == r.x && !inside((at.0 - 1, at.1)) {
+                Some(Side::Left)
+            } else if dx > 0 && at.0 == right && !inside((at.0 + 1, at.1)) {
+                Some(Side::Right)
+            } else {
+                None
+            };
+            let v = if dy < 0 && at.1 == r.y && !inside((at.0, at.1 - 1)) {
+                Some(Side::Top)
+            } else if dy > 0 && at.1 == bottom && !inside((at.0, at.1 + 1)) {
+                Some(Side::Bottom)
+            } else {
+                None
+            };
+            (h, v, r)
+        }
+        None => {
+            // Past every screen: the side of the screen it came from that it went past.
+            let from = (at.0 - dx, at.1 - dy);
+            let r = screens.iter().find(|r| holds(r, from)).or_else(|| nearest(screens, at))?;
+            let (right, bottom) = (r.x + r.w as i32 - 1, r.y + r.h as i32 - 1);
+            let h = if at.0 < r.x {
+                Some(Side::Left)
+            } else if at.0 > right {
+                Some(Side::Right)
+            } else {
+                None
+            };
+            let v = if at.1 < r.y {
+                Some(Side::Top)
+            } else if at.1 > bottom {
+                Some(Side::Bottom)
+            } else {
+                None
+            };
+            (h, v, r)
+        }
+    };
+    // A corner: the bigger move decides (horizontal on a tie).
+    let side = match (horizontal, vertical) {
+        (Some(h), Some(v)) => Some(if dx.unsigned_abs() >= dy.unsigned_abs() { h } else { v }),
+        (h, v) => h.or(v),
+    }?;
+    let x = at.0.clamp(screen.x, screen.x + screen.w as i32 - 1);
+    let y = at.1.clamp(screen.y, screen.y + screen.h as i32 - 1);
+    Some((side, x, y))
+}
+
+/// Where the pointer waits while it is away: the middle of the screen it left from (or of the
+/// nearest one), so moves in every direction can be read from it.
+pub fn park_point(screens: &[ScreenRect], at: (i32, i32)) -> (i32, i32) {
+    match screens.iter().find(|r| holds(r, at)).or_else(|| nearest(screens, at)) {
+        Some(r) => (r.x + (r.w / 2) as i32, r.y + (r.h / 2) as i32),
+        None => at,
+    }
+}
+
+/// A Windows wheel reading (120 a notch) in notches.
+pub fn wheel(delta: i16) -> f32 {
+    f32::from(delta) / 120.0
+}
+
+/// For a Mac "flags changed" event: whether the modifier key `keycode` is down now, read from
+/// the flags' left/right bits (`None`: not a modifier held like that, e.g. Caps Lock or Fn).
+pub fn mac_modifier_down(keycode: u16, flags: u64) -> Option<bool> {
+    let bit: u64 = match keycode {
+        0x3B => 0x1,    // left Control
+        0x3E => 0x2000, // right Control
+        0x38 => 0x2,    // left Shift
+        0x3C => 0x4,    // right Shift
+        0x37 => 0x8,    // left Command
+        0x36 => 0x10,   // right Command
+        0x3A => 0x20,   // left Option
+        0x3D => 0x40,   // right Option
+        _ => return None,
+    };
+    Some(flags & bit != 0)
+}
+
+/// A Mac mouse button number.
+pub fn mac_button(number: i64) -> Option<MouseButton> {
+    match number {
+        0 => Some(MouseButton::Left),
+        1 => Some(MouseButton::Right),
+        2 => Some(MouseButton::Middle),
+        3 => Some(MouseButton::Back),
+        4 => Some(MouseButton::Forward),
+        _ => None,
+    }
+}
+
+/// A Mac scroll in lines (`axis1`: positive up; `axis2`: positive left) as the protocol's
+/// notches (positive up and right): `(dx, dy)`.
+pub fn mac_scroll(axis1: f64, axis2: f64) -> (f32, f32) {
+    (-axis2 as f32, axis1 as f32)
+}
+
+fn holds(r: &ScreenRect, p: (i32, i32)) -> bool {
+    p.0 >= r.x
+        && p.1 >= r.y
+        && i64::from(p.0) < i64::from(r.x) + i64::from(r.w)
+        && i64::from(p.1) < i64::from(r.y) + i64::from(r.h)
+}
+
+fn nearest(screens: &[ScreenRect], p: (i32, i32)) -> Option<&ScreenRect> {
+    screens.iter().min_by_key(|r| {
+        let dx = (r.x - p.0).max(p.0 - (r.x + r.w as i32 - 1)).max(0);
+        let dy = (r.y - p.1).max(p.1 - (r.y + r.h as i32 - 1)).max(0);
+        i64::from(dx) + i64::from(dy)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: [ScreenRect; 1] = [ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }];
+
+    #[test]
+    fn an_edge_pixel_moving_out_is_an_edge() {
+        assert_eq!(edge(&ONE, (0, 500), -3, 0), Some((Side::Left, 0, 500)));
+        assert_eq!(edge(&ONE, (1919, 10), 2, 0), Some((Side::Right, 1919, 10)));
+        assert_eq!(edge(&ONE, (700, 1079), 0, 5), Some((Side::Bottom, 700, 1079)));
+    }
+
+    #[test]
+    fn moving_along_an_edge_is_no_edge() {
+        assert_eq!(edge(&ONE, (0, 500), 0, 4), None);
+        assert_eq!(edge(&ONE, (0, 500), 3, 0), None);
+        assert_eq!(edge(&ONE, (5, 500), -3, 0), None);
+    }
+
+    #[test]
+    fn past_the_screen_is_an_edge() {
+        assert_eq!(edge(&ONE, (-7, 500), -7, 0), Some((Side::Left, 0, 500)));
+        assert_eq!(edge(&ONE, (900, -2), 1, -9), Some((Side::Top, 900, 0)));
+    }
+
+    #[test]
+    fn between_this_computers_monitors_is_no_edge() {
+        let two = [ScreenRect { x: -1920, y: 0, w: 1920, h: 1080 }, ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }];
+        assert_eq!(edge(&two, (0, 500), -3, 0), None);
+        assert_eq!(edge(&two, (-1920, 500), -3, 0), Some((Side::Left, -1920, 500)));
+    }
+
+    #[test]
+    fn a_gap_beside_a_smaller_monitor_is_an_edge() {
+        let ragged = [ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }, ScreenRect { x: 1920, y: 0, w: 1280, h: 720 }];
+        assert_eq!(edge(&ragged, (1919, 900), 4, 0), Some((Side::Right, 1919, 900)));
+        assert_eq!(edge(&ragged, (1919, 300), 4, 0), None);
+    }
+
+    #[test]
+    fn a_corner_goes_by_the_bigger_move() {
+        assert_eq!(edge(&ONE, (0, 0), -2, -5), Some((Side::Top, 0, 0)));
+        assert_eq!(edge(&ONE, (0, 0), -3, -3), Some((Side::Left, 0, 0)));
+    }
+
+    #[test]
+    fn the_pointer_parks_in_the_middle_of_its_screen() {
+        let two = [ScreenRect { x: -1920, y: 0, w: 1920, h: 1080 }, ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }];
+        assert_eq!(park_point(&two, (-1920, 10)), (-960, 540));
+        assert_eq!(park_point(&two, (5000, 10)), (960, 540));
+    }
+
+    #[test]
+    fn wheels_and_buttons() {
+        assert_eq!(wheel(120), 1.0);
+        assert_eq!(wheel(-60), -0.5);
+        assert_eq!(mac_button(0), Some(MouseButton::Left));
+        assert_eq!(mac_button(2), Some(MouseButton::Middle));
+        assert_eq!(mac_button(4), Some(MouseButton::Forward));
+        assert_eq!(mac_button(9), None);
+        // Positive Axis1: up; positive Axis2: left (the protocol's dx is positive to the right).
+        assert_eq!(mac_scroll(1.5, 2.0), (-2.0, 1.5));
+    }
+
+    #[test]
+    fn mac_modifiers_by_side() {
+        const SHIFT: u64 = 0x2_0000;
+        assert_eq!(mac_modifier_down(0x38, SHIFT | 0x2), Some(true), "left Shift down");
+        assert_eq!(mac_modifier_down(0x38, SHIFT | 0x4), Some(false), "left let go, right still held");
+        assert_eq!(mac_modifier_down(0x36, 0x10_0000 | 0x10), Some(true), "right Cmd");
+        assert_eq!(mac_modifier_down(0x3E, 0), Some(false), "right Control up");
+        assert_eq!(mac_modifier_down(0x39, 0x1_0000), None, "Caps Lock is a press, not a hold");
+    }
+}
