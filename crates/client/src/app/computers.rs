@@ -520,6 +520,11 @@ pub(super) struct Computers {
 
 impl Computers {
     /// The computers this account sees, as last listed.
+    /// Whether the server's list has come.
+    pub(super) fn list_loaded(&self) -> bool {
+        matches!(self.shared.lock().unwrap().machines, Some(Ok(_)))
+    }
+
     pub(super) fn machine_list(&self) -> Vec<Machine> {
         match &self.shared.lock().unwrap().machines {
             Some(Ok(l)) => l.clone(),

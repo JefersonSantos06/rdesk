@@ -260,6 +260,8 @@ impl App {
             session: session.as_ref(),
             machines: &machines,
             rt: &rt,
+            loaded: session.is_some() && self.computers.list_loaded(),
+            group_sessions: self.host.group_sessions(),
         };
         Some(f(&mut self.extend, &here))
     }
@@ -317,7 +319,8 @@ impl App {
                     let id = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(1, |d| d.as_nanos() as u64);
-                    let plan = saved.plan(id, me, &self.computers.machine_list());
+                    let owner = self.account.session().map(|s| s.user.id);
+                    let plan = saved.plan(id, owner, me, &self.computers.machine_list());
                     if let Some(Err(e)) = self.with_here(|extend, here| extend.start(plan, here)) {
                         self.toasts.push(format!("{e:#}"), true);
                     }
@@ -325,7 +328,7 @@ impl App {
                 Some(extend_panel::Action::Replan(saved)) => {
                     let _ = saved.save();
                     if let Some(st) = self.extend.state() {
-                        self.extend.replan(saved.plan(st.id, me, &self.computers.machine_list()));
+                        self.extend.replan(saved.plan(st.id, st.owner, me, &self.computers.machine_list()));
                     }
                 }
                 Some(extend_panel::Action::Stop) => self.extend.stop(),

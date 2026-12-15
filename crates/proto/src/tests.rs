@@ -281,9 +281,10 @@ fn group_variants_come_after_the_older_ones() {
 fn group_mail_round_trips() {
     let plan = GroupPlan {
         id: 7,
+        owner: Some(3),
         members: vec![
-            GroupPlace { host: [1; 32], name: "Este Mac".into(), x: 0, y: 0 },
-            GroupPlace { host: [2; 32], name: "Casa".into(), x: -1920, y: 120 },
+            GroupPlace { host: [1; 32], name: "Este Mac".into(), x: 0, y: 0, w: 1920, h: 1080 },
+            GroupPlace { host: [2; 32], name: "Casa".into(), x: -1920, y: 120, w: 1920, h: 1080 },
         ],
     };
     for m in [GroupMsg::Start(plan), GroupMsg::Lead { id: 7, by: [2; 32] }, GroupMsg::Stop { id: 7 }] {

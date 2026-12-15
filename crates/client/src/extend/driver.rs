@@ -53,6 +53,8 @@ pub enum Member {
 #[derive(Debug, Clone)]
 pub struct State {
     pub id: u64,
+    /// The account that started it.
+    pub owner: Option<i64>,
     pub at: Where,
     pub leading: bool,
     pub members: Vec<(HostId, String, Member)>,
@@ -105,7 +107,13 @@ impl Running {
 
     pub fn state(&self) -> State {
         let c = self.coord.lock().unwrap();
-        State { id: c.plan().id, at: c.where_(), leading: c.leading(), members: self.members.lock().unwrap().clone() }
+        State {
+            id: c.plan().id,
+            owner: c.plan().owner,
+            at: c.where_(),
+            leading: c.leading(),
+            members: self.members.lock().unwrap().clone(),
+        }
     }
 }
 
@@ -177,6 +185,8 @@ struct Driver {
 impl Driver {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Ev>) {
         while let Some(ev) = rx.recv().await {
+            // A new plan tries again the computers that were out of the old one.
+            let new_plan = matches!(ev, Ev::Replan(_) | Ev::Mail(GroupMsg::Start(_)));
             let outs = match ev {
                 Ev::Member(h, ev) => self.member(h, ev),
                 Ev::Outs(outs) => outs,
@@ -189,6 +199,9 @@ impl Driver {
             if over {
                 self.end().await;
                 return;
+            }
+            if new_plan {
+                self.members.lock().unwrap().retain(|(_, _, s)| !matches!(s, Member::Out(_)));
             }
             self.sync();
         }

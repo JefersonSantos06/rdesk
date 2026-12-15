@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::Result;
 use rdesk_common::account::Session;
 use rdesk_common::config::{self, format_host_id, parse_host_id};
-use rdesk_common::tf;
+use rdesk_common::{t, tf};
 use rdesk_host::control::GroupMail;
 use rdesk_proto::api::Machine;
 use rdesk_proto::{GroupMsg, GroupPlace, GroupPlan, Perm};
@@ -37,7 +37,15 @@ pub(super) struct SavedPlace {
     pub host: String,
     pub x: i32,
     pub y: i32,
+    /// Its box's size (0: not known when it was placed).
+    #[serde(default)]
+    pub w: u32,
+    #[serde(default)]
+    pub h: u32,
 }
+
+/// A box until its computer's screens are known.
+pub(super) const PLACEHOLDER: (u32, u32) = (1920, 1080);
 
 impl Saved {
     pub(super) fn load() -> Self {
@@ -51,24 +59,36 @@ impl Saved {
 
     /// Where `host` was placed.
     pub(super) fn place(&self, host: &HostId) -> Option<(i32, i32)> {
-        let id = format_host_id(host);
-        self.places.iter().find(|p| p.host == id).map(|p| (p.x, p.y))
+        self.get(host).map(|p| (p.x, p.y))
     }
 
-    /// The group as arranged: this computer, and those placed that are online now.
-    pub(super) fn plan(&self, id: u64, me: (HostId, String), machines: &[Machine]) -> GroupPlan {
+    /// The size of `host`'s box (the placeholder when not known).
+    pub(super) fn size(&self, host: &HostId) -> (u32, u32) {
+        self.get(host).filter(|p| p.w > 0 && p.h > 0).map_or(PLACEHOLDER, |p| (p.w, p.h))
+    }
+
+    fn get(&self, host: &HostId) -> Option<&SavedPlace> {
+        let id = format_host_id(host);
+        self.places.iter().find(|p| p.host == id)
+    }
+
+    /// The group as arranged, started by `owner`: this computer, and those placed that are
+    /// online now.
+    pub(super) fn plan(&self, id: u64, owner: Option<i64>, me: (HostId, String), machines: &[Machine]) -> GroupPlan {
         let (x, y) = self.place(&me.0).unwrap_or((0, 0));
-        let mut members = vec![GroupPlace { host: me.0, name: me.1, x, y }];
+        let (w, h) = self.size(&me.0);
+        let mut members = vec![GroupPlace { host: me.0, name: me.1, x, y, w, h }];
         for p in &self.places {
             let Ok(host) = parse_host_id(&p.host) else { continue };
             if host == me.0 || members.iter().any(|m| m.host == host) {
                 continue;
             }
             if let Some(m) = machines.iter().find(|m| m.online && parse_host_id(&m.endpoint_id).ok() == Some(host)) {
-                members.push(GroupPlace { host, name: m.name.clone(), x: p.x, y: p.y });
+                let (w, h) = self.size(&host);
+                members.push(GroupPlace { host, name: m.name.clone(), x: p.x, y: p.y, w, h });
             }
         }
-        GroupPlan { id, members }
+        GroupPlan { id, owner, members }
     }
 }
 
@@ -98,11 +118,17 @@ pub(super) enum Invite {
     Ask { who: String },
 }
 
-/// Only the signed-in account's own groups join by themselves: someone else's could send this
-/// keyboard to their computer.
+/// Only a group the signed-in account started, brought by one of its own computers, joins by
+/// itself: someone else's could send this keyboard to their computer. (The plan's owner is
+/// only what the sender says; with the sender's own account checked by the host, it can make
+/// the answer stricter, never looser.)
 pub(super) fn invite(mail: &GroupMail, me: Option<i64>) -> Invite {
-    match (mail.from_user, me) {
-        (Some(from), Some(me)) if from == me => Invite::Join,
+    let owner = match &mail.msg {
+        GroupMsg::Start(plan) => plan.owner,
+        _ => None,
+    };
+    match (mail.from_user, owner, me) {
+        (Some(from), Some(owner), Some(me)) if from == me && owner == me => Invite::Join,
         _ => Invite::Ask { who: mail.from.clone() },
     }
 }
@@ -122,10 +148,59 @@ pub(super) struct Here<'a> {
     pub session: Option<&'a Session>,
     pub machines: &'a [Machine],
     pub rt: &'a tokio::runtime::Handle,
+    /// This account's computers are known (mail waits until they are).
+    pub loaded: bool,
+    /// Keyboard-and-mouse group sessions into this computer now.
+    pub group_sessions: usize,
 }
 
+/// What to do with a piece of group mail.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Decision {
+    ToGroup(GroupMsg),
+    Join(GroupPlan),
+    Ask(Pending),
+    Forget(u64),
+    Ignore,
+}
+
+/// What to do with `mail`, given the group running here (its id), the groups that ended here,
+/// this computer and the signed-in account.
+pub(super) fn decide(mail: &GroupMail, running: Option<u64>, ended: &[u64], me: HostId, user: Option<i64>) -> Decision {
+    match &mail.msg {
+        // Stopped here or already over: it does not come back.
+        GroupMsg::Start(plan) if ended.contains(&plan.id) => Decision::Ignore,
+        GroupMsg::Start(plan) if running == Some(plan.id) => Decision::ToGroup(mail.msg.clone()),
+        GroupMsg::Start(plan) if plan.members.iter().any(|p| p.host == me) => match invite(mail, user) {
+            Invite::Join => Decision::Join(plan.clone()),
+            Invite::Ask { who } => Decision::Ask(Pending { who, plan: plan.clone() }),
+        },
+        GroupMsg::Lead { id, .. } | GroupMsg::Stop { id } if running == Some(*id) => {
+            Decision::ToGroup(mail.msg.clone())
+        }
+        GroupMsg::Stop { id } => Decision::Forget(*id),
+        _ => Decision::Ignore,
+    }
+}
+
+/// How long this computer stays in a group no other computer of it is connected to (missed
+/// Parar, the others gone): long enough for a dropped link to come back.
+const ALONE: Duration = Duration::from_secs(30);
+
+/// Whether the group here has had no one else in it for [`ALONE`]; `since`: when that began.
+pub(super) fn alone(since: &mut Option<std::time::Instant>, group_sessions: usize, now: std::time::Instant) -> bool {
+    if group_sessions > 0 {
+        *since = None;
+        return false;
+    }
+    now.duration_since(*since.get_or_insert(now)) >= ALONE
+}
+
+/// How long a group that ended here is remembered, so its late mail does not start it again.
+const REMEMBER_ENDED: Duration = Duration::from_secs(600);
+
 /// An invitation waiting for an answer.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Pending {
     pub who: String,
     pub plan: GroupPlan,
@@ -138,11 +213,28 @@ pub(super) struct Extend {
     last: Option<u64>,
     notices: Arc<Mutex<Vec<String>>>,
     ctx: egui::Context,
+    /// Groups that ended here, and when.
+    ended: Vec<(u64, std::time::Instant)>,
+    /// Since when no other computer of the running group is connected here.
+    alone_since: Option<std::time::Instant>,
+    /// This account's computers and sign-in, as now: the running group dials with them.
+    machines: Arc<Mutex<Vec<Machine>>>,
+    session: Arc<Mutex<Option<Session>>>,
 }
 
 impl Extend {
     pub(super) fn new(ctx: egui::Context) -> Self {
-        Extend { running: None, pending: None, last: None, notices: Arc::default(), ctx }
+        Extend {
+            running: None,
+            pending: None,
+            last: None,
+            notices: Arc::default(),
+            ctx,
+            ended: Vec::new(),
+            alone_since: None,
+            machines: Arc::default(),
+            session: Arc::default(),
+        }
     }
 
     /// Whether a group runs here.
@@ -154,17 +246,17 @@ impl Extend {
         self.running.as_ref().filter(|r| !r.ended()).map(|r| r.state())
     }
 
-    /// Starts `plan` here (from the arrangement, or joining someone's).
+    /// Starts `plan` here (from the arrangement, or joining someone's), leaving any other.
     pub(super) fn start(&mut self, plan: GroupPlan, here: &Here) -> Result<()> {
         self.pending = None;
-        if let Some(r) = self.running.take() {
-            r.quit();
-        }
+        self.quit();
+        self.see(here);
         let capture: Option<Arc<dyn Capture>> = capture::open().ok().map(Arc::from);
-        let (machines, session) = (here.machines.to_vec(), here.session.cloned());
+        let (machines, session) = (self.machines.clone(), self.session.clone());
         let dial = Box::new(move |p: &GroupPlace| {
-            let m = dialable(&machines, &p.host)?;
-            crate::agents::machine_opts(session.as_ref()?, m).ok()
+            let list = machines.lock().unwrap();
+            let m = dialable(&list, &p.host)?;
+            crate::agents::machine_opts(session.lock().unwrap().as_ref()?, m).ok()
         });
         let (notices, ctx) = (self.notices.clone(), self.ctx.clone());
         let notify = Box::new(move |text: String| {
@@ -173,6 +265,7 @@ impl Extend {
         });
         let setup = Setup { me: here.me, plan, capture, dial, password: None, notify };
         self.running = Some(driver::start(setup, here.rt)?);
+        self.alone_since = None;
         Ok(())
     }
 
@@ -186,15 +279,23 @@ impl Extend {
     /// Parar here: the group ends everywhere.
     pub(super) fn stop(&mut self) {
         if let Some(r) = self.running.take() {
+            self.remember_ended(r.state().id);
             r.stop();
         }
     }
 
-    /// The app is closing: this computer leaves the group.
+    /// This computer leaves the group (the app is closing, or another group replaces it).
     pub(super) fn quit(&mut self) {
         if let Some(r) = self.running.take() {
+            self.remember_ended(r.state().id);
             r.quit();
         }
+    }
+
+    fn remember_ended(&mut self, id: u64) {
+        let now = std::time::Instant::now();
+        self.ended.retain(|(_, at)| now.duration_since(*at) < REMEMBER_ENDED);
+        self.ended.push((id, now));
     }
 
     /// Joins the group the person here was asked about.
@@ -209,33 +310,66 @@ impl Extend {
         self.pending = None;
     }
 
+    /// The account's computers and sign-in as they are now.
+    fn see(&self, here: &Here) {
+        *self.machines.lock().unwrap() = here.machines.to_vec();
+        *self.session.lock().unwrap() = here.session.cloned();
+    }
+
     /// The host's mail, taken once; returns what to tell the person here.
     pub(super) fn poll(&mut self, mail: &[GroupMail], here: &Here) -> Vec<String> {
-        if self.running.as_ref().is_some_and(|r| r.ended()) {
+        if let Some(id) = self.running.as_ref().filter(|r| r.ended()).map(|r| r.state().id) {
             self.running = None;
+            self.remember_ended(id);
+        }
+        if self.running.is_some() {
+            self.see(here);
+            if alone(&mut self.alone_since, here.group_sessions, std::time::Instant::now()) {
+                self.quit();
+                self.notices.lock().unwrap().push(
+                    t!(
+                        "The keyboard-and-mouse group ended: no other computer of it is connected here.",
+                        "O grupo de teclado e mouse terminou: nenhum outro computador dele está conectado aqui."
+                    )
+                    .into(),
+                );
+            }
+        }
+        // Until this account's computers are known, mail waits (what came before the app
+        // started is still set aside on the first call).
+        if !here.loaded {
+            if self.last.is_none() {
+                new_mail(mail, &mut self.last, SystemTime::now());
+            }
+            return std::mem::take(&mut *self.notices.lock().unwrap());
         }
         for m in new_mail(mail, &mut self.last, SystemTime::now()) {
-            if let Some(r) = &self.running {
-                r.mail(m.msg);
-                continue;
-            }
-            let answer = invite(&m, here.user);
-            match m.msg {
-                GroupMsg::Start(plan) if plan.members.iter().any(|p| p.host == here.me) => match answer {
-                    Invite::Join => {
-                        let names = others(&plan, here.me);
-                        match self.start(plan, here) {
-                            Ok(()) => self.notices.lock().unwrap().push(tf!(
-                                "This computer joined the keyboard-and-mouse group with {names}.",
-                                "Este computador entrou no grupo de teclado e mouse com {names}."
-                            )),
-                            Err(e) => self.notices.lock().unwrap().push(format!("{e:#}")),
-                        }
+            let running = self.running.as_ref().map(|r| r.state().id);
+            let ended: Vec<u64> = self.ended.iter().map(|(id, _)| *id).collect();
+            match decide(&m, running, &ended, here.me, here.user) {
+                Decision::ToGroup(msg) => {
+                    if let Some(r) = &self.running {
+                        r.mail(msg);
                     }
-                    Invite::Ask { who } => self.pending = Some(Pending { who, plan }),
-                },
-                GroupMsg::Stop { id } if self.pending.as_ref().is_some_and(|p| p.plan.id == id) => self.pending = None,
-                _ => {}
+                }
+                Decision::Join(plan) => {
+                    let names = others(&plan, here.me);
+                    match self.start(plan, here) {
+                        Ok(()) => self.notices.lock().unwrap().push(tf!(
+                            "This computer joined the keyboard-and-mouse group with {names}.",
+                            "Este computador entrou no grupo de teclado e mouse com {names}."
+                        )),
+                        Err(e) => self.notices.lock().unwrap().push(format!("{e:#}")),
+                    }
+                }
+                Decision::Ask(p) => self.pending = Some(p),
+                Decision::Forget(id) => {
+                    if self.pending.as_ref().is_some_and(|p| p.plan.id == id) {
+                        self.pending = None;
+                    }
+                    self.remember_ended(id);
+                }
+                Decision::Ignore => {}
             }
         }
         std::mem::take(&mut *self.notices.lock().unwrap())
@@ -301,7 +435,7 @@ mod tests {
 
     #[test]
     fn someone_elses_group_asks_first() {
-        let start = |from_user| mail(1, 0, from_user, GroupMsg::Stop { id: 1 });
+        let start = |from_user| mail(1, 0, from_user, GroupMsg::Start(group(1, Some(3), ME)));
         assert_eq!(invite(&start(Some(9)), Some(3)), Invite::Ask { who: "Ana".into() });
         assert_eq!(invite(&start(None), Some(3)), Invite::Ask { who: "Ana".into() });
         assert_eq!(invite(&start(Some(3)), None), Invite::Ask { who: "Ana".into() });
@@ -329,23 +463,99 @@ mod tests {
         let me = [7; 32];
         let saved = Saved {
             places: vec![
-                SavedPlace { host: format_host_id(&me), x: 10, y: 0 },
-                SavedPlace { host: format_host_id(&casa), x: 1930, y: -40 },
-                SavedPlace { host: format_host_id(&sala), x: -1920, y: 0 },
+                SavedPlace { host: format_host_id(&me), x: 10, y: 0, w: 3024, h: 1964 },
+                SavedPlace { host: format_host_id(&casa), x: 1930, y: -40, w: 0, h: 0 },
+                SavedPlace { host: format_host_id(&sala), x: -1920, y: 0, w: 1920, h: 1080 },
             ],
         };
         let back: Saved = toml::from_str(&toml::to_string(&saved).unwrap()).unwrap();
         assert_eq!(back, saved);
         // Sala is offline: not in the group.
         assert_eq!(
-            back.plan(4, (me, "Mac".into()), &list),
+            back.plan(4, Some(3), (me, "Mac".into()), &list),
             GroupPlan {
                 id: 4,
+                owner: Some(3),
                 members: vec![
-                    GroupPlace { host: me, name: "Mac".into(), x: 10, y: 0 },
-                    GroupPlace { host: casa, name: "Casa".into(), x: 1930, y: -40 },
+                    GroupPlace { host: me, name: "Mac".into(), x: 10, y: 0, w: 3024, h: 1964 },
+                    // Not known when placed: the placeholder.
+                    GroupPlace { host: casa, name: "Casa".into(), x: 1930, y: -40, w: 1920, h: 1080 },
                 ],
             }
         );
+    }
+
+    const ME: HostId = [7; 32];
+
+    fn group(id: u64, owner: Option<i64>, with: HostId) -> GroupPlan {
+        let place = |host, x| GroupPlace { host, name: "x".into(), x, y: 0, w: 1920, h: 1080 };
+        GroupPlan { id, owner, members: vec![place([8; 32], 0), place(with, 1920)] }
+    }
+
+    #[test]
+    fn a_group_someone_else_started_asks_even_through_my_own_computer() {
+        // My other computer joined Bia's group and passes it on: still Bia's.
+        let passed_on = mail(1, 0, Some(3), GroupMsg::Start(group(1, Some(9), ME)));
+        assert_eq!(invite(&passed_on, Some(3)), Invite::Ask { who: "Ana".into() });
+        assert_eq!(
+            decide(&passed_on, None, &[], ME, Some(3)),
+            Decision::Ask(Pending { who: "Ana".into(), plan: group(1, Some(9), ME) })
+        );
+    }
+
+    #[test]
+    fn a_stopped_group_does_not_come_back() {
+        let again = mail(1, 0, Some(3), GroupMsg::Start(group(5, Some(3), ME)));
+        assert_eq!(decide(&again, None, &[5], ME, Some(3)), Decision::Ignore);
+        // Stop is remembered too, for a group that was only being asked about.
+        assert_eq!(decide(&mail(2, 0, Some(9), GroupMsg::Stop { id: 6 }), None, &[], ME, Some(3)), Decision::Forget(6));
+    }
+
+    #[test]
+    fn a_new_group_from_the_same_account_replaces_the_running_one() {
+        let new = mail(1, 0, Some(3), GroupMsg::Start(group(5, Some(3), ME)));
+        assert_eq!(decide(&new, Some(4), &[], ME, Some(3)), Decision::Join(group(5, Some(3), ME)));
+        // Its own group's mail goes to it, even a plan that leaves this computer out.
+        let without = mail(2, 0, Some(3), GroupMsg::Start(group(4, Some(3), [9; 32])));
+        assert_eq!(
+            decide(&without, Some(4), &[], ME, Some(3)),
+            Decision::ToGroup(GroupMsg::Start(group(4, Some(3), [9; 32])))
+        );
+        let lead = mail(3, 0, Some(3), GroupMsg::Lead { id: 4, by: [8; 32] });
+        assert_eq!(decide(&lead, Some(4), &[], ME, Some(3)), Decision::ToGroup(GroupMsg::Lead { id: 4, by: [8; 32] }));
+    }
+
+    #[test]
+    fn the_group_ends_here_once_no_one_else_is_in_it() {
+        let t0 = std::time::Instant::now();
+        let mut since = None;
+        assert!(!alone(&mut since, 0, t0));
+        assert!(!alone(&mut since, 0, t0 + Duration::from_secs(29)));
+        // Someone came back: the count starts over.
+        assert!(!alone(&mut since, 1, t0 + Duration::from_secs(30)));
+        assert!(!alone(&mut since, 0, t0 + Duration::from_secs(31)));
+        assert!(alone(&mut since, 0, t0 + Duration::from_secs(62)));
+    }
+
+    #[test]
+    fn mail_waits_for_the_computer_list() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut extend = Extend::new(egui::Context::default());
+        let start = mail(1, 0, Some(3), GroupMsg::Start(group(5, Some(3), ME)));
+        let here = |loaded| Here {
+            me: ME,
+            user: Some(3),
+            session: None,
+            machines: &[],
+            rt: rt.handle(),
+            loaded,
+            group_sessions: 1,
+        };
+        extend.poll(&[], &here(false));
+        extend.poll(std::slice::from_ref(&start), &here(false));
+        assert!(!extend.running(), "joined before this account's computers were known");
+        extend.poll(std::slice::from_ref(&start), &here(true));
+        assert!(extend.running());
+        extend.quit();
     }
 }

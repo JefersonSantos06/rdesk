@@ -94,9 +94,11 @@ async fn a_group_crosses_to_a_real_host_and_back() {
 
     let plan = GroupPlan {
         id: 1,
+        owner: None,
         members: vec![
-            GroupPlace { host: A, name: "Mac".into(), x: 0, y: 0 },
-            GroupPlace { host: b, name: "Casa".into(), x: 1920, y: 0 },
+            GroupPlace { host: A, name: "Mac".into(), x: 0, y: 0, w: 1920, h: 1080 },
+            // Its two screens side by side: 1280×720 and 800×600.
+            GroupPlace { host: b, name: "Casa".into(), x: 1920, y: 0, w: 2080, h: 720 },
         ],
     };
     let fake = Arc::new(Fake::new(vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }]));

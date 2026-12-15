@@ -5,15 +5,12 @@ use egui::{Align2, FontId, Rect, Sense, Stroke, StrokeKind, Vec2, vec2};
 use rdesk_common::config::format_host_id;
 use rdesk_common::{t, tf};
 
-use super::extend::{Saved, SavedPlace};
+use super::extend::{PLACEHOLDER, Saved, SavedPlace};
 use crate::extend::geometry::HostId;
 use crate::ui;
 
 /// How close (in screen pixels of the arrangement) an edge comes before it sticks to another.
 pub(super) const SNAP: i32 = 40;
-
-/// A box until its computer's screens are known.
-const PLACEHOLDER: (i32, i32) = (1920, 1080);
 
 /// The canvas, in points.
 const CANVAS: Vec2 = vec2(560.0, 280.0);
@@ -75,8 +72,15 @@ impl Panel {
         let mut boxes = vec![Placed { host: me.0, name: me.1, x: x as f32, y: y as f32, w: size.0, h: size.1 }];
         for (host, name) in may_join {
             if let Some((x, y)) = at(host) {
-                let (w, h) = PLACEHOLDER;
-                boxes.push(Placed { host: *host, name: name.clone(), x: x as f32, y: y as f32, w, h });
+                let (w, h) = saved.size(host);
+                boxes.push(Placed {
+                    host: *host,
+                    name: name.clone(),
+                    x: x as f32,
+                    y: y as f32,
+                    w: w as i32,
+                    h: h as i32,
+                });
             }
         }
         Panel { boxes, frozen: None }
@@ -88,7 +92,13 @@ impl Panel {
             places: self
                 .boxes
                 .iter()
-                .map(|b| SavedPlace { host: format_host_id(&b.host), x: b.rect().0, y: b.rect().1 })
+                .map(|b| SavedPlace {
+                    host: format_host_id(&b.host),
+                    x: b.rect().0,
+                    y: b.rect().1,
+                    w: b.w as u32,
+                    h: b.h as u32,
+                })
                 .collect(),
         }
     }
@@ -100,7 +110,7 @@ impl Panel {
 
     fn add(&mut self, host: HostId, name: String) {
         let right = self.boxes.iter().map(|b| b.x as i32 + b.w).max().unwrap_or(0);
-        let (w, h) = PLACEHOLDER;
+        let (w, h) = (PLACEHOLDER.0 as i32, PLACEHOLDER.1 as i32);
         let y = self.boxes[0].y;
         self.boxes.push(Placed { host, name, x: right as f32, y, w, h });
     }
@@ -274,9 +284,9 @@ pub(super) fn gallery() -> Vec<super::gallery::Screen> {
     let may_join: Vec<(HostId, String)> = ids[1..].iter().zip(&names[1..]).map(|(h, n)| (*h, n.to_string())).collect();
     let saved = Saved {
         places: vec![
-            SavedPlace { host: format_host_id(&ids[0]), x: 0, y: 0 },
-            SavedPlace { host: format_host_id(&ids[1]), x: 3024, y: 200 },
-            SavedPlace { host: format_host_id(&ids[2]), x: -1920, y: 0 },
+            SavedPlace { host: format_host_id(&ids[0]), x: 0, y: 0, w: 0, h: 0 },
+            SavedPlace { host: format_host_id(&ids[1]), x: 3024, y: 200, w: 0, h: 0 },
+            SavedPlace { host: format_host_id(&ids[2]), x: -1920, y: 0, w: 0, h: 0 },
         ],
     };
     vec![

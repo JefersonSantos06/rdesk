@@ -555,12 +555,19 @@ pub struct GroupPlace {
     pub name: String,
     pub x: i32,
     pub y: i32,
+    /// The size of its box in the arrangement (its screens' bounds as whoever placed it knew
+    /// them): the pointer crosses by the boxes as arranged, whatever its real screens are.
+    pub w: u32,
+    pub h: u32,
 }
 
 /// A keyboard-and-mouse group: its computers, as arranged by whoever started it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupPlan {
     pub id: u64,
+    /// The account that started it (`None`: none signed in there). Only a group its own
+    /// account started joins a computer by itself.
+    pub owner: Option<i64>,
     pub members: Vec<GroupPlace>,
 }
 

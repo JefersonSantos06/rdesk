@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rdesk_common::tf;
-use rdesk_proto::{GroupMsg, GroupPlan, InputEvent, Key, MouseButton};
+use rdesk_proto::{GroupMsg, GroupPlace, GroupPlan, InputEvent, Key, MouseButton};
 
 use super::geometry::{Crossing, HostId, Placed, ScreenRect, Side, cross};
 
@@ -102,6 +102,8 @@ pub struct Coordinator {
     sent: Vec<Held>,
     /// Sent away, then released there by `ReleaseAll`: their release here is swallowed.
     orphans: Vec<Held>,
+    /// Pressed here and not let go yet: their repeats and release stay here.
+    home_held: Vec<Held>,
     ctrl: [bool; 2],
     alt: [bool; 2],
 }
@@ -120,6 +122,7 @@ impl Coordinator {
             ended: false,
             sent: Vec::new(),
             orphans: Vec::new(),
+            home_held: Vec::new(),
             ctrl: [false; 2],
             alt: [false; 2],
         }
@@ -221,7 +224,7 @@ impl Coordinator {
         }
         match msg {
             GroupMsg::Start(plan) if plan.id == self.plan.id => self.take_plan(plan),
-            GroupMsg::Lead { id, by } if id == self.plan.id && by != self.me => {
+            GroupMsg::Lead { id, by } if id == self.plan.id && by != self.me && self.is_member(&by) => {
                 self.leading = false;
                 self.home()
             }
@@ -285,9 +288,15 @@ impl Coordinator {
         outs
     }
 
-    /// A new plan for the same group; the pointer comes home if its computer left it.
+    /// A new plan for the same group; the pointer comes home if its computer left it, and
+    /// the group ends here if this computer left it.
     fn take_plan(&mut self, plan: GroupPlan) -> Vec<Out> {
         self.plan = plan;
+        // Refusals were for the old plan: a new one tries them again.
+        self.out.clear();
+        if !self.is_member(&self.me) {
+            return self.end(None);
+        }
         match self.at {
             Where::At(h) if !self.plan.members.iter().any(|m| m.host == h) => self.come_back(h),
             _ => vec![],
@@ -295,16 +304,24 @@ impl Coordinator {
     }
 
     fn at_home(&mut self, ev: Local) -> (Verdict, Vec<Out>) {
-        let release = match ev {
-            Local::Key { key, down: false } => Some(Held::Key(key)),
-            Local::Button { button, down: false } => Some(Held::Button(button)),
+        let held = match ev {
+            Local::Key { key, down } => Some((Held::Key(key), down)),
+            Local::Button { button, down } => Some((Held::Button(button), down)),
             _ => None,
         };
-        if let Some(held) = release
-            && let Some(i) = self.orphans.iter().position(|h| *h == held)
-        {
-            self.orphans.swap_remove(i);
-            return (Verdict::Swallow, vec![]);
+        if let Some((held, down)) = held {
+            // Let go of away (`ReleaseAll`), and released now: this computer never had it.
+            if !down && take(&mut self.orphans, held) {
+                return (Verdict::Swallow, vec![]);
+            }
+            if down {
+                // Still held from away, now repeating here: from now on it is this computer's.
+                take(&mut self.orphans, held);
+                add(&mut self.home_held, held);
+            } else {
+                take(&mut self.home_held, held);
+            }
+            return (Verdict::Pass, vec![]);
         }
         let Local::Edge { side, x, y } = ev else { return (Verdict::Pass, vec![]) };
         match self.cross(self.me, side, (x, y)) {
@@ -323,7 +340,7 @@ impl Coordinator {
             Local::Edge { .. } => vec![],
             Local::Scroll { dx, dy } => vec![Out::Send(h, InputEvent::Scroll { dx, dy })],
             Local::Key { key: Key::Escape, down: true } if self.ctrl.contains(&true) && self.alt.contains(&true) => {
-                self.orphans.push(Held::Key(Key::Escape));
+                add(&mut self.orphans, Held::Key(Key::Escape));
                 return (Verdict::Swallow, self.come_back(h));
             }
             Local::Key { key, down } => return self.held(h, Held::Key(key), down, InputEvent::Key { key, down }),
@@ -334,22 +351,25 @@ impl Coordinator {
         (Verdict::Swallow, outs)
     }
 
-    /// A key or button away: its release goes where it was pressed.
+    /// A key or button away: its release goes where it was pressed. A key the system
+    /// repeats goes where it was first pressed, or nowhere if that computer let go of it.
     fn held(&mut self, h: HostId, held: Held, down: bool, ev: InputEvent) -> (Verdict, Vec<Out>) {
         if down {
-            if !self.sent.contains(&held) {
-                self.sent.push(held);
+            if self.home_held.contains(&held) || self.orphans.contains(&held) {
+                return (Verdict::Swallow, vec![]);
             }
+            add(&mut self.sent, held);
             return (Verdict::Swallow, vec![Out::Send(h, ev)]);
         }
-        match self.sent.iter().position(|s| *s == held) {
-            Some(i) => {
-                self.sent.swap_remove(i);
-                (Verdict::Swallow, vec![Out::Send(h, ev)])
-            }
-            // Pressed here before the pointer left: let go here.
-            None => (Verdict::Pass, vec![]),
+        if take(&mut self.sent, held) {
+            return (Verdict::Swallow, vec![Out::Send(h, ev)]);
         }
+        if take(&mut self.orphans, held) {
+            return (Verdict::Swallow, vec![]);
+        }
+        // Pressed here before the pointer left (or before the group): let go here.
+        take(&mut self.home_held, held);
+        (Verdict::Pass, vec![])
     }
 
     fn modifiers(&mut self, ev: Local) {
@@ -384,34 +404,132 @@ impl Coordinator {
 
     /// Everything pressed away was let go there: its release here is swallowed.
     fn drop_held(&mut self) {
-        self.orphans.append(&mut self.sent);
+        for held in std::mem::take(&mut self.sent) {
+            add(&mut self.orphans, held);
+        }
+    }
+
+    fn is_member(&self, h: &HostId) -> bool {
+        self.plan.members.iter().any(|m| m.host == *h)
     }
 
     fn reachable(&self, h: &HostId) -> bool {
         *h == self.me
-            || (self.plan.members.iter().any(|m| m.host == *h)
+            || (self.is_member(h)
                 && !self.down.contains(h)
                 && !self.out.contains_key(h)
                 && self.screens.contains_key(h))
     }
 
+    /// Where the pointer goes, by the boxes as arranged: each computer's real screens are
+    /// fitted into its box, and the point it lands on is taken back to its real screens.
     fn cross(&self, from: HostId, side: Side, at: (i32, i32)) -> Crossing {
+        let shapes: Vec<(HostId, Shape)> = self.plan.members.iter().map(|m| (m.host, self.shape(m))).collect();
+        let shape = |h: &HostId| shapes.iter().find(|(s, _)| s == h).map(|(_, s)| s);
+        let Some(start) = shape(&from) else { return Crossing::Wall };
         let layout: Vec<Placed> = self
             .plan
             .members
             .iter()
-            .map(|m| Placed {
-                host: m.host,
-                origin: (m.x, m.y),
-                screens: self.screens.get(&m.host).cloned().unwrap_or_else(|| vec![UNKNOWN]),
-            })
+            .zip(&shapes)
+            .map(|(m, (_, s))| Placed { host: m.host, origin: (m.x, m.y), screens: s.boxed.clone() })
             .collect();
-        cross(&layout, from, side, at, &|h| self.reachable(h))
+        match cross(&layout, from, side, start.to_box(at), &|h| self.reachable(h)) {
+            Crossing::To { host, x, y } => match shape(&host) {
+                Some(s) => {
+                    let (x, y) = s.to_real((x, y));
+                    Crossing::To { host, x, y }
+                }
+                None => Crossing::Wall,
+            },
+            Crossing::Wall => Crossing::Wall,
+        }
+    }
+
+    /// A computer's real screens and the same fitted into its box.
+    fn shape(&self, m: &GroupPlace) -> Shape {
+        let real = self.screens.get(&m.host).cloned().unwrap_or_else(|| vec![UNKNOWN]);
+        Shape::new(real, (m.w, m.h))
     }
 
     fn name(&self, h: HostId) -> String {
         self.plan.members.iter().find(|m| m.host == h).map(|m| m.name.clone()).unwrap_or_default()
     }
+}
+
+/// Adds `held` once.
+fn add(list: &mut Vec<Held>, held: Held) {
+    if !list.contains(&held) {
+        list.push(held);
+    }
+}
+
+/// Removes `held`; whether it was there.
+fn take(list: &mut Vec<Held>, held: Held) -> bool {
+    let before = list.len();
+    list.retain(|h| *h != held);
+    list.len() != before
+}
+
+/// A computer's real screens, and the same fitted into the box it was given in the
+/// arrangement (box coordinates start at 0, 0).
+struct Shape {
+    real: Vec<ScreenRect>,
+    boxed: Vec<ScreenRect>,
+}
+
+impl Shape {
+    fn new(real: Vec<ScreenRect>, size: (u32, u32)) -> Self {
+        let x0 = real.iter().map(|r| i64::from(r.x)).min().unwrap_or(0);
+        let y0 = real.iter().map(|r| i64::from(r.y)).min().unwrap_or(0);
+        let x1 = real.iter().map(|r| i64::from(r.x) + i64::from(r.w)).max().unwrap_or(1);
+        let y1 = real.iter().map(|r| i64::from(r.y) + i64::from(r.h)).max().unwrap_or(1);
+        let (bw, bh) = ((x1 - x0).max(1), (y1 - y0).max(1));
+        // A box of no size (an old plan): the screens' own bounds.
+        let (w, h) = if size.0 == 0 || size.1 == 0 { (bw, bh) } else { (i64::from(size.0), i64::from(size.1)) };
+        let boxed = real
+            .iter()
+            .map(|r| {
+                let (rx, ry) = (i64::from(r.x) - x0, i64::from(r.y) - y0);
+                let (sx, sy) = (rx * w / bw, ry * h / bh);
+                let ex = (rx + i64::from(r.w)) * w / bw;
+                let ey = (ry + i64::from(r.h)) * h / bh;
+                ScreenRect { x: sx as i32, y: sy as i32, w: (ex - sx).max(1) as u32, h: (ey - sy).max(1) as u32 }
+            })
+            .collect();
+        Shape { real, boxed }
+    }
+
+    /// A point of the real screens, in the box.
+    fn to_box(&self, p: (i32, i32)) -> (i32, i32) {
+        map(&self.real, &self.boxed, p)
+    }
+
+    /// A point of the box, on the real screens.
+    fn to_real(&self, p: (i32, i32)) -> (i32, i32) {
+        map(&self.boxed, &self.real, p)
+    }
+}
+
+/// `p` from the screen of `from` that holds it (or the nearest) to the same place on the
+/// matching screen of `to`; edges map onto edges.
+fn map(from: &[ScreenRect], to: &[ScreenRect], p: (i32, i32)) -> (i32, i32) {
+    let distance = |r: &ScreenRect| {
+        let dx = (r.x - p.0).max(p.0 - (r.x + r.w as i32 - 1)).max(0);
+        let dy = (r.y - p.1).max(p.1 - (r.y + r.h as i32 - 1)).max(0);
+        i64::from(dx) + i64::from(dy)
+    };
+    let Some(i) = (0..from.len().min(to.len())).min_by_key(|i| distance(&from[*i])) else { return p };
+    let (f, t) = (&from[i], &to[i]);
+    (axis(p.0, f.x, f.w, t.x, t.w), axis(p.1, f.y, f.h, t.y, t.h))
+}
+
+/// One axis of [`map`].
+fn axis(v: i32, from: i32, from_len: u32, to: i32, to_len: u32) -> i32 {
+    let (fl, tl) = (i64::from(from_len.max(1)), i64::from(to_len.max(1)));
+    let off = (i64::from(v) - i64::from(from)).clamp(0, fl - 1);
+    let out = if off == fl - 1 { tl - 1 } else { (off * tl / fl).min(tl - 1) };
+    (i64::from(to) + out) as i32
 }
 
 /// A pointer move as relative moves that fit the protocol.
@@ -431,7 +549,6 @@ fn moves(mut dx: i32, mut dy: i32) -> Vec<InputEvent> {
 mod tests {
     use super::*;
     use Out::*;
-    use rdesk_proto::GroupPlace;
 
     pub(super) const A: HostId = [1; 32];
     pub(super) const B: HostId = [2; 32];
@@ -439,9 +556,10 @@ mod tests {
     pub(super) fn plan() -> GroupPlan {
         GroupPlan {
             id: 5,
+            owner: Some(3),
             members: vec![
-                GroupPlace { host: A, name: "Mac".into(), x: 0, y: 0 },
-                GroupPlace { host: B, name: "Casa".into(), x: 1920, y: 0 },
+                GroupPlace { host: A, name: "Mac".into(), x: 0, y: 0, w: 1920, h: 1080 },
+                GroupPlace { host: B, name: "Casa".into(), x: 1920, y: 0, w: 1280, h: 720 },
             ],
         }
     }
@@ -667,5 +785,118 @@ mod tests {
         p.members[1].y = 100;
         assert_eq!(c.mail(GroupMsg::Start(p.clone())), vec![]);
         assert_eq!(c.plan(), &p);
+    }
+
+    const C: HostId = [3; 32];
+
+    fn place(host: HostId, x: i32, y: i32, w: u32, h: u32) -> GroupPlace {
+        GroupPlace { host, name: format!("{}", host[0]), x, y, w, h }
+    }
+
+    #[test]
+    fn a_button_held_across_two_computers_does_not_stick_at_home() {
+        let mut p = plan();
+        p.members.push(place(C, 3200, 0, 1920, 1080));
+        let mut c = Coordinator::new(A, p, vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }]);
+        c.screens(B, vec![ScreenRect { x: 0, y: 0, w: 1280, h: 720 }]);
+        c.screens(C, vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }]);
+        c.local(Local::Motion { dx: 0, dy: 0 });
+        c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 });
+        let left = |down| Local::Button { button: MouseButton::Left, down };
+        assert_eq!(
+            c.local(left(true)).1,
+            vec![Send(B, InputEvent::MouseButton { button: MouseButton::Left, down: true })]
+        );
+        assert_eq!(c.edge_push(B, Side::Right, 1279, 100), vec![Send(B, InputEvent::ReleaseAll), Enter(C, 0, 150)]);
+        // Let go on C: B already let go of it, C never had it, home never saw it.
+        assert_eq!(c.local(left(false)), (Verdict::Swallow, vec![]));
+        c.mail(GroupMsg::Lead { id: 5, by: B });
+        assert_eq!(c.where_(), Where::Home);
+        // A click at home is a click (the first touch also says this computer leads again).
+        assert_eq!(c.local(left(true)).0, Verdict::Pass);
+        assert_eq!(c.local(left(false)), (Verdict::Pass, vec![]));
+    }
+
+    #[test]
+    fn repeats_of_a_key_held_at_home_stay_home() {
+        let mut c = coordinator();
+        assert_eq!(c.local(key(Key::ShiftLeft, true)), (Verdict::Pass, vec![]));
+        c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 });
+        // The system repeats the held key: it stays here, as the key does.
+        assert_eq!(c.local(key(Key::ShiftLeft, true)), (Verdict::Swallow, vec![]));
+        assert_eq!(c.local(key(Key::ShiftLeft, false)), (Verdict::Pass, vec![]));
+    }
+
+    #[test]
+    fn a_key_still_held_after_coming_home_lets_go_at_home() {
+        let mut c = away();
+        c.local(key(Key::ControlLeft, true));
+        c.local(key(Key::AltLeft, true));
+        c.local(key(Key::Escape, true));
+        assert_eq!(c.where_(), Where::Home);
+        // Esc still held: its repeats now reach this computer, and so does its release.
+        assert_eq!(c.local(key(Key::Escape, true)), (Verdict::Pass, vec![]));
+        assert_eq!(c.local(key(Key::Escape, false)), (Verdict::Pass, vec![]));
+    }
+
+    #[test]
+    fn the_pointer_crosses_by_the_boxes_as_arranged() {
+        // This computer has a monitor at the left of its main one; its box spans both.
+        let me = vec![ScreenRect { x: -1920, y: 0, w: 1920, h: 1080 }, ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }];
+        let p =
+            GroupPlan { id: 5, owner: None, members: vec![place(A, 0, 0, 3840, 1080), place(B, -1920, 0, 1920, 1080)] };
+        let mut c = Coordinator::new(A, p, me);
+        c.screens(B, vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }]);
+        c.local(Local::Motion { dx: 0, dy: 0 });
+        assert_eq!(
+            c.local(Local::Edge { side: Side::Left, x: -1920, y: 540 }).1,
+            vec![Grab(true), Enter(B, 1919, 540)]
+        );
+        assert_eq!(
+            c.edge_push(B, Side::Right, 1919, 540),
+            vec![Send(B, InputEvent::ReleaseAll), Warp(-1920, 540), Grab(false)]
+        );
+    }
+
+    #[test]
+    fn a_computer_wider_than_its_box_still_crosses_back() {
+        // B was placed with the placeholder size; it really has two monitors.
+        let p =
+            GroupPlan { id: 5, owner: None, members: vec![place(A, 0, 0, 1920, 1080), place(B, -1920, 0, 1920, 1080)] };
+        let mut c = Coordinator::new(A, p, vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }]);
+        c.screens(B, vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }, ScreenRect { x: 1920, y: 0, w: 1920, h: 1080 }]);
+        c.local(Local::Motion { dx: 0, dy: 0 });
+        assert_eq!(c.local(Local::Edge { side: Side::Left, x: 0, y: 540 }).1, vec![Grab(true), Enter(B, 3839, 540)]);
+        assert_eq!(
+            c.edge_push(B, Side::Right, 3839, 540),
+            vec![Send(B, InputEvent::ReleaseAll), Warp(0, 540), Grab(false)]
+        );
+    }
+
+    #[test]
+    fn a_plan_without_this_computer_ends_the_group_here() {
+        let mut c = away();
+        let mut p = plan();
+        p.members.retain(|m| m.host != A);
+        assert_eq!(
+            c.mail(GroupMsg::Start(p)),
+            vec![Send(B, InputEvent::ReleaseAll), Warp(1919, 540), Grab(false), Ended]
+        );
+    }
+
+    #[test]
+    fn a_lead_from_outside_the_group_is_ignored() {
+        let mut c = away();
+        assert_eq!(c.mail(GroupMsg::Lead { id: 5, by: [9; 32] }), vec![]);
+        assert_eq!(c.where_(), Where::At(B));
+    }
+
+    #[test]
+    fn a_new_plan_lets_a_refused_computer_back() {
+        let mut c = coordinator();
+        c.refused(B, "busy".into());
+        assert_eq!(c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 }), (Verdict::Pass, vec![]));
+        c.mail(GroupMsg::Start(plan()));
+        assert_eq!(c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 }).1, vec![Grab(true), Enter(B, 0, 360)]);
     }
 }

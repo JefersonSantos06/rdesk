@@ -309,6 +309,11 @@ impl HostPage {
         self.reporter.snapshot().group_mail
     }
 
+    /// Keyboard-and-mouse group sessions into this computer now.
+    pub(super) fn group_sessions(&self) -> usize {
+        self.reporter.snapshot().group.len()
+    }
+
     pub(super) fn rt(&self) -> tokio::runtime::Handle {
         self.rt.handle().clone()
     }
