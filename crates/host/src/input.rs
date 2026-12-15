@@ -244,6 +244,18 @@ pub fn caps() -> Caps {
     BACKEND.get().map(|b| b.1).unwrap_or_default()
 }
 
+/// This system moves the pointer by an offset itself (a Wayland session: the portal).
+fn platform_moves_itself() -> bool {
+    #[cfg(all(desktop, target_os = "linux"))]
+    {
+        crate::wayland::active()
+    }
+    #[cfg(not(all(desktop, target_os = "linux")))]
+    {
+        false
+    }
+}
+
 fn make_backend(fake: bool) -> Box<dyn Backend> {
     if fake {
         return Box::new(LogBackend);
@@ -255,7 +267,7 @@ fn make_backend(fake: bool) -> Box<dyn Backend> {
         Ok(b) => b,
         Err(e) => {
             tracing::warn!("input injection unavailable for now ({e:#}); trying again when input comes");
-            Box::new(Retrying::new(platform_backend, e, RETRY_EVERY))
+            Box::new(Retrying::new(platform_backend, e, RETRY_EVERY).moving_itself(platform_moves_itself()))
         }
     }
 }
@@ -273,11 +285,19 @@ struct Retrying {
     last_try: Instant,
     every: Duration,
     why: String,
+    /// What [`Backend::moves_itself`] answers until the backend has started.
+    moves_itself: bool,
 }
 
 impl Retrying {
     fn new(make: fn() -> Result<Box<dyn Backend>>, first: anyhow::Error, every: Duration) -> Self {
-        Self { make, inner: None, last_try: Instant::now(), every, why: format!("{first:#}") }
+        Self { make, inner: None, last_try: Instant::now(), every, why: format!("{first:#}"), moves_itself: false }
+    }
+
+    /// The backend it waits for moves the pointer by itself (as the system says).
+    fn moving_itself(mut self, on: bool) -> Self {
+        self.moves_itself = on;
+        self
     }
 
     fn get(&mut self) -> Result<&mut dyn Backend> {
@@ -336,7 +356,11 @@ impl Backend for Retrying {
         self.get()?.mouse_rel(dx, dy)
     }
     fn moves_itself(&mut self) -> bool {
-        self.get().is_ok_and(|b| b.moves_itself())
+        // Not started just to be asked: until it is, the system says.
+        match self.inner.as_deref_mut() {
+            Some(b) => b.moves_itself(),
+            None => self.moves_itself,
+        }
     }
     fn caps_lock(&mut self) -> Option<bool> {
         self.get().ok()?.caps_lock()
@@ -1494,6 +1518,28 @@ mod tests {
         let before = TRIES.load(Ordering::SeqCst);
         assert!(slow.key(Key::KeyA, true).is_err());
         assert_eq!(TRIES.load(Ordering::SeqCst), before);
+    }
+
+    /// A system that moves the pointer itself says so before its input has started (Wayland's
+    /// portal, not ready yet), without starting it just to be asked.
+    #[test]
+    fn a_system_still_starting_says_whether_it_moves_by_itself() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static TRIES: AtomicU32 = AtomicU32::new(0);
+        fn make() -> Result<Box<dyn Backend>> {
+            TRIES.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("the portal is not ready")
+        }
+        let mut wayland = Retrying::new(make, anyhow::anyhow!("not yet"), Duration::ZERO).moving_itself(true);
+        assert!(wayland.moves_itself());
+        let mut other = Retrying::new(make, anyhow::anyhow!("not yet"), Duration::ZERO);
+        assert!(!other.moves_itself());
+        assert_eq!(TRIES.load(Ordering::SeqCst), 0);
+        // Once started, the backend answers.
+        let mut started =
+            Retrying::new(|| Ok(Box::new(Relative(Rec::default()))), anyhow::anyhow!("x"), Duration::ZERO);
+        started.key(Key::KeyA, true).unwrap();
+        assert!(started.moves_itself());
     }
 
     #[test]
