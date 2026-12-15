@@ -68,7 +68,7 @@ async fn sharing_controls_access_and_unsharing_kicks() {
         ..Default::default()
     }));
 
-    let ana_api = Api::new(&server_url, Some(ana_token)).unwrap();
+    let ana_api = Api::new(&server_url, Some(ana_token.clone())).unwrap();
     let bia_api = Api::new(&server_url, Some(bia_token.clone())).unwrap();
     wait_for("the host on the relay", || async {
         ana_api.machines().await.unwrap().iter().any(|m| m.id == reg.machine_id && m.online)
@@ -225,6 +225,46 @@ async fn sharing_controls_access_and_unsharing_kicks() {
         )
         .await
         .unwrap();
+
+    // Someone else connecting takes the computer over: Bia's session is closed and told it
+    // was Ana.
+    let (ticket, _) = bia_api.ticket(reg.machine_id, ep.id().as_bytes()).await.unwrap();
+    let c_bia = transport::connect(&ep, id, None, &net, Duration::from_secs(10)).await.unwrap();
+    let (mut w, mut r) = c_bia.conn.open_bi().await.unwrap();
+    let mut as_bia = ClientAuth {
+        client_name: "bia".into(),
+        resume: None,
+        ticket: Some(ticket),
+        keys: None,
+        key_filter: None,
+        password: None,
+    };
+    auth::client_handshake(&mut r, &mut w, c_bia.ek, c_bia.host_fingerprint, &mut as_bia).await.unwrap();
+    let ana_net = NetworkConfig { relay: Some(relay.clone()), token: Some(ana_token.clone()) };
+    let ana_ep = transport::bind(None, &ana_net, &TransportTuning::default(), Role::Client).await.unwrap();
+    let (ticket, _) = ana_api.ticket(reg.machine_id, ana_ep.id().as_bytes()).await.unwrap();
+    let c_ana = transport::connect(&ana_ep, id, None, &ana_net, Duration::from_secs(10)).await.unwrap();
+    let (mut w, mut r) = c_ana.conn.open_bi().await.unwrap();
+    let mut as_ana = ClientAuth {
+        client_name: "ana".into(),
+        resume: None,
+        ticket: Some(ticket),
+        keys: None,
+        key_filter: None,
+        password: None,
+    };
+    auth::client_handshake(&mut r, &mut w, c_ana.ek, c_ana.host_fingerprint, &mut as_ana).await.unwrap();
+    let reason = tokio::time::timeout(Duration::from_secs(15), c_bia.conn.closed()).await.expect("Bia not replaced");
+    match reason {
+        ConnectionError::ApplicationClosed(a) => {
+            assert_eq!(a.error_code, close::REPLACED);
+            assert_eq!(transport::taken_over_by(&a.reason).as_deref(), Some("ana@example.com"));
+        }
+        other => panic!("unexpected close: {other:?}"),
+    }
+    c_ana.conn.close(close::NORMAL, b"");
+    ana_ep.close().await;
+
     server.stop().await.unwrap();
     let new_key = iroh_base::SecretKey::generate();
     let server = rdesk_server::start_full(cfg, db, new_key.clone(), Some(old_key.public()), dir.path()).await.unwrap();

@@ -50,6 +50,15 @@ struct Current {
     user: Option<TicketUser>,
 }
 
+/// Whether a new session (`new`) may take the computer over from the one there now (`old`);
+/// `None` is a login without the server (this computer's own password or key), a person.
+/// Anyone takes over, except that an AI agent never pushes a person out: it waits for them
+/// to finish, while a person takes over from an agent.
+fn may_take_over(old: Option<&TicketUser>, new: Option<&TicketUser>) -> bool {
+    let is_agent = |u: Option<&TicketUser>| u.is_some_and(|u| u.agent.is_some());
+    !is_agent(new) || is_agent(old)
+}
+
 pub(crate) struct Server {
     reporter: Reporter,
     shared: Arc<Shared>,
@@ -680,29 +689,20 @@ impl Server {
         drop(_permit);
         transport::raise_stream_limits(&conn);
 
-        // One session at a time. The same person's newer session wins (their old link is
-        // probably half-dead); someone else's waits until it ends instead of throwing them out.
-        // Logins without the server (this computer's own password or key) are all the same
-        // person, as before. An AI agent is someone else than its user, and never pushes a
-        // person out: its user in person takes over from it.
+        // One session at a time, and the newer one takes over ([`may_take_over`]): the one
+        // there is told who did. Only an AI agent waits for a person to finish.
         let who = match &authed.user {
             Some(u) => u.label(),
             None => authed.client_name.clone(),
         };
+        let label_of = |old: &Current| old.user.as_ref().map(|a| a.label()).unwrap_or_else(|| t!("someone", "alguém").into());
         {
             let cur = self.current.lock().await;
             if let Some(old) = cur.as_ref()
                 && !old.task.is_finished()
-                && let Some(b) = &authed.user
-                && match &old.user {
-                    Some(a) => {
-                        a.identity() != b.identity()
-                            && !(b.agent.is_none() && a.agent.is_some() && a.user_id == b.user_id)
-                    }
-                    None => b.agent.is_some(),
-                }
+                && !may_take_over(old.user.as_ref(), authed.user.as_ref())
             {
-                let label = old.user.as_ref().map(|a| a.label()).unwrap_or_else(|| t!("someone", "alguém").into());
+                let label = label_of(old);
                 let reason = tf!("in use by {}", "em uso por {}", label);
                 self.reporter.event(
                     tf!(
@@ -738,7 +738,12 @@ impl Server {
         let mut cur = self.current.lock().await;
         if let Some(old) = cur.take() {
             tracing::info!("new session from {peer} replaces the previous one");
-            old.conn.close(close::REPLACED, b"replaced by a newer session");
+            if !old.task.is_finished() && old.session_id != authed.session_id {
+                let label = label_of(&old);
+                self.reporter
+                    .event(tf!("{who} took over from {label}", "{who} assumiu no lugar de {label}"), false);
+            }
+            old.conn.close(close::REPLACED, &transport::taken_over_reason(&who));
             let _ = tokio::time::timeout(Duration::from_secs(2), old.task).await;
             // Its terminals wait for it only when this is the same session coming back.
             if old.session_id != authed.session_id {
@@ -832,5 +837,59 @@ impl Server {
         *cur = Some(Current { conn, session_id, task, user });
         self.sync_now.notify_one();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rdesk_proto::ticket::AgentMark;
+    use rdesk_proto::{Access, Perms};
+
+    use super::*;
+
+    fn user(id: i64, agent: Option<i64>) -> TicketUser {
+        TicketUser {
+            user_id: id,
+            email: format!("u{id}@example.com"),
+            name: String::new(),
+            issued_at: 0,
+            expires_at: 0,
+            access: Access::FULL,
+            perms: Perms::ALL,
+            ask: false,
+            agent: agent.map(|a| AgentMark { id: a, name: format!("agent {a}") }),
+        }
+    }
+
+    #[test]
+    fn a_person_takes_over_from_another_person() {
+        assert!(may_take_over(Some(&user(1, None)), Some(&user(2, None))));
+    }
+
+    #[test]
+    fn a_person_takes_over_from_an_agent() {
+        assert!(may_take_over(Some(&user(1, Some(7))), Some(&user(2, None))));
+    }
+
+    #[test]
+    fn an_agent_never_takes_a_person() {
+        assert!(!may_take_over(Some(&user(1, None)), Some(&user(1, Some(7)))));
+        assert!(!may_take_over(Some(&user(1, None)), Some(&user(2, Some(8)))));
+    }
+
+    #[test]
+    fn same_agent_replaces_itself() {
+        assert!(may_take_over(Some(&user(1, Some(7))), Some(&user(1, Some(7)))));
+    }
+
+    #[test]
+    fn agent_never_takes_a_local_login() {
+        assert!(!may_take_over(None, Some(&user(1, Some(7)))));
+    }
+
+    #[test]
+    fn anyone_takes_over_a_local_login() {
+        assert!(may_take_over(None, Some(&user(1, None))));
+        assert!(may_take_over(None, None));
     }
 }
