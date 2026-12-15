@@ -66,13 +66,13 @@ O `rdesk mcp` lê a chave da variável de ambiente `RDESK_AGENT_KEY` ou de um ar
 ### Claude Code
 
 ```sh
-claude mcp add --transport stdio --env RDESK_AGENT_KEY=rdagent_... rdesk -- rdesk mcp
+claude mcp add rdesk --transport stdio --env RDESK_AGENT_KEY=rdagent_... -- rdesk mcp
 ```
 
 No Windows, se o `rdesk` não estiver no PATH, use o caminho completo. A janela da chave nova já mostra o comando pronto, com o caminho certo:
 
 ```powershell
-claude mcp add --transport stdio --env RDESK_AGENT_KEY=rdagent_... rdesk -- "C:\Program Files\rdesk\rdesk.exe" mcp
+claude mcp add rdesk --transport stdio --env RDESK_AGENT_KEY=rdagent_... -- "C:\Program Files\rdesk\rdesk.exe" mcp
 ```
 
 ### `.mcp.json` de um projeto

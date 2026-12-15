@@ -199,7 +199,7 @@ pub async fn update_agent_key(id: i64, machine_ids: Vec<i64>, group_ids: Vec<i64
 /// How to give a key to Claude Code (rdesk installed on the computer the agent runs on).
 #[frb(sync)]
 pub fn agent_key_setup(key: String) -> String {
-    format!("claude mcp add --transport stdio --env RDESK_AGENT_KEY={key} rdesk -- rdesk mcp")
+    format!("claude mcp add rdesk --transport stdio --env RDESK_AGENT_KEY={key} -- rdesk mcp")
 }
 
 /// Revoke a key: agents using it lose access at once, and their sessions end.
@@ -334,6 +334,15 @@ pub async fn computer_history(machine_id: i64) -> Result<Vec<HistoryItem>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--env` takes several values, so a server name right after it would be read as one.
+    #[test]
+    fn setup_command_names_the_server_before_env() {
+        assert_eq!(
+            agent_key_setup("rdagent_ab.cd".into()),
+            "claude mcp add rdesk --transport stdio --env RDESK_AGENT_KEY=rdagent_ab.cd -- rdesk mcp"
+        );
+    }
 
     fn entry(who: &str, method: &str) -> HistoryEntry {
         HistoryEntry {

@@ -92,7 +92,7 @@ fn load(ctx: &egui::Context, revoke: Option<i64>) -> Receiver<Load> {
 fn setup_text(key: &str) -> (String, String) {
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "rdesk".into());
     let quoted = if exe.contains(' ') { format!("\"{exe}\"") } else { exe.clone() };
-    let add = format!("claude mcp add --transport stdio --env RDESK_AGENT_KEY={key} rdesk -- {quoted} mcp");
+    let add = format!("claude mcp add rdesk --transport stdio --env RDESK_AGENT_KEY={key} -- {quoted} mcp");
     let command = exe.replace('\\', "\\\\").replace('"', "\\\"");
     let json = format!(
         "{{\n  \"mcpServers\": {{\n    \"rdesk\": {{\n      \"command\": \"{command}\",\n      \"args\": [\"mcp\"],\n      \
@@ -530,4 +530,20 @@ fn created_box(ui: &mut Ui, key: &str) {
             );
             copy_box(ui, &json);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--env` takes several values, so a server name right after it would be read as one.
+    #[test]
+    fn setup_command_names_the_server_before_env() {
+        let (add, _) = setup_text("rdagent_ab.cd");
+        assert!(
+            add.starts_with("claude mcp add rdesk --transport stdio --env RDESK_AGENT_KEY=rdagent_ab.cd -- "),
+            "{add}"
+        );
+        assert!(add.ends_with(" mcp"), "{add}");
+    }
 }

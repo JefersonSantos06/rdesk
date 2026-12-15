@@ -252,7 +252,7 @@ Nada vem ligado. O agente só chega a um computador com as três coisas juntas:
 A chave vem de `RDESK_AGENT_KEY` ou de um arquivo (`RDESK_AGENT_KEY_FILE`, `--key-file`), nunca da linha de comando:
 
 ```sh
-claude mcp add --transport stdio --env RDESK_AGENT_KEY=rdagent_... rdesk -- rdesk mcp
+claude mcp add rdesk --transport stdio --env RDESK_AGENT_KEY=rdagent_... -- rdesk mcp
 ```
 
 Ou num `.mcp.json`, com a chave no ambiente de quem usa:
