@@ -471,6 +471,9 @@ pub enum ExtClient {
     /// screen, keyboard and mouse and a terminal could do there by hand. Never from an
     /// agent's session. Answered with [`ExtHost::Agents`], or a notice saying why not.
     AllowAgents { on: bool },
+    /// A group session's pointer comes onto this computer here, in the coordinates of
+    /// [`ExtHost::Screens`] ([`Feature::Group`]).
+    EnterAt { x: i32, y: i32 },
 }
 
 /// One finger in [`ExtClient::Touch`]: the same `id` from when it touches until it lifts.
@@ -521,6 +524,32 @@ pub enum ExtHost {
     /// What AI agents may do here at most now (`None`: the computer refuses them), after
     /// [`ExtClient::AllowAgents`].
     Agents(Option<crate::Perms>),
+    /// This computer's screens, in the coordinates its pointer moves in, to a group session
+    /// ([`Feature::Group`]); again when they change. `exact: false`: the system moves the
+    /// pointer itself (Wayland), so the host cannot tell when it reaches an edge and sends no
+    /// [`ExtHost::EdgePush`].
+    Screens { rects: Vec<ScreenRect>, exact: bool },
+    /// This group session's pointer was pushed past the `side` edge of the screens, and stays
+    /// at `(x, y)`.
+    EdgePush { side: Side, x: i32, y: i32 },
+}
+
+/// An edge of a computer's screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// A screen, in the coordinates the computer's pointer moves in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
 }
 
 /// A pointer image: tightly packed RGBA (straight alpha), at most [`CursorShape::MAX`]
@@ -590,6 +619,10 @@ pub enum Feature {
     Exec,
     /// AI agents can be turned on or off here from this session ([`ExtClient::AllowAgents`]).
     AllowAgents,
+    /// A keyboard-and-mouse group session ([`crate::ALPN_GROUP`]): the computer's screens
+    /// ([`ExtHost::Screens`]), edge pushes ([`ExtHost::EdgePush`]) and entering at a point
+    /// ([`ExtClient::EnterAt`]). Listed only to group sessions.
+    Group,
 }
 
 /// What [`ExtClient::Power`] asks for.
@@ -605,8 +638,9 @@ pub enum PowerAction {
 /// 2: second frame format, automatic quality, pointer image; 3: phones' system buttons and
 /// typing as text; 4: lock keys; 5: locking the computer; 6: the session's permissions;
 /// 7: terminals that outlive a dropped link; 8: moving the pointer by an offset; 9: commands
-/// without a terminal and files written at a path; 10: turning AI agents on from a session).
-pub const EXT_REV: u16 = 10;
+/// without a terminal and files written at a path; 10: turning AI agents on from a session;
+/// 11: group sessions: screens, edge pushes, entering at a point).
+pub const EXT_REV: u16 = 11;
 
 /// The client's side of a terminal stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

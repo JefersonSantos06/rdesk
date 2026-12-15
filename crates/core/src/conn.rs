@@ -151,6 +151,17 @@ pub enum UiEvent {
     /// What the host's extensions stream offers (empty: an older host, none of them).
     /// Only when [`Extensions::wanted`].
     Extensions(Vec<Feature>),
+    /// A group session's computer's screens ([`ExtHost::Screens`]).
+    GroupScreens {
+        rects: Vec<rdesk_proto::ScreenRect>,
+        exact: bool,
+    },
+    /// A group session's pointer pushed past an edge there ([`ExtHost::EdgePush`]).
+    EdgePush {
+        side: rdesk_proto::Side,
+        x: i32,
+        y: i32,
+    },
     /// Where the host's pointer is on the shown monitor (normalized 0..=65535), with
     /// [`Extensions::cursor`].
     Cursor {
@@ -1679,6 +1690,8 @@ async fn extensions(
                     ExtHost::Notice(text) => notify(UiEvent::Notice(text)),
                     ExtHost::Perms(p) => notify(UiEvent::Perms(p)),
                     ExtHost::Agents(p) => notify(UiEvent::AgentsAllowed(p)),
+                    ExtHost::Screens { rects, exact } => notify(UiEvent::GroupScreens { rects, exact }),
+                    ExtHost::EdgePush { side, x, y } => notify(UiEvent::EdgePush { side, x, y }),
                     ExtHost::Hello { .. } => {}
                 }
             }
@@ -1702,6 +1715,7 @@ async fn extensions(
                     ExtClient::Locks { .. } => can(Feature::LockKeys),
                     ExtClient::Lock | ExtClient::LockOnEnd { .. } => can(Feature::Lock),
                     ExtClient::AllowAgents { .. } => can(Feature::AllowAgents),
+                    ExtClient::EnterAt { .. } => can(Feature::Group),
                     ExtClient::Hello { .. } => false,
                 };
                 if allowed {

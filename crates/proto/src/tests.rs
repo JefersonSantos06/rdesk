@@ -249,3 +249,31 @@ fn presence_proofs_round_trip_through_the_header() {
         assert_eq!(api::HereProof::parse(bad), None, "{bad}");
     }
 }
+
+#[test]
+fn group_messages_round_trip() {
+    let m = ExtHost::EdgePush { side: Side::Right, x: 1919, y: 540 };
+    assert_eq!(roundtrip(&m), m);
+    let m = ExtHost::Screens { rects: vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }], exact: true };
+    assert_eq!(roundtrip(&m), m);
+    let m = ExtClient::EnterAt { x: 0, y: 300 };
+    assert_eq!(roundtrip(&m), m);
+}
+
+/// Groups come after everything older: a feature, a host message and a client message from
+/// before rev 11 keep their numbers.
+#[test]
+fn group_variants_come_after_the_older_ones() {
+    let tag = |b: Vec<u8>| b[4];
+    assert_eq!(tag(encode(&Feature::Group).unwrap()), tag(encode(&Feature::AllowAgents).unwrap()) + 1);
+    assert_eq!(
+        tag(encode(&ExtHost::Screens { rects: vec![], exact: false }).unwrap()),
+        tag(encode(&ExtHost::Agents(None)).unwrap()) + 1
+    );
+    assert_eq!(
+        tag(encode(&ExtClient::EnterAt { x: 0, y: 0 }).unwrap()),
+        tag(encode(&ExtClient::AllowAgents { on: true }).unwrap()) + 1
+    );
+    assert_eq!(ALPN_GROUP, b"rdesk-group/1");
+    assert_eq!(EXT_REV, 11);
+}

@@ -20,6 +20,9 @@ pub use perms::{GroupPerm, GroupPerms, Perm, Perms};
 pub const PROTOCOL_VERSION: u16 = 2;
 /// QUIC ALPN identifier.
 pub const ALPN: &[u8] = b"rdesk/1";
+/// QUIC ALPN of a keyboard-and-mouse group session: it lives beside the computer's one
+/// session instead of taking its place ([`Feature::Group`]). Hosts from before groups refuse it.
+pub const ALPN_GROUP: &[u8] = b"rdesk-group/1";
 /// Default UDP port.
 pub const DEFAULT_PORT: u16 = 7420;
 /// Size of a video tile edge, in pixels.

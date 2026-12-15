@@ -2763,6 +2763,8 @@ impl ApplicationHandler<UiEvent> for App {
             }
             // The window never asks for it (Settings → AI agents does, in a session of its own).
             UiEvent::AgentsAllowed(_) => {}
+            // Only group sessions hear these.
+            UiEvent::GroupScreens { .. } | UiEvent::EdgePush { .. } => {}
             UiEvent::Perms(p) => {
                 self.perms = Some(p);
                 // The coarse access said everything: say what is left out.
