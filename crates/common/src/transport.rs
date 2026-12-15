@@ -48,6 +48,24 @@ pub mod close {
     pub const BUSY: VarInt = VarInt::from_u32(8);
 }
 
+/// The longest [`close::REPLACED`] reason that says who took over, in bytes.
+const TAKEN_OVER_MAX: usize = 200;
+const TAKEN_OVER_PREFIX: &[u8] = b"by ";
+
+/// The reason to close a session with [`close::REPLACED`] when `who` took the computer over
+/// (read back with [`taken_over_by`]); a long name is cut short.
+pub fn taken_over_reason(who: &str) -> Vec<u8> {
+    let who = &who[..who.floor_char_boundary(TAKEN_OVER_MAX - TAKEN_OVER_PREFIX.len())];
+    [TAKEN_OVER_PREFIX, who.as_bytes()].concat()
+}
+
+/// Who took the computer over, from a [`close::REPLACED`] reason (`None`: it does not say,
+/// as from hosts before this was added).
+pub fn taken_over_by(reason: &[u8]) -> Option<String> {
+    let who = std::str::from_utf8(reason.strip_prefix(TAKEN_OVER_PREFIX)?).ok()?;
+    (!who.is_empty()).then(|| who.to_string())
+}
+
 /// The host's long-lived identity: the secret key of its endpoint. Its public half is the
 /// host ID that clients dial.
 pub struct HostIdentity {
@@ -559,6 +577,28 @@ mod tests {
         assert_eq!(resolve("127.0.0.1:9", 7420).await.unwrap(), "127.0.0.1:9".parse().unwrap());
         assert_eq!(resolve("::1", 7420).await.unwrap(), "[::1]:7420".parse().unwrap());
         assert_eq!(resolve("localhost:9", 7420).await.unwrap().port(), 9);
+    }
+
+    #[test]
+    fn taken_over_reason_round_trips() {
+        let r = taken_over_reason("Ana <ana@example.com>");
+        assert_eq!(taken_over_by(&r).as_deref(), Some("Ana <ana@example.com>"));
+    }
+
+    #[test]
+    fn taken_over_reason_truncates_on_a_char_boundary() {
+        let who = "é".repeat(150); // 300 bytes
+        let r = taken_over_reason(&who);
+        assert!(r.len() <= 200);
+        let back = taken_over_by(&r).unwrap();
+        assert!(who.starts_with(&back) && !back.is_empty());
+    }
+
+    #[test]
+    fn old_hosts_reason_names_nobody() {
+        assert_eq!(taken_over_by(b"replaced by a newer session"), None);
+        assert_eq!(taken_over_by(b""), None);
+        assert_eq!(taken_over_by(b"by "), None);
     }
 
     #[test]
