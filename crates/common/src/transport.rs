@@ -14,7 +14,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 pub use iroh::Endpoint;
@@ -173,9 +173,34 @@ pub enum Role {
     Client,
 }
 
+/// How long a host waits for its port to be let go: a host stopped a moment ago (the app
+/// restarting its own, a service restarting) releases its sockets only once the last of its
+/// connections is dropped, a little after it said it stopped.
+const PORT_RELEASE_WAIT: Duration = Duration::from_secs(3);
+
 /// Create an endpoint. `key` is the host identity (clients pass `None`: a fresh key
 /// per process, since only the host's ID matters to rdesk).
 pub async fn bind(key: Option<SecretKey>, net: &NetworkConfig, t: &TransportTuning, role: Role) -> Result<Endpoint> {
+    let started = Instant::now();
+    loop {
+        match bind_once(key.clone(), net, t, role).await {
+            Err(e) if e.downcast_ref::<PortInUse>().is_some() && started.elapsed() < PORT_RELEASE_WAIT => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(ep) if started.elapsed() >= Duration::from_millis(100) => {
+                tracing::info!("UDP port {} was free after {} ms", host_port(role), started.elapsed().as_millis());
+                return Ok(ep);
+            }
+            r => return r,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("UDP port {0} is already in use (is another rdesk host running?)")]
+struct PortInUse(u16);
+
+async fn bind_once(key: Option<SecretKey>, net: &NetworkConfig, t: &TransportTuning, role: Role) -> Result<Endpoint> {
     let is_host = matches!(role, Role::Host { .. });
     let mut b = Endpoint::builder(presets::Minimal)
         .relay_mode(relay_mode(net)?)
@@ -200,8 +225,8 @@ pub async fn bind(key: Option<SecretKey>, net: &NetworkConfig, t: &TransportTuni
     }
     b.bind().await.map_err(|e| {
         let text = format!("{e:#} {:?}", std::error::Error::source(&e));
-        if text.contains("10048") || text.to_lowercase().contains("in use") {
-            anyhow!("UDP port {} is already in use (is another rdesk host running?)", host_port(role))
+        if port != 0 && (text.contains("10048") || text.to_lowercase().contains("in use")) {
+            anyhow!(PortInUse(port))
         } else {
             anyhow!(e).context("starting the network endpoint")
         }
@@ -459,7 +484,7 @@ pub fn log_paths(conn: &Connection, peer: &'static str) {
         conn.paths().iter().find(|p| p.remote_addr() == addr).map(|p| p.rtt()).unwrap_or_default()
     };
     tokio::spawn(async move {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let at = || format!("{:.1} s", started.elapsed().as_secs_f32());
         loop {
             let ev = tokio::select! {

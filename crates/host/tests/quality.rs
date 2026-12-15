@@ -99,7 +99,9 @@ async fn quality_changes_apply_during_the_session() {
     tokio::time::sleep(window).await;
     let (normal, _) = measure(&log, start, window);
 
-    write_msg(&mut w, &ClientMsg::SetQuality { max_fps: 5, jpeg_quality: 20 }).await.unwrap();
+    // A rate far below what any machine reaches: a debug build on a busy runner tops out near
+    // 10 fps, too close to 5 to tell the two apart.
+    write_msg(&mut w, &ClientMsg::SetQuality { max_fps: 2, jpeg_quality: 20 }).await.unwrap();
     tokio::time::sleep(settle).await;
     let start = Instant::now();
     tokio::time::sleep(window).await;
@@ -112,11 +114,14 @@ async fn quality_changes_apply_during_the_session() {
     let (fast, high_quality) = measure(&log, start, window);
 
     eprintln!(
-        "frames in {window:?}: {normal} (host settings), {slow} (5 fps, quality 20: {low_quality} B/JPEG tile), \
+        "frames in {window:?}: {normal} (host settings), {slow} (2 fps, quality 20: {low_quality} B/JPEG tile), \
          {fast} (30 fps, quality 95: {high_quality} B/JPEG tile)"
     );
-    assert!(slow <= 13, "asked for 5 fps, got {slow} frames in {window:?} (host settings: {normal})");
-    assert!(fast >= 2 * slow.max(1), "back to 30 fps, got {fast} frames in {window:?} (at 5 fps: {slow})");
+    assert!(slow <= 6, "asked for 2 fps, got {slow} frames in {window:?} (host settings: {normal})");
+    assert!(fast >= 2 * slow.max(1), "back to 30 fps, got {fast} frames in {window:?} (at 2 fps: {slow})");
+    // Back at full speed right away, whatever this machine's full speed is (quality 95 costs
+    // no more than 70 here: measured, the two windows are within a few frames).
+    assert!(2 * fast >= normal, "back to 30 fps, got {fast} frames in {window:?} (host settings: {normal})");
     // Each 64×64 JPEG carries its own tables (about 600 B), so sizes differ less than the
     // pictures do; unchanged, both measured within 2% of each other.
     assert!(

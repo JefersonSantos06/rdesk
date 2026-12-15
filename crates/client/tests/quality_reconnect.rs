@@ -16,13 +16,14 @@ async fn start_host() -> HostHandle {
         &tokio::runtime::Handle::current(),
         Reporter::silent(),
     );
-    for _ in 0..100 {
-        if matches!(host.status().state, HostState::Listening(_)) {
-            break;
+    for _ in 0..200 {
+        match host.status().state {
+            HostState::Listening(_) => return host,
+            HostState::Failed(why) => panic!("the host did not start: {why}"),
+            _ => tokio::time::sleep(Duration::from_millis(50)).await,
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    host
+    panic!("the host did not start within 10 s: {:?}", host.status().state);
 }
 
 /// The frame rates reported over `window`, from the second one on (the first may straddle a
@@ -54,6 +55,9 @@ fn wait_connected(rx: &mpsc::Receiver<UiEvent>, what: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn frame_rate_is_kept_across_a_reconnect() {
+    // Shown when the test fails: why the client disconnected, what it dialed, the host's events.
+    let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| "rdesk_core=info,rdesk_host=info".into());
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_test_writer().try_init();
     let dir = tempfile::tempdir().unwrap();
     // SAFETY: the only test in this binary; set before any thread reads the environment.
     unsafe { std::env::set_var("RDESK_CONFIG_DIR", dir.path()) };
@@ -95,7 +99,8 @@ async fn frame_rate_is_kept_across_a_reconnect() {
     let chosen = rates(&rx, Duration::from_secs(3));
     assert!(chosen.iter().all(|&f| f <= 7.0), "asked for 5 fps: {chosen:?}");
 
-    // The host restarts: the client reconnects to a session with the host's 30 fps.
+    // The host restarts on the same port: the client reconnects to a session with the host's
+    // 30 fps.
     host.shutdown().await;
     let host = start_host().await;
     wait_connected(&rx, "again after the host restarted");

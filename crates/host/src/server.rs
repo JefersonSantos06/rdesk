@@ -441,9 +441,12 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
         false,
     );
     println!("rdesk host ready. ID: {}", format_host_id(&host_fp));
+    // Every task given a clone of the endpoint: its sockets are released only once the last
+    // clone is dropped, so stopping waits for these to end.
+    let mut holders = Vec::new();
     {
         let (ep, net, reporter) = (ep.clone(), net.clone(), reporter.clone());
-        tokio::spawn(async move {
+        holders.push(tokio::spawn(async move {
             let relay = net.relay.clone().unwrap_or_default();
             match transport::wait_relay(&ep, &net, Duration::from_secs(10)).await {
                 Ok(true) => {
@@ -471,14 +474,14 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
                     );
                 }
             }
-        });
+        }));
     }
     if let Some(reg) = registration {
-        tokio::spawn(crate::sync::run(reg, ep.clone(), server.clone(), reporter.clone()));
+        holders.push(tokio::spawn(crate::sync::run(reg, ep.clone(), server.clone(), reporter.clone())));
     }
     {
         let (ep, server) = (ep.clone(), server.clone());
-        tokio::spawn(async move {
+        holders.push(tokio::spawn(async move {
             while let Some(incoming) = ep.accept().await {
                 let server = server.clone();
                 tokio::spawn(async move {
@@ -487,7 +490,7 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
                     }
                 });
             }
-        });
+        }));
     }
 
     // Anything but Disconnect (Stop, or the controller going away) ends the host.
@@ -503,8 +506,17 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
     }
     // The host stops, but not always its process (the app's own host): no shell outlives it.
     server.shared.shells.close_all();
-    // Closes what is left gracefully and releases the sockets.
+    // Closes what is left gracefully, then releases the sockets: they stay bound until the last
+    // clone of the endpoint is gone, and a host started right after this one (the app's own,
+    // restarted) would find its port still in use.
     let _ = tokio::time::timeout(Duration::from_secs(3), ep.close()).await;
+    for h in &holders {
+        h.abort();
+    }
+    for h in holders {
+        let _ = h.await;
+    }
+    drop(ep);
     reporter.event(t!("Host stopped", "O host parou"), false);
     Ok(())
 }
