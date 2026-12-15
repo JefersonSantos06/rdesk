@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rdesk_common::tf;
-use rdesk_proto::{InputEvent, Key, MouseButton, NavAction, TouchPoint};
+use rdesk_proto::{InputEvent, Key, MouseButton, NavAction, Side, TouchPoint};
 use tokio::sync::broadcast;
 
 use crate::capture::InputRect;
@@ -38,6 +38,11 @@ pub enum InputCmd {
     /// pointer moved by an offset ([`InputEvent::MouseMoveBy`]) may go.
     Screens(Vec<InputRect>),
     Event(Owner, InputEvent),
+    /// A group session's pointer comes onto this computer at this point (kept on the screens).
+    EnterAt(Owner, i32, i32),
+    /// Whether moves by an offset are kept on the screens here, so edge pushes are reported
+    /// (not where the system moves the pointer itself: [`Backend::moves_itself`]).
+    Exact(tokio::sync::oneshot::Sender<bool>),
     /// Where the pointer is on the current monitor (see [`Pointer`]).
     Pointer(tokio::sync::oneshot::Sender<Pointer>),
     /// Block the computer's own keyboard and mouse (Windows, with administrator rights), or
@@ -69,10 +74,21 @@ impl Pointer {
     pub const UNKNOWN: Pointer = Pointer { x: 0, y: 0, visible: false };
 }
 
+/// A session's pointer, moved by an offset, was pushed past an edge of the screens and
+/// stays at (`x`, `y`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EdgePush {
+    pub owner: Owner,
+    pub side: Side,
+    pub x: i32,
+    pub y: i32,
+}
+
 #[derive(Clone)]
 pub struct Injector {
     tx: mpsc::Sender<InputCmd>,
     problems: broadcast::Sender<String>,
+    edges: broadcast::Sender<EdgePush>,
 }
 
 impl Injector {
@@ -85,12 +101,14 @@ impl Injector {
     fn spawn_with(make: impl FnOnce() -> Box<dyn Backend> + Send + 'static, watch_uipi: bool) -> Self {
         let (tx, rx) = mpsc::channel::<InputCmd>();
         let (problems, _) = broadcast::channel(8);
+        let (edges, _) = broadcast::channel(64);
         let mut reporter = Reporter { tx: problems.clone(), last: None };
+        let edges_tx = edges.clone();
         std::thread::Builder::new()
             .name("rdesk-input".into())
             .spawn(move || {
                 let mut backend = make();
-                let mut state = State::default();
+                let mut state = State { edges: Some(edges_tx), ..Default::default() };
                 while let Ok(cmd) = rx.recv() {
                     // Started by the service: type into the sign-in, lock and UAC screens too.
                     #[cfg(windows)]
@@ -120,7 +138,7 @@ impl Injector {
                 state.release_all(backend.as_mut());
             })
             .expect("spawn input thread");
-        Self { tx, problems }
+        Self { tx, problems, edges }
     }
 
     pub fn send(&self, cmd: InputCmd) {
@@ -140,6 +158,23 @@ impl Injector {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.send(InputCmd::Pointer(tx));
         rx.await.unwrap_or(Pointer::UNKNOWN)
+    }
+
+    /// Put the pointer where a group session's pointer comes onto this computer.
+    pub fn enter_at(&self, owner: Owner, x: i32, y: i32) {
+        self.send(InputCmd::EnterAt(owner, x, y));
+    }
+
+    /// Whether edge pushes are reported here ([`InputCmd::Exact`]).
+    pub async fn edges_exact(&self) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.send(InputCmd::Exact(tx));
+        rx.await.unwrap_or(false)
+    }
+
+    /// Every session's edge pushes (each picks its own by [`EdgePush::owner`]).
+    pub fn subscribe_edges(&self) -> broadcast::Receiver<EdgePush> {
+        self.edges.subscribe()
     }
 
     /// Human-readable problems worth telling the remote user (rate-limited).
@@ -300,6 +335,9 @@ impl Backend for Retrying {
     fn mouse_rel(&mut self, dx: i32, dy: i32) -> Result<bool> {
         self.get()?.mouse_rel(dx, dy)
     }
+    fn moves_itself(&mut self) -> bool {
+        self.get().is_ok_and(|b| b.moves_itself())
+    }
     fn caps_lock(&mut self) -> Option<bool> {
         self.get().ok()?.caps_lock()
     }
@@ -329,6 +367,11 @@ pub trait Backend {
     /// does it with [`Backend::pointer`] and [`Backend::mouse_abs`], kept on the screens.
     fn mouse_rel(&mut self, _dx: i32, _dy: i32) -> Result<bool> {
         Ok(false)
+    }
+    /// The system moves the pointer by an offset itself ([`Backend::mouse_rel`] answers
+    /// `true`), so where it ends up is not known here.
+    fn moves_itself(&mut self) -> bool {
+        false
     }
     /// Block (or unblock) the local keyboard and mouse.
     fn block_local(&mut self, _on: bool) -> Result<()> {
@@ -376,6 +419,8 @@ struct State {
     /// What each session holds down.
     held: BTreeMap<Owner, Held>,
     scroll_acc: (f32, f32),
+    /// Where edge pushes go ([`Injector::subscribe_edges`]).
+    edges: Option<broadcast::Sender<EdgePush>>,
 }
 
 #[derive(Default)]
@@ -422,6 +467,14 @@ impl State {
                 };
                 let _ = reply.send(p);
             }
+            InputCmd::EnterAt(_, x, y) => {
+                let at = keep_on_screens(&self.all_screens(), (x, y), (x, y));
+                b.mouse_abs(at.0, at.1)?;
+                self.moved_to = Some((at, Instant::now()));
+            }
+            InputCmd::Exact(reply) => {
+                let _ = reply.send(!b.moves_itself());
+            }
             InputCmd::Event(owner, ev) => match ev {
                 InputEvent::MouseMove { x, y } => {
                     if let Some(r) = self.rect {
@@ -430,7 +483,7 @@ impl State {
                     }
                     self.moved_to = None;
                 }
-                InputEvent::MouseMoveBy { dx, dy } => self.move_by(b, dx.into(), dy.into())?,
+                InputEvent::MouseMoveBy { dx, dy } => self.move_by(b, owner, dx.into(), dy.into())?,
                 InputEvent::MouseButton { button, down } => {
                     let held = self.held.entry(owner).or_default();
                     if down {
@@ -477,21 +530,29 @@ impl State {
     }
 
     /// Move the pointer by (`dx`, `dy`), kept on the screens.
-    fn move_by(&mut self, b: &mut dyn Backend, dx: i32, dy: i32) -> Result<()> {
+    fn move_by(&mut self, b: &mut dyn Backend, owner: Owner, dx: i32, dy: i32) -> Result<()> {
         if (dx, dy) == (0, 0) || b.mouse_rel(dx, dy)? {
             return Ok(());
         }
         let recent = self.moved_to.filter(|(_, at)| at.elapsed() < MOVES_TOGETHER).map(|(p, _)| p);
-        let screens: Vec<InputRect> =
-            if self.screens.is_empty() { self.rect.into_iter().collect() } else { self.screens.clone() };
+        let screens = self.all_screens();
         // Where it is (or, if this system cannot say, the middle of the shown screen).
         let Some(from) = recent.or_else(|| b.pointer()).or_else(|| screens.first().map(|r| middle(*r))) else {
             return Ok(());
         };
-        let to = keep_on_screens(&screens, from, (from.0.saturating_add(dx), from.1.saturating_add(dy)));
+        let want = (from.0.saturating_add(dx), from.1.saturating_add(dy));
+        let to = keep_on_screens(&screens, from, want);
         b.mouse_abs(to.0, to.1)?;
         self.moved_to = Some((to, Instant::now()));
+        if let (Some(side), Some(edges)) = (pushed_side(want, to), &self.edges) {
+            let _ = edges.send(EdgePush { owner, side, x: to.0, y: to.1 });
+        }
         Ok(())
+    }
+
+    /// Every screen, or the shown one when they are not known.
+    fn all_screens(&self) -> Vec<InputRect> {
+        if self.screens.is_empty() { self.rect.into_iter().collect() } else { self.screens.clone() }
     }
 
     /// Press `key` once if the client wants it `want` and it is `now` here; not while the
@@ -569,6 +630,19 @@ pub fn keep_on_screens(screens: &[InputRect], from: (i32, i32), to: (i32, i32)) 
     };
     let on = screens.iter().find(|r| contains(r, from)).or_else(|| screens.iter().min_by_key(|r| distance(r)));
     on.map_or(to, |r| clamp(r, to))
+}
+
+/// Which edge a move that wanted to reach `want` but was kept at `got` pushed past: the axis
+/// it overshot most (the horizontal one on a tie); `None` when it was not held back.
+pub fn pushed_side(want: (i32, i32), got: (i32, i32)) -> Option<Side> {
+    let (ox, oy) = (want.0 - got.0, want.1 - got.1);
+    if (ox, oy) == (0, 0) {
+        None
+    } else if ox.unsigned_abs() >= oy.unsigned_abs() {
+        Some(if ox < 0 { Side::Left } else { Side::Right })
+    } else {
+        Some(if oy < 0 { Side::Top } else { Side::Bottom })
+    }
 }
 
 /// Normalized 0..=65535 → absolute coordinates inside `r`.
@@ -1138,10 +1212,88 @@ mod tests {
         assert_eq!(b.rec.0.lock().unwrap().clone(), ["move 503 404"]);
     }
 
+    /// A state that reports edge pushes, and where they go.
+    fn with_edges(screens: Vec<InputRect>) -> (State, broadcast::Receiver<EdgePush>) {
+        let (tx, rx) = broadcast::channel(16);
+        let mut s = State { edges: Some(tx), ..Default::default() };
+        let mut b = Rec::default();
+        s.handle(&mut b, InputCmd::Screens(screens)).unwrap();
+        (s, rx)
+    }
+
+    const FULL_HD: InputRect = InputRect { x: 0, y: 0, w: 1920, h: 1080 };
+
+    #[test]
+    fn pushing_past_the_right_edge_reports_it() {
+        let (mut s, mut rx) = with_edges(vec![FULL_HD]);
+        let mut b = Pointing { at: Some((1910, 500)), ..Default::default() };
+        s.handle(&mut b, InputCmd::Event(5, InputEvent::MouseMoveBy { dx: 30, dy: 0 })).unwrap();
+        assert_eq!(b.rec.0.lock().unwrap().clone(), ["move 1919 500"]);
+        assert_eq!(rx.try_recv().unwrap(), EdgePush { owner: 5, side: Side::Right, x: 1919, y: 500 });
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn moving_inside_the_screens_reports_nothing() {
+        let (mut s, mut rx) = with_edges(vec![FULL_HD]);
+        let mut b = Pointing { at: Some((960, 540)), ..Default::default() };
+        s.handle(&mut b, InputCmd::Event(5, InputEvent::MouseMoveBy { dx: 5, dy: 0 })).unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn crossing_between_two_screens_of_this_computer_is_not_an_edge() {
+        let right = InputRect { x: 1920, y: 0, w: 1920, h: 1080 };
+        let (mut s, mut rx) = with_edges(vec![FULL_HD, right]);
+        let mut b = Pointing { at: Some((1915, 500)), ..Default::default() };
+        s.handle(&mut b, InputCmd::Event(5, InputEvent::MouseMoveBy { dx: 10, dy: 0 })).unwrap();
+        assert_eq!(b.rec.0.lock().unwrap().clone(), ["move 1925 500"]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn corner_push_reports_the_larger_overshoot() {
+        assert_eq!(pushed_side((1925, -40), (1919, 0)), Some(Side::Top));
+        assert_eq!(pushed_side((1960, -5), (1919, 0)), Some(Side::Right));
+        assert_eq!(pushed_side((-3, 900), (0, 900)), Some(Side::Left));
+        assert_eq!(pushed_side((10, 1100), (10, 1079)), Some(Side::Bottom));
+        assert_eq!(pushed_side((10, 10), (10, 10)), None);
+        assert_eq!(pushed_side((-5, -5), (0, 0)), Some(Side::Left), "a tie goes to the horizontal axis");
+    }
+
+    #[test]
+    fn systems_that_move_by_themselves_report_no_edges() {
+        let (mut s, mut rx) = with_edges(vec![FULL_HD]);
+        let rec = Rec::default();
+        let mut b = Relative(rec.clone());
+        s.handle(&mut b, InputCmd::Event(5, InputEvent::MouseMoveBy { dx: 5000, dy: 0 })).unwrap();
+        assert!(rx.try_recv().is_err());
+        let (tx, mut exact) = tokio::sync::oneshot::channel();
+        s.handle(&mut b, InputCmd::Exact(tx)).unwrap();
+        assert_eq!(exact.try_recv(), Ok(false));
+        let (tx, mut exact) = tokio::sync::oneshot::channel();
+        s.handle(&mut Rec::default(), InputCmd::Exact(tx)).unwrap();
+        assert_eq!(exact.try_recv(), Ok(true));
+    }
+
+    #[test]
+    fn entering_at_a_point_puts_the_pointer_there_kept_on_the_screens() {
+        let (mut s, _rx) = with_edges(vec![FULL_HD]);
+        let rec = Rec::default();
+        let mut b = rec.clone();
+        s.handle(&mut b, InputCmd::EnterAt(5, 0, 300)).unwrap();
+        s.handle(&mut b, InputCmd::EnterAt(5, -50, 300)).unwrap();
+        assert_eq!(rec.0.lock().unwrap().clone(), ["move 0 300", "move 0 300"]);
+        assert_eq!(s.moved_to.map(|(p, _)| p), Some((0, 300)));
+    }
+
     /// A system that moves the pointer by an offset itself (Wayland's portal).
     struct Relative(Rec);
 
     impl Backend for Relative {
+        fn moves_itself(&mut self) -> bool {
+            true
+        }
         fn key(&mut self, key: Key, down: bool) -> Result<()> {
             self.0.key(key, down)
         }

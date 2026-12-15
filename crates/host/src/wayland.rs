@@ -575,6 +575,10 @@ impl crate::input::Backend for Input {
     }
 
     /// The portal moves it by an offset itself, with no picture needed to know where it is.
+    fn moves_itself(&mut self) -> bool {
+        true
+    }
+
     fn mouse_rel(&mut self, dx: i32, dy: i32) -> Result<bool> {
         let (dx, dy) = (f64::from(dx), f64::from(dy));
         self.call(async |p| {
