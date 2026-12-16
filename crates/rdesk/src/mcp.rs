@@ -1132,7 +1132,7 @@ fn key_named(name: &str) -> Option<Key> {
 }
 
 fn jpeg(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80)
         .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
