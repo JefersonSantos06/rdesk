@@ -553,6 +553,7 @@ mod tests {
 
     #[test]
     fn mail_waits_for_the_computer_list() {
+        crate::extend::capture::FAKE_HERE.set(true);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut extend = Extend::new(egui::Context::default());
         let start = mail(1, 0, Some(3), GroupMsg::Start(group(5, Some(3), ME)));

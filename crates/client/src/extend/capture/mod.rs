@@ -38,7 +38,18 @@ pub trait Capture: Send + Sync {
 }
 
 fn fake() -> bool {
+    #[cfg(test)]
+    if FAKE_HERE.get() {
+        return true;
+    }
     std::env::var("RDESK_FAKE_CAPTURE").is_ok_and(|v| v == "1")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test on this thread uses the fake capture: tests never take this computer's real
+    /// keyboard and mouse (nor race the capture's own tests for them).
+    pub(crate) static FAKE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The fake's one screen.
