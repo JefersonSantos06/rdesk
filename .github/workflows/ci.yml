@@ -50,7 +50,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y xvfb
-          xvfb-run -a -s "-screen 0 1920x1080x24" cargo test -p rdesk-client --lib extend::capture::x11 -- --ignored --test-threads=1
+          xvfb-run -a -s "-screen 0 1920x1080x24 -noreset" cargo test -p rdesk-client --lib extend::capture::x11 -- --ignored --test-threads=1
       - run: cargo build --release -p rdesk
       # The host alone (rdesk-host), and on Linux also built with no screen at all.
       - run: cargo clippy --locked -p rdesk --no-default-features --features screen -- -D warnings
