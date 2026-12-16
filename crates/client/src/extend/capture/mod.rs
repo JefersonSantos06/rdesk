@@ -10,6 +10,14 @@ use windows as platform;
 mod macos;
 #[cfg(target_os = "macos")]
 use macos as platform;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use std::sync::Mutex;
 
@@ -61,7 +69,7 @@ const FAKE_SCREEN: ScreenRect = ScreenRect { x: 0, y: 0, w: 1920, h: 1080 };
 
 /// Whether this system has a capture (or the fake is on): the group can be started here.
 pub fn available() -> bool {
-    fake() || cfg!(any(windows, target_os = "macos"))
+    fake() || cfg!(any(windows, target_os = "macos", target_os = "linux"))
 }
 
 /// Whether the capture's permissions are given; asks nothing.
@@ -90,7 +98,7 @@ pub fn open() -> Result<Box<dyn Capture>> {
 }
 
 /// Systems without a capture yet.
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod platform {
     use anyhow::{Result, anyhow};
     use rdesk_common::t;

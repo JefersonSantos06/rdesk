@@ -47,6 +47,12 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 # The KSNI tray backend talks D-Bus directly: no GTK / libappindicator needed.
 [target.'cfg(target_os = "linux")'.dependencies]
 tray-icon = { version = "0.26", default-features = false, features = ["ksni"] }
+# The keyboard-and-mouse group's capture on X11 (the version the host uses).
+x11rb = { version = "0.13", features = ["xinput", "xfixes", "randr", "xtest"] }
+# ... and on Wayland, through the input capture portal and libei.
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "input_capture"] }
+reis = { version = "0.7", features = ["tokio"] }
+futures-util = "0.3"
 
 [dev-dependencies]
 rdesk-host = { workspace = true, features = ["screen"] }
