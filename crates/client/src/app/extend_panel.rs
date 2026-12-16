@@ -1,5 +1,5 @@
-//! The arrangement panel: where the computers of a keyboard-and-mouse group stand around this
-//! one, dragged into place.
+//! The Mesa page: where the computers of a keyboard-and-mouse group stand around this one,
+//! dragged into place, and the group started, changed or stopped.
 
 use egui::{Align2, FontId, Rect, Sense, Stroke, StrokeKind, Vec2, vec2};
 use rdesk_common::config::format_host_id;
@@ -13,7 +13,7 @@ use crate::ui;
 pub(super) const SNAP: i32 = 40;
 
 /// The canvas, in points.
-const CANVAS: Vec2 = vec2(560.0, 280.0);
+const CANVAS: Vec2 = vec2(880.0, 340.0);
 
 /// Where a box dropped at `moving` (x, y, w, h) settles among `others`: each of its edges
 /// within [`SNAP`] of another box's edge (the opposite one, or the same one) sticks to it,
@@ -54,7 +54,6 @@ pub(super) enum Action {
     /// A computer moved while the group runs.
     Replan(Saved),
     Stop,
-    Close,
     /// Ask the system for the permissions this computer's keyboard and mouse still need.
     Allow,
 }
@@ -126,86 +125,116 @@ impl Panel {
         self.boxes.push(Placed { host, name, x: right as f32, y, w, h });
     }
 
-    /// Draws the panel; `running`: the group runs now.
-    pub(super) fn show(&mut self, ctx: &egui::Context, running: bool, may_join: &[(HostId, String)]) -> Option<Action> {
-        let mut moved = false;
-        let mut allow = false;
-        let r = ui::dialog_with_footer(
-            ctx,
-            "extend-panel",
-            t!("Extend keyboard and mouse", "Estender teclado e mouse"),
-            620.0,
+    /// Draws the Mesa page; `running`: the other computers of the group, while it runs.
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        running: Option<&str>,
+        may_join: &[(HostId, String)],
+    ) -> Option<Action> {
+        let mut action = None;
+        let others = self.others();
+        ui::row(
+            ui,
             |ui| {
-                ui::paragraph(
-                    ui,
-                    t!(
-                        "Place the other computers where their screens stand around this one: the pointer crosses to them by those edges. Ctrl+Alt+Esc brings it back here.",
-                        "Coloque os outros computadores onde as telas deles ficam em volta deste: o ponteiro passa para eles por essas bordas. Ctrl+Alt+Esc o traz de volta para cá."
-                    ),
-                );
-                ui.add_space(ui::space::S);
-                moved = self.canvas(ui);
-                ui.add_space(ui::space::S);
-                if let Some(missing) = &self.missing {
-                    ui::caption(ui, missing);
-                    if ui::secondary(ui, t!("Allow…", "Permitir…")).clicked() {
-                        allow = true;
-                    }
-                    ui.add_space(ui::space::S);
-                }
-                let mut remove = None;
-                for (i, b) in self.boxes.iter().enumerate().skip(1) {
-                    ui.horizontal(|ui| {
-                        ui.label(&b.name);
-                        if ui.small_button(t!("Remove", "Tirar")).clicked() {
-                            remove = Some(i);
-                        }
-                    });
-                }
-                if let Some(i) = remove {
-                    self.boxes.remove(i);
-                    moved = true;
-                }
-                let free: Vec<_> = may_join.iter().filter(|(h, _)| !self.boxes.iter().any(|b| b.host == *h)).collect();
-                if free.is_empty() && self.boxes.len() == 1 {
-                    ui::caption(
+                ui.vertical(|ui| {
+                    ui::page_title(
                         ui,
-                        t!(
-                            "None of your computers that are on now lets you use its keyboard and mouse.",
-                            "Nenhum dos seus computadores ligados agora deixa você usar o teclado e o mouse dele."
-                        ),
+                        t!("Desk", "Mesa"),
+                        Some(t!(
+                            "One keyboard and mouse for your computers, the pointer crossing at the screen edges",
+                            "Um teclado e mouse para os seus computadores, o ponteiro passando pelas bordas da tela"
+                        )),
                     );
-                }
-                ui.horizontal_wrapped(|ui| {
-                    for (h, name) in free {
-                        if ui::secondary(ui, ui::with_icon(crate::ui::icons::PLUS, name)).clicked() {
-                            self.add(*h, name.clone());
-                            moved = true;
-                        }
-                    }
                 });
             },
             |ui| {
-                if running {
-                    ui::dialog_buttons(ui, t!("Stop", "Parar"), true, &[t!("Close", "Fechar")])
+                if running.is_some() {
+                    if ui::danger(ui, t!("Stop", "Parar")).clicked() {
+                        action = Some(Action::Stop);
+                    }
                 } else {
-                    ui::dialog_buttons(ui, t!("Start", "Começar"), false, &[t!("Close", "Fechar")])
+                    let start = ui.add_enabled_ui(others > 0, |ui| ui::primary(ui, t!("Start", "Começar"))).inner;
+                    let start = start.on_disabled_hover_text(t!(
+                        "Place another computer first.",
+                        "Coloque outro computador primeiro."
+                    ));
+                    if start.clicked() {
+                        action = Some(Action::Start(self.saved()));
+                    }
                 }
             },
         );
+        ui.add_space(ui::space::M);
+        let mut moved = false;
+        let mut allow = false;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if let Some(names) = running {
+                ui::paragraph(
+                    ui,
+                    &tf!(
+                        "On, with {names}. Moving or removing a computer changes the group at once, everywhere.",
+                        "Ligada, com {names}. Mover ou tirar um computador muda o grupo na hora, em todos eles."
+                    ),
+                );
+                ui.add_space(ui::space::S);
+            }
+            ui::paragraph(
+                ui,
+                t!(
+                    "Place the other computers where their screens stand around this one: the pointer crosses to them by those edges. Ctrl+Alt+Esc brings it back here.",
+                    "Coloque os outros computadores onde as telas deles ficam em volta deste: o ponteiro passa para eles por essas bordas. Ctrl+Alt+Esc o traz de volta para cá."
+                ),
+            );
+            ui.add_space(ui::space::S);
+            moved = self.canvas(ui);
+            ui.add_space(ui::space::S);
+            if let Some(missing) = &self.missing {
+                ui::caption(ui, missing);
+                if ui::secondary(ui, t!("Allow…", "Permitir…")).clicked() {
+                    allow = true;
+                }
+                ui.add_space(ui::space::S);
+            }
+            let mut remove = None;
+            for (i, b) in self.boxes.iter().enumerate().skip(1) {
+                ui.horizontal(|ui| {
+                    ui.label(&b.name);
+                    if ui.small_button(t!("Remove", "Tirar")).clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                self.boxes.remove(i);
+                moved = true;
+            }
+            let free: Vec<_> = may_join.iter().filter(|(h, _)| !self.boxes.iter().any(|b| b.host == *h)).collect();
+            if free.is_empty() && self.boxes.len() == 1 {
+                ui::caption(
+                    ui,
+                    t!(
+                        "None of your computers that are on now lets you use its keyboard and mouse.",
+                        "Nenhum dos seus computadores ligados agora deixa você usar o teclado e o mouse dele."
+                    ),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (h, name) in free {
+                    if ui::secondary(ui, ui::with_icon(crate::ui::icons::PLUS, name)).clicked() {
+                        self.add(*h, name.clone());
+                        moved = true;
+                    }
+                }
+            });
+        });
         if allow {
             return Some(Action::Allow);
         }
-        match r.inner.1 {
-            Some(ui::DialogButton::Primary) if running => return Some(Action::Stop),
-            Some(ui::DialogButton::Primary) if self.others() > 0 => return Some(Action::Start(self.saved())),
-            Some(ui::DialogButton::Other(_)) => return Some(Action::Close),
-            _ => {}
+        if action.is_some() {
+            return action;
         }
-        if r.closed {
-            return Some(Action::Close);
-        }
-        (moved && running).then(|| Action::Replan(self.saved()))
+        (moved && running.is_some()).then(|| Action::Replan(self.saved()))
     }
 
     /// The boxes, dragged with the mouse; `true` when one was dropped somewhere new.
@@ -297,10 +326,10 @@ pub(super) fn invite(ctx: &egui::Context, who: &str, names: &str) -> Option<bool
     }
 }
 
-/// The panel and the invitation with sample computers.
+/// The Mesa page and the invitation with sample computers.
 #[cfg(test)]
 pub(super) fn gallery() -> Vec<super::gallery::Screen> {
-    use super::gallery::{page, screen};
+    use super::gallery::{page, screen, with_sidebar};
     let ids: Vec<HostId> = (1..=4u8).map(|n| [n; 32]).collect();
     let names = ["MacBook Pro de Jeferson Santos", "Casa — Ubuntu 24.04", "Notebook do escritório", "Sala"];
     let may_join: Vec<(HostId, String)> = ids[1..].iter().zip(&names[1..]).map(|(h, n)| (*h, n.to_string())).collect();
@@ -312,15 +341,28 @@ pub(super) fn gallery() -> Vec<super::gallery::Screen> {
         ],
     };
     vec![
-        screen("extend-panel", move || {
+        screen("desk", {
+            let (ids, may_join, saved) = (ids.clone(), may_join.clone(), saved.clone());
+            move || {
+                let mut panel = Panel::open((ids[0], names[0].into()), (3024, 1964), &saved, &may_join, None);
+                let may_join = may_join.clone();
+                move |ui: &mut egui::Ui| {
+                    with_sidebar(ui, super::Page::Desk, |ui| {
+                        panel.show(ui, None, &may_join);
+                    })
+                }
+            }
+        }),
+        screen("desk-running", move || {
             let mut panel = Panel::open((ids[0], names[0].into()), (3024, 1964), &saved, &may_join, None);
             let may_join = may_join.clone();
             move |ui: &mut egui::Ui| {
-                page(ui, |ui| ui::page_title(ui, "Computadores", None));
-                panel.show(ui.ctx(), false, &may_join);
+                with_sidebar(ui, super::Page::Desk, |ui| {
+                    panel.show(ui, Some("Casa — Ubuntu 24.04, Notebook do escritório"), &may_join);
+                })
             }
         }),
-        screen("extend-permission", move || {
+        screen("desk-permission", move || {
             let ids: Vec<HostId> = (1..=1u8).map(|n| [n; 32]).collect();
             let missing = t!(
                 "To share this Mac's keyboard and mouse, allow rdesk in System Settings > Privacy & Security > Accessibility and Input Monitoring, then start again.",
@@ -329,8 +371,9 @@ pub(super) fn gallery() -> Vec<super::gallery::Screen> {
             let mut panel =
                 Panel::open((ids[0], names[0].into()), (3024, 1964), &Saved::default(), &[], Some(missing.into()));
             move |ui: &mut egui::Ui| {
-                page(ui, |ui| ui::page_title(ui, "Computadores", None));
-                panel.show(ui.ctx(), false, &[]);
+                with_sidebar(ui, super::Page::Desk, |ui| {
+                    panel.show(ui, None, &[]);
+                })
             }
         }),
         screen("extend-invite", || {

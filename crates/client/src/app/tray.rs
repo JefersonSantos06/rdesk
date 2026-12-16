@@ -80,6 +80,7 @@ impl Tray {
                 "toggle" => AppCmd::ToggleHost,
                 "fingerprint" => AppCmd::CopyFingerprint,
                 "group" => AppCmd::Group,
+                "group-status" => AppCmd::Desk,
                 "quit" => AppCmd::Quit,
                 _ => return,
             };
@@ -110,13 +111,15 @@ impl Tray {
             return;
         }
         let extend = &now.2;
+        // The status opens the Mesa page, to arrange or change the group.
         self.group_status.set_text(match extend {
-            Extend::On(names) => tf!("Keyboard and mouse: {names}", "Teclado e mouse: {names}"),
-            _ => t!("Keyboard and mouse: not shared", "Teclado e mouse: não compartilhados").into(),
+            Extend::On(names) => tf!("Desk: on, with {names}", "Mesa: ligada, com {names}"),
+            _ => t!("Desk: off", "Mesa: desligada").into(),
         });
+        self.group_status.set_enabled(*extend != Extend::Unavailable);
         self.group.set_text(match extend {
-            Extend::On(_) => t!("Stop the group", "Parar o grupo"),
-            _ => t!("Extend keyboard and mouse…", "Estender teclado e mouse…"),
+            Extend::On(_) => t!("Stop the desk", "Parar a Mesa"),
+            _ => t!("Start the desk…", "Começar a Mesa…"),
         });
         self.group.set_enabled(*extend != Extend::Unavailable);
         if self.last.as_ref().is_none_or(|l| l.3 != now.3) {

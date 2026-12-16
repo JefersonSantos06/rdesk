@@ -53,8 +53,10 @@ pub(crate) enum AppCmd {
     Quit,
     ToggleHost,
     CopyFingerprint,
-    /// The keyboard-and-mouse group: stop it if it runs, else open its panel.
+    /// The keyboard-and-mouse group: stop it if it runs, else open the Mesa page.
     Group,
+    /// Show the Mesa page.
+    Desk,
 }
 
 /// The pages of the window. A page asks to show another by setting its `go_to`.
@@ -63,6 +65,9 @@ pub(super) enum Page {
     Computers,
     #[cfg(feature = "host")]
     ThisComputer,
+    /// The keyboard-and-mouse group ("Mesa").
+    #[cfg(feature = "host")]
+    Desk,
     Groups,
     Settings,
     Admin,
@@ -138,9 +143,9 @@ struct App {
     /// A keyboard-and-mouse group here.
     #[cfg(feature = "host")]
     extend: extend::Extend,
-    /// The arrangement panel, while open.
+    /// The Mesa page's arrangement, once shown (made again each time the page is opened).
     #[cfg(feature = "host")]
-    extend_panel: Option<extend_panel::Panel>,
+    desk: Option<extend_panel::Panel>,
     /// This system can capture the keyboard and mouse.
     #[cfg(feature = "host")]
     extend_capture: bool,
@@ -216,7 +221,7 @@ impl App {
             #[cfg(feature = "host")]
             extend: extend::Extend::new(ctx.clone()),
             #[cfg(feature = "host")]
-            extend_panel: None,
+            desk: None,
             #[cfg(feature = "host")]
             extend_capture: crate::extend::capture::available(),
             settings: settings::SettingsPage::new(exe.clone()),
@@ -274,9 +279,9 @@ impl App {
         self.host.this_machine.as_ref().map(|m| m.name.clone()).unwrap_or_else(rdesk_common::local_hostname)
     }
 
-    /// Opens the arrangement panel.
+    /// The Mesa page's arrangement, from what was saved and this computer's screens now.
     #[cfg(feature = "host")]
-    fn open_extend(&mut self) {
+    fn open_desk(&mut self) {
         let Some(me) = self.host.me() else { return };
         let s = crate::extend::capture::screens();
         let size = if s.is_empty() {
@@ -288,7 +293,7 @@ impl App {
         };
         let missing = crate::extend::capture::ready().err().map(|e| format!("{e:#}"));
         let may_join = self.may_join(me);
-        self.extend_panel =
+        self.desk =
             Some(extend_panel::Panel::open((me, self.my_name()), size, &extend::Saved::load(), &may_join, missing));
     }
 
@@ -304,46 +309,82 @@ impl App {
             .collect()
     }
 
-    /// The arrangement panel and the invitation, over the page.
+    /// The other computers of the group running here, by name.
+    #[cfg(feature = "host")]
+    fn group_names(&self) -> Option<String> {
+        let me = self.host.me();
+        self.extend.state().map(|st| {
+            st.members
+                .iter()
+                .filter(|(h, ..)| Some(*h) != me)
+                .map(|(_, n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+    }
+
+    /// The Mesa page: the arrangement, and the group started, changed or stopped.
+    #[cfg(feature = "host")]
+    fn desk_page(&mut self, ui: &mut egui::Ui) {
+        let Some(me) = self.host.me() else {
+            self.desk = None;
+            ui::page_title(ui, t!("Desk", "Mesa"), None);
+            ui.add_space(space::M);
+            ui::paragraph(
+                ui,
+                t!(
+                    "The desk reaches your other computers through this computer's host. Turn it on in This computer.",
+                    "A Mesa fala com os seus outros computadores pelo host deste computador. Ligue-o em Este computador."
+                ),
+            );
+            ui.add_space(space::S);
+            if ui::secondary(ui, t!("Go to This computer", "Ir para Este computador")).clicked() {
+                self.page = Page::ThisComputer;
+            }
+            return;
+        };
+        if self.desk.is_none() {
+            self.open_desk();
+        }
+        let may_join = self.may_join(me);
+        let running = self.group_names();
+        let action = self.desk.as_mut().and_then(|p| p.show(ui, running.as_deref(), &may_join));
+        let me = (me, self.my_name());
+        match action {
+            Some(extend_panel::Action::Start(saved)) => {
+                if let Err(e) = saved.save() {
+                    self.toasts.push(format!("{e:#}"), true);
+                }
+                let id = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.as_nanos() as u64);
+                let owner = self.account.session().map(|s| s.user.id);
+                let plan = saved.plan(id, owner, me, &self.computers.machine_list());
+                if let Some(Err(e)) = self.with_here(|extend, here| extend.start(plan, here)) {
+                    self.toasts.push(format!("{e:#}"), true);
+                }
+            }
+            Some(extend_panel::Action::Replan(saved)) => {
+                let _ = saved.save();
+                if let Some(st) = self.extend.state() {
+                    self.extend.replan(saved.plan(st.id, st.owner, me, &self.computers.machine_list()));
+                }
+            }
+            Some(extend_panel::Action::Stop) => self.extend.stop(),
+            Some(extend_panel::Action::Allow) => {
+                // The system shows its own dialogs; the text stays until they are given.
+                let _ = crate::extend::capture::open();
+                if let Some(p) = self.desk.as_mut() {
+                    p.missing = crate::extend::capture::ready().err().map(|e| format!("{e:#}"));
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Someone else's group asks for this computer, over the page.
     #[cfg(feature = "host")]
     fn group_dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(me) = self.host.me() {
-            let may_join = self.may_join(me);
-            let running = self.extend.running();
-            let action = self.extend_panel.as_mut().and_then(|p| p.show(ctx, running, &may_join));
-            let me = (me, self.my_name());
-            match action {
-                Some(extend_panel::Action::Start(saved)) => {
-                    if let Err(e) = saved.save() {
-                        self.toasts.push(format!("{e:#}"), true);
-                    }
-                    let id = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(1, |d| d.as_nanos() as u64);
-                    let owner = self.account.session().map(|s| s.user.id);
-                    let plan = saved.plan(id, owner, me, &self.computers.machine_list());
-                    if let Some(Err(e)) = self.with_here(|extend, here| extend.start(plan, here)) {
-                        self.toasts.push(format!("{e:#}"), true);
-                    }
-                }
-                Some(extend_panel::Action::Replan(saved)) => {
-                    let _ = saved.save();
-                    if let Some(st) = self.extend.state() {
-                        self.extend.replan(saved.plan(st.id, st.owner, me, &self.computers.machine_list()));
-                    }
-                }
-                Some(extend_panel::Action::Stop) => self.extend.stop(),
-                Some(extend_panel::Action::Close) => self.extend_panel = None,
-                Some(extend_panel::Action::Allow) => {
-                    // The system shows its own dialogs; the text stays until they are given.
-                    let _ = crate::extend::capture::open();
-                    if let Some(p) = self.extend_panel.as_mut() {
-                        p.missing = crate::extend::capture::ready().err().map(|e| format!("{e:#}"));
-                    }
-                }
-                None => {}
-            }
-        }
         let Some(pending) = self.extend.pending.clone() else { return };
         let me = self.host.me().unwrap_or_default();
         let (who, names) = (pending.who.clone(), extend::others(&pending.plan, me));
@@ -395,8 +436,13 @@ impl App {
                     self.extend.stop();
                 } else {
                     self.show_window(ctx);
-                    self.open_extend();
+                    self.go(Page::Desk, ctx);
                 }
+            }
+            AppCmd::Desk => {
+                self.show_window(ctx);
+                #[cfg(feature = "host")]
+                self.go(Page::Desk, ctx);
             }
             AppCmd::CopyFingerprint => {
                 #[cfg(feature = "host")]
@@ -437,6 +483,8 @@ impl App {
             Page::Settings => self.settings.refresh(),
             Page::Admin => self.admin.reload(ctx, self.account.session()),
             Page::Groups => self.groups.reload(ctx),
+            #[cfg(feature = "host")]
+            Page::Desk => self.open_desk(),
             _ => {}
         }
     }
@@ -468,6 +516,10 @@ impl App {
             #[cfg(test)]
             open_menu: false,
             sessions: self.computers.open_sessions(),
+            #[cfg(feature = "host")]
+            desk: self.extend_capture.then(|| self.extend.running()),
+            #[cfg(not(feature = "host"))]
+            desk: None,
         }
     }
 
@@ -516,6 +568,10 @@ pub(super) struct Sidebar {
     pub open_menu: bool,
     /// Session windows open from this app.
     pub sessions: usize,
+    /// The Mesa page is offered (this system can share its keyboard and mouse), and whether
+    /// its group runs now.
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
+    pub desk: Option<bool>,
 }
 
 /// The sidebar; returns what was clicked.
@@ -539,6 +595,10 @@ pub(super) fn sidebar(ui: &mut egui::Ui, m: &Sidebar) -> Option<Nav> {
     {
         let (dot, _) = m.host.clone().unwrap_or((p.muted, String::new()));
         item(ui, Page::ThisComputer, icons::HOUSE, t!("This computer", "Este computador"), Trailing::Dot(dot));
+        if let Some(on) = m.desk {
+            let trailing = if on { Trailing::Dot(p.success) } else { Trailing::None };
+            item(ui, Page::Desk, icons::KEYBOARD, t!("Desk", "Mesa"), trailing);
+        }
     }
     if m.signed_in {
         item(ui, Page::Groups, icons::USERS_THREE, t!("Groups", "Grupos"), Trailing::None);
@@ -732,19 +792,8 @@ impl eframe::App for App {
                 self.page = Page::Computers;
             }
             let (summary, on) = (self.host.summary(), self.host.running());
-            self.computers.extend_available = self.extend_capture && on && !self.extend.running();
-            if std::mem::take(&mut self.computers.open_extend) {
-                self.open_extend();
-            }
-            let extend = match self.extend.state() {
-                Some(st) => tray::Extend::On(
-                    st.members
-                        .iter()
-                        .filter(|(h, ..)| Some(*h) != self.host.me())
-                        .map(|(_, n, _)| n.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                ),
+            let extend = match self.group_names() {
+                Some(names) => tray::Extend::On(names),
                 None if self.extend_capture && on => tray::Extend::Off,
                 None => tray::Extend::Unavailable,
             };
@@ -836,6 +885,8 @@ impl eframe::App for App {
             Page::Computers => self.computers.show(ui, self.account.signed_in()),
             #[cfg(feature = "host")]
             Page::ThisComputer => self.host.show(ui),
+            #[cfg(feature = "host")]
+            Page::Desk => self.desk_page(ui),
             Page::Settings => sign_in = self.settings.show(ui, &mut self.account, self.local_mode),
             Page::Admin => self.admin.show(ui, self.account.session()),
             Page::Groups => self.groups.show(ui),

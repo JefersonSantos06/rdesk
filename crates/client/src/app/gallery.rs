@@ -83,6 +83,7 @@ fn sidebar_and(ui: &mut egui::Ui, page_: super::Page, open_menu: bool, draw: imp
         saved: saved.into_iter().enumerate().map(|(i, s)| (s, i == 0)).collect(),
         open_menu,
         sessions: 1,
+        desk: Some(false),
     };
     egui::Panel::left("nav")
         .exact_size(super::SIDEBAR_WIDTH)
