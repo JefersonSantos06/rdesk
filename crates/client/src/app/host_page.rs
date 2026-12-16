@@ -314,6 +314,11 @@ impl HostPage {
         self.reporter.snapshot().group.len()
     }
 
+    /// Another computer of a group drives this computer's pointer now.
+    pub(super) fn group_pointer_here(&self) -> bool {
+        self.reporter.snapshot().group_pointer_here
+    }
+
     pub(super) fn rt(&self) -> tokio::runtime::Handle {
         self.rt.handle().clone()
     }

@@ -35,6 +35,10 @@ pub trait Capture: Send + Sync {
     fn locks(&self) -> (bool, bool);
     /// Stop seeing input.
     fn stop(&self);
+    /// Whether a push at this computer's edges may be taken as the person here (`false` while
+    /// another computer of the group drives this one's pointer). Only captures that cannot
+    /// tell injected input from the person's need it.
+    fn crossable(&self, _on: bool) {}
 }
 
 fn fake() -> bool {
@@ -118,6 +122,7 @@ mod platform {
 pub enum FakeCall {
     Grab(bool),
     Warp(i32, i32),
+    Crossable(bool),
 }
 
 /// A capture that only sees the input it is handed ([`Fake::push`]).
@@ -170,5 +175,8 @@ impl Capture for Fake {
     }
     fn stop(&self) {
         *self.sink.lock().unwrap() = None;
+    }
+    fn crossable(&self, on: bool) {
+        self.calls.lock().unwrap().push(FakeCall::Crossable(on));
     }
 }

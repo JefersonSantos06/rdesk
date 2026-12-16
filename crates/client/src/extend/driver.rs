@@ -73,6 +73,8 @@ enum Ev {
     Replan(GroupPlan),
     Stop,
     Quit,
+    /// [`Running::pointer_here`].
+    PointerHere(bool),
 }
 
 type Members = Arc<Mutex<Vec<(HostId, String, Member)>>>;
@@ -104,6 +106,12 @@ impl Running {
     /// This computer leaves; the others carry on.
     pub fn quit(&self) {
         let _ = self.tx.send(Ev::Quit);
+    }
+
+    /// Another computer of the group drives this computer's pointer now (`true`), as the host
+    /// here says; its edges may not be crossed meanwhile.
+    pub fn pointer_here(&self, here: bool) {
+        let _ = self.tx.send(Ev::PointerHere(here));
     }
 
     /// Whether the group is over here.
@@ -165,6 +173,7 @@ pub fn start(setup: Setup, rt: &tokio::runtime::Handle) -> Result<Running> {
         capture,
         my_screens,
         swap_cmd_ctrl: setup.swap_cmd_ctrl,
+        pointer_here: false,
         os: HashMap::new(),
         dial: setup.dial,
         password: setup.password,
@@ -192,6 +201,8 @@ struct Driver {
     /// This computer's screens, as last told to the coordinator.
     my_screens: Vec<ScreenRect>,
     swap_cmd_ctrl: bool,
+    /// Another computer drives this computer's pointer (the host says).
+    pointer_here: bool,
     /// Each member's system, once its session says.
     os: HashMap<HostId, String>,
     dial: Dial,
@@ -228,6 +239,15 @@ impl Driver {
                 Ev::Replan(plan) => self.coord.lock().unwrap().replan(plan),
                 Ev::Stop => self.coord.lock().unwrap().stop(),
                 Ev::Quit => self.coord.lock().unwrap().quit(),
+                Ev::PointerHere(here) => {
+                    if here != self.pointer_here {
+                        self.pointer_here = here;
+                        if let Some(c) = &self.capture {
+                            c.crossable(!here);
+                        }
+                    }
+                    continue;
+                }
             };
             let over = self.run_outs(outs);
             if over {

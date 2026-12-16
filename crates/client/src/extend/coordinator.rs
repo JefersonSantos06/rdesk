@@ -38,6 +38,9 @@ pub enum Local {
     /// The system stopped showing this computer's input (a password field, the lock screen,
     /// the capture turned off by the system).
     Lost,
+    /// The capture can never send input again: the desktop refused it after it started (the
+    /// Wayland portal's dialog). This computer only receives from now on.
+    Unavailable,
 }
 
 /// What the capture does with the input it saw.
@@ -166,6 +169,21 @@ impl Coordinator {
                 t!(
                     "The pointer came back here: this computer stopped showing its keyboard to rdesk (a password field or the lock screen).",
                     "O cursor voltou para cá: este computador deixou de mostrar o teclado ao rdesk (um campo de senha ou a tela de bloqueio)."
+                )
+                .into(),
+            ));
+            return (Verdict::Pass, outs);
+        }
+        // Not a touch either: this computer only receives from now on.
+        if ev == Local::Unavailable {
+            let mut outs = match self.at {
+                Where::At(h) => self.come_back(h),
+                Where::Home => vec![],
+            };
+            outs.push(Out::Notice(
+                t!(
+                    "This computer only receives in the keyboard-and-mouse group: its desktop did not let rdesk take the keyboard and mouse.",
+                    "Este computador só recebe no grupo de teclado e mouse: a área de trabalho não deixou o rdesk usar o teclado e o mouse."
                 )
                 .into(),
             ));
@@ -360,7 +378,7 @@ impl Coordinator {
     fn away(&mut self, h: HostId, ev: Local) -> (Verdict, Vec<Out>) {
         let outs = match ev {
             Local::Motion { dx, dy } => moves(dx, dy).into_iter().map(|e| Out::Send(h, e)).collect(),
-            Local::Edge { .. } | Local::Lost => vec![],
+            Local::Edge { .. } | Local::Lost | Local::Unavailable => vec![],
             Local::Scroll { dx, dy } => vec![Out::Send(h, InputEvent::Scroll { dx, dy })],
             Local::Key { key: Key::Escape, down: true } if self.ctrl.contains(&true) && self.alt.contains(&true) => {
                 add(&mut self.orphans, Held::Key(Key::Escape));
@@ -930,6 +948,23 @@ mod tests {
         assert_eq!(outs[..3], [Send(B, InputEvent::ReleaseAll), Warp(1919, 540), Grab(false)]);
         assert!(matches!(outs[3], Notice(_)));
         assert_eq!(c.where_(), Where::Home);
+    }
+
+    #[test]
+    fn an_unavailable_capture_brings_the_pointer_home_and_says_so() {
+        let mut c = away();
+        let (_, outs) = c.local(Local::Unavailable);
+        assert_eq!(outs[..3], [Send(B, InputEvent::ReleaseAll), Warp(1919, 540), Grab(false)]);
+        assert!(matches!(&outs[3], Notice(t) if t.contains("only receives")));
+        assert_eq!(c.where_(), Where::Home);
+    }
+
+    #[test]
+    fn an_unavailable_capture_at_home_says_so_and_takes_no_lead() {
+        let mut c = Coordinator::new(A, plan(), vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }]);
+        c.screens(B, vec![ScreenRect { x: 0, y: 0, w: 1280, h: 720 }]);
+        let (_, outs) = c.local(Local::Unavailable);
+        assert!(matches!(&outs[..], [Notice(t)] if t.contains("only receives")), "{outs:?}");
     }
 
     #[test]

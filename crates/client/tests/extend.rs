@@ -120,6 +120,12 @@ async fn a_group_crosses_to_a_real_host_and_back() {
     };
     let running = driver::start(setup(Ok(fake.clone())), &tokio::runtime::Handle::current()).unwrap();
 
+    // a_pointer_driven_here_makes_the_edges_uncrossable
+    running.pointer_here(true);
+    assert!(until(Duration::from_secs(5), || fake.calls().contains(&FakeCall::Crossable(false))).await);
+    running.pointer_here(false);
+    assert!(until(Duration::from_secs(5), || fake.calls().contains(&FakeCall::Crossable(true))).await);
+
     // B joins, and hears the group.
     let up = || running.state().members.iter().any(|(h, _, m)| *h == b && *m == Member::Up);
     assert!(until(Duration::from_secs(30), up).await, "{:?}", running.state().members);

@@ -154,6 +154,8 @@ pub(super) struct Here<'a> {
     pub group_sessions: usize,
     /// The person's "swap Cmd and Ctrl" setting.
     pub swap_cmd_ctrl: bool,
+    /// Another computer of the group drives this computer's pointer now (the host says).
+    pub pointer_here: bool,
 }
 
 /// What to do with a piece of group mail.
@@ -336,7 +338,8 @@ impl Extend {
             self.running = None;
             self.remember_ended(id);
         }
-        if self.running.is_some() {
+        if let Some(r) = &self.running {
+            r.pointer_here(here.pointer_here);
             self.see(here);
             if alone(&mut self.alone_since, here.group_sessions, std::time::Instant::now()) {
                 self.quit();
@@ -566,6 +569,7 @@ mod tests {
             loaded,
             group_sessions: 1,
             swap_cmd_ctrl: false,
+            pointer_here: false,
         };
         extend.poll(&[], &here(false));
         extend.poll(std::slice::from_ref(&start), &here(false));
