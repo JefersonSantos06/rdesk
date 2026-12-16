@@ -1,6 +1,7 @@
 //! A keyboard-and-mouse group run by the app's driver, against a real host in this process:
 //! the pointer crosses onto it and back, and Parar ends the group there.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -106,9 +107,13 @@ async fn a_group_crosses_to_a_real_host_and_back() {
         ],
     };
     let fake = Arc::new(Fake::new(vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }]));
+    // What the host here says: another computer of the group drives this one's pointer.
+    let driven = Arc::new(AtomicBool::new(false));
     let setup = |capture: Result<Arc<dyn Capture>, String>| {
         let addr = addr.clone();
+        let driven = driven.clone();
         Setup {
+            pointer_here: Arc::new(move || driven.load(Ordering::SeqCst)),
             me: A,
             plan: plan.clone(),
             capture,
@@ -120,11 +125,8 @@ async fn a_group_crosses_to_a_real_host_and_back() {
     };
     let running = driver::start(setup(Ok(fake.clone())), &tokio::runtime::Handle::current()).unwrap();
 
-    // a_pointer_driven_here_makes_the_edges_uncrossable
-    running.pointer_here(true);
-    assert!(until(Duration::from_secs(5), || fake.calls().contains(&FakeCall::Crossable(false))).await);
-    running.pointer_here(false);
-    assert!(until(Duration::from_secs(5), || fake.calls().contains(&FakeCall::Crossable(true))).await);
+    // the_capture_hears_which_sides_have_a_computer_beyond: B is at the right.
+    assert!(until(Duration::from_secs(5), || fake.calls().contains(&FakeCall::Sides(vec![Side::Right]))).await);
 
     // B joins, and hears the group.
     let up = || running.state().members.iter().any(|(h, _, m)| *h == b && *m == Member::Up);
@@ -151,6 +153,13 @@ async fn a_group_crosses_to_a_real_host_and_back() {
     assert!(until(Duration::from_secs(5), back).await, "{:?}", fake.calls());
     assert_eq!(running.state().at, Where::Home);
     assert!(until(Duration::from_secs(5), || !host.status().group_pointer_here).await);
+
+    // a_pointer_driven_here_never_crosses_its_edges: the same push that crossed, while the
+    // host says another computer drives this pointer, stays here.
+    driven.store(true, Ordering::SeqCst);
+    assert_eq!(fake.push(Local::Edge { side: Side::Right, x: 1919, y: 540 }), Verdict::Pass);
+    assert_eq!(running.state().at, Where::Home);
+    driven.store(false, Ordering::SeqCst);
 
     // this_computers_new_screens_reach_the_group: a screen twice as tall here; half-way down
     // it is half-way down B (with the old screen it would be B's bottom row).

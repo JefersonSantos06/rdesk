@@ -464,7 +464,35 @@ impl Coordinator {
 
     /// Where the pointer goes, by the boxes as arranged: each computer's real screens are
     /// fitted into its box, and the point it lands on is taken back to its real screens.
+    /// The sides of this computer with another computer of the arrangement beyond them,
+    /// whether or not it can be reached now: where a capture that has to fence the edges in
+    /// advance (Wayland's barriers) puts them.
+    pub fn open_sides(&self) -> Vec<Side> {
+        let mine = self.screens.get(&self.me).cloned().unwrap_or_default();
+        [Side::Left, Side::Right, Side::Top, Side::Bottom]
+            .into_iter()
+            .filter(|&side| {
+                mine.iter().any(|r| {
+                    let (x1, y1) = (r.x + r.w as i32 - 1, r.y + r.h as i32 - 1);
+                    let points = match side {
+                        Side::Left => [(r.x, r.y), (r.x, (r.y + y1) / 2), (r.x, y1)],
+                        Side::Right => [(x1, r.y), (x1, (r.y + y1) / 2), (x1, y1)],
+                        Side::Top => [(r.x, r.y), ((r.x + x1) / 2, r.y), (x1, r.y)],
+                        Side::Bottom => [(r.x, y1), ((r.x + x1) / 2, y1), (x1, y1)],
+                    };
+                    points.into_iter().any(|at| {
+                        matches!(self.cross_with(self.me, side, at, &|h| self.is_member(h)), Crossing::To { host, .. } if host != self.me)
+                    })
+                })
+            })
+            .collect()
+    }
+
     fn cross(&self, from: HostId, side: Side, at: (i32, i32)) -> Crossing {
+        self.cross_with(from, side, at, &|h| self.reachable(h))
+    }
+
+    fn cross_with(&self, from: HostId, side: Side, at: (i32, i32), reachable: &dyn Fn(&HostId) -> bool) -> Crossing {
         let shapes: Vec<(HostId, Shape)> = self.plan.members.iter().map(|m| (m.host, self.shape(m))).collect();
         let shape = |h: &HostId| shapes.iter().find(|(s, _)| s == h).map(|(_, s)| s);
         let Some(start) = shape(&from) else { return Crossing::Wall };
@@ -475,7 +503,7 @@ impl Coordinator {
             .zip(&shapes)
             .map(|(m, (_, s))| Placed { host: m.host, origin: (m.x, m.y), screens: s.boxed.clone() })
             .collect();
-        match cross(&layout, from, side, start.to_box(at), &|h| self.reachable(h)) {
+        match cross(&layout, from, side, start.to_box(at), reachable) {
             Crossing::To { host, x, y } => match shape(&host) {
                 Some(s) => {
                     let (x, y) = s.to_real((x, y));
@@ -948,6 +976,20 @@ mod tests {
         assert_eq!(outs[..3], [Send(B, InputEvent::ReleaseAll), Warp(1919, 540), Grab(false)]);
         assert!(matches!(outs[3], Notice(_)));
         assert_eq!(c.where_(), Where::Home);
+    }
+
+    #[test]
+    fn the_open_sides_are_those_with_a_computer_beyond() {
+        let mut c = Coordinator::new(A, plan(), vec![ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }]);
+        // Even before B's screens are known or its link is up: the arrangement decides.
+        assert_eq!(c.open_sides(), vec![Side::Right]);
+        c.screens(B, vec![ScreenRect { x: 0, y: 0, w: 1280, h: 720 }]);
+        assert_eq!(c.open_sides(), vec![Side::Right]);
+        let mut above = plan();
+        above.members[1].x = 0;
+        above.members[1].y = -720;
+        c.replan(above);
+        assert_eq!(c.open_sides(), vec![Side::Top]);
     }
 
     #[test]

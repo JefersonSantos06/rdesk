@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use super::capture::Capture;
-use super::coordinator::{Coordinator, Out, Where};
-use super::geometry::{HostId, ScreenRect};
+use super::coordinator::{Coordinator, Local, Out, Verdict, Where};
+use super::geometry::{HostId, ScreenRect, Side};
 use crate::conn::{self, Cmd, ConnectOpts, PasswordAnswer, Status, UiEvent};
 use crate::keys;
 
@@ -43,6 +43,10 @@ pub struct Setup {
     pub notify: Box<dyn Fn(String) + Send + Sync>,
     /// The person's "swap Cmd and Ctrl" setting, for a Mac keyboard typing on other systems.
     pub swap_cmd_ctrl: bool,
+    /// Whether another computer of the group drives this computer's pointer now, as the host
+    /// here says at this moment: a push at an edge is then that computer's pointer, not a
+    /// touch here.
+    pub pointer_here: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// A computer of the group, as this one sees it.
@@ -73,8 +77,6 @@ enum Ev {
     Replan(GroupPlan),
     Stop,
     Quit,
-    /// [`Running::pointer_here`].
-    PointerHere(bool),
 }
 
 type Members = Arc<Mutex<Vec<(HostId, String, Member)>>>;
@@ -106,12 +108,6 @@ impl Running {
     /// This computer leaves; the others carry on.
     pub fn quit(&self) {
         let _ = self.tx.send(Ev::Quit);
-    }
-
-    /// Another computer of the group drives this computer's pointer now (`true`), as the host
-    /// here says; its edges may not be crossed meanwhile.
-    pub fn pointer_here(&self, here: bool) {
-        let _ = self.tx.send(Ev::PointerHere(here));
     }
 
     /// Whether the group is over here.
@@ -146,9 +142,14 @@ pub fn start(setup: Setup, rt: &tokio::runtime::Handle) -> Result<Running> {
     let members: Members = Arc::new(Mutex::new(Vec::new()));
     let ended = Arc::new(AtomicBool::new(false));
     let started = setup.capture.and_then(|capture| {
-        let (coord, tx) = (coord.clone(), tx.clone());
+        let (coord, tx, pointer_here) = (coord.clone(), tx.clone(), setup.pointer_here.clone());
         capture
             .start(Box::new(move |ev| {
+                // A push at an edge while another computer drives this pointer is that
+                // computer's pointer (Wayland shows rdesk no other input to tell them apart).
+                if matches!(ev, Local::Edge { .. }) && pointer_here() {
+                    return Verdict::Pass;
+                }
                 let (verdict, outs) = coord.lock().unwrap().local(ev);
                 if !outs.is_empty() {
                     let _ = tx.send(Ev::Outs(outs));
@@ -173,7 +174,7 @@ pub fn start(setup: Setup, rt: &tokio::runtime::Handle) -> Result<Running> {
         capture,
         my_screens,
         swap_cmd_ctrl: setup.swap_cmd_ctrl,
-        pointer_here: false,
+        sides: None,
         os: HashMap::new(),
         dial: setup.dial,
         password: setup.password,
@@ -187,6 +188,7 @@ pub fn start(setup: Setup, rt: &tokio::runtime::Handle) -> Result<Running> {
     members.lock().unwrap().push((setup.me, name_of(&setup.plan, setup.me), Member::Me));
     let _guard = rt.enter();
     driver.sync();
+    driver.tell_sides();
     rt.spawn(driver.run(rx));
     Ok(Running { tx, coord, members, ended })
 }
@@ -201,8 +203,8 @@ struct Driver {
     /// This computer's screens, as last told to the coordinator.
     my_screens: Vec<ScreenRect>,
     swap_cmd_ctrl: bool,
-    /// Another computer drives this computer's pointer (the host says).
-    pointer_here: bool,
+    /// The sides last told to the capture.
+    sides: Option<Vec<Side>>,
     /// Each member's system, once its session says.
     os: HashMap<HostId, String>,
     dial: Dial,
@@ -227,6 +229,7 @@ impl Driver {
                 },
                 _ = tick.tick() => {
                     self.check_my_screens();
+                    self.tell_sides();
                     continue;
                 }
             };
@@ -239,15 +242,6 @@ impl Driver {
                 Ev::Replan(plan) => self.coord.lock().unwrap().replan(plan),
                 Ev::Stop => self.coord.lock().unwrap().stop(),
                 Ev::Quit => self.coord.lock().unwrap().quit(),
-                Ev::PointerHere(here) => {
-                    if here != self.pointer_here {
-                        self.pointer_here = here;
-                        if let Some(c) = &self.capture {
-                            c.crossable(!here);
-                        }
-                    }
-                    continue;
-                }
             };
             let over = self.run_outs(outs);
             if over {
@@ -256,8 +250,19 @@ impl Driver {
             }
             if new_plan {
                 self.members.lock().unwrap().retain(|(_, _, s)| !matches!(s, Member::Out(_)));
+                self.tell_sides();
             }
             self.sync();
+        }
+    }
+
+    /// Tells the capture which sides have a computer beyond, when that changed.
+    fn tell_sides(&mut self) {
+        let Some(c) = &self.capture else { return };
+        let now = self.coord.lock().unwrap().open_sides();
+        if self.sides.as_ref() != Some(&now) {
+            c.sides(now.clone());
+            self.sides = Some(now);
         }
     }
 

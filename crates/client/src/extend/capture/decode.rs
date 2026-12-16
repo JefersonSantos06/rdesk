@@ -359,6 +359,49 @@ pub fn wayland_session(forced: Option<&str>, session_type: Option<&str>, display
     }
 }
 
+/// The pointer held at a park point while away, read from X's motion events. An event's
+/// `sequence` is the last request the server had handled when it made it, so a move made
+/// before the server handled the park warp counts from where the pointer was, not from the
+/// park point; one warp at a time.
+#[derive(Debug, Clone)]
+pub struct Parked {
+    park: (i32, i32),
+    /// Where the last event put the pointer.
+    last: (i32, i32),
+    /// The park warp the server may not have handled yet.
+    pending: Option<u16>,
+}
+
+impl Parked {
+    /// The pointer at `at`, about to be warped to `park`.
+    pub fn new(park: (i32, i32), at: (i32, i32)) -> Self {
+        Parked { park, last: at, pending: None }
+    }
+
+    pub fn park(&self) -> (i32, i32) {
+        self.park
+    }
+
+    /// A warp to the park point was sent as request `sequence`.
+    pub fn warped(&mut self, sequence: u16) {
+        self.pending = Some(sequence);
+    }
+
+    /// A motion event: how far the pointer moved, and whether to warp it back to the park.
+    pub fn motion(&mut self, sequence: u16, at: (i32, i32)) -> ((i32, i32), bool) {
+        if let Some(w) = self.pending
+            && sequence.wrapping_sub(w) as i16 >= 0
+        {
+            // The warp is done: the pointer went to the park point first.
+            self.pending = None;
+            self.last = self.park;
+        }
+        let moved = (at.0 - self.last.0, at.1 - self.last.1);
+        self.last = at;
+        (moved, self.pending.is_none() && at != self.park)
+    }
+}
+
 fn holds(r: &ScreenRect, p: (i32, i32)) -> bool {
     p.0 >= r.x
         && p.1 >= r.y
@@ -602,5 +645,38 @@ mod tests {
         assert!(!wayland_session(None, Some("x11"), None));
         assert!(!wayland_session(Some("0"), Some("wayland"), Some("wayland-0")));
         assert!(wayland_session(Some("1"), Some("x11"), None));
+    }
+
+    #[test]
+    fn moves_before_the_park_warp_count_from_where_the_pointer_was() {
+        // Grabbed at (1900, 500), parked at (960, 540); the warp is request 10.
+        let mut p = Parked::new((960, 540), (1900, 500));
+        p.warped(10);
+        // A move the server made before it handled the warp: from where the pointer was.
+        assert_eq!(p.motion(9, (1910, 505)), ((10, 5), false));
+        // The warp's own event: nothing moved.
+        assert_eq!(p.motion(10, (960, 540)), ((0, 0), false));
+        // After it: from the park point, and back there.
+        assert_eq!(p.motion(11, (970, 540)), ((10, 0), true));
+    }
+
+    #[test]
+    fn one_park_warp_at_a_time() {
+        let mut p = Parked::new((960, 540), (960, 540));
+        assert_eq!(p.motion(3, (965, 540)), ((5, 0), true));
+        p.warped(4);
+        // Before the server has the warp: moves add up from the last event, no second warp.
+        assert_eq!(p.motion(3, (970, 541)), ((5, 1), false));
+        assert_eq!(p.motion(4, (960, 540)), ((0, 0), false));
+        assert_eq!(p.motion(4, (958, 540)), ((-2, 0), true));
+    }
+
+    #[test]
+    fn sequence_numbers_wrap() {
+        let mut p = Parked::new((960, 540), (960, 540));
+        p.warped(2);
+        // 65535 is before 2 once the counter wrapped.
+        assert_eq!(p.motion(65535, (961, 540)), ((1, 0), false));
+        assert_eq!(p.motion(3, (962, 540)), ((2, 0), true));
     }
 }

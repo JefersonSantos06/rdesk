@@ -16,10 +16,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use ashpd::desktop::Session;
 use ashpd::desktop::input_capture::{
-    Activated, ActivatedBarrier, Barrier, BarrierID, BarrierPosition, Capabilities, CreateSessionOptions, InputCapture,
-    ReleaseOptions, Zones,
+    Activated, ActivatedBarrier, Barrier, BarrierID, BarrierPosition, Capabilities, CreateSessionOptions, Deactivated,
+    Disabled, InputCapture, ReleaseOptions, Zones, ZonesChanged,
 };
 use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use rdesk_common::t;
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent};
@@ -27,6 +28,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::decode::{self, Carry, edge_at, ei_scroll, ei_scroll_discrete, evdev_button, x_locks};
 use super::{Capture, Local, ScreenRect, Sink, Verdict};
+use crate::extend::geometry::Side;
 
 /// One capture at a time on this computer.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -75,7 +77,7 @@ pub fn open() -> Result<Box<dyn Capture>> {
 enum Cmd {
     Warp(i32, i32),
     Release,
-    Crossable(bool),
+    Sides(Vec<Side>),
     Stop,
 }
 
@@ -164,8 +166,10 @@ impl Capture for Wayland {
         ACTIVE.store(false, Ordering::SeqCst);
     }
 
-    fn crossable(&self, on: bool) {
-        self.send(Cmd::Crossable(on));
+    /// Barriers go only on these sides: a push anywhere else stays an ordinary push (GNOME's
+    /// top bar, hot corner and dock keep working).
+    fn sides(&self, sides: Vec<Side>) {
+        self.send(Cmd::Sides(sides));
     }
 }
 
@@ -180,10 +184,10 @@ fn run(mut sink: Sink, mut cmds: UnboundedReceiver<Cmd>, seen: &Mutex<Seen>) {
         }
     };
     rt.block_on(async move {
-        let mut crossable = true;
-        let mut warp = None;
-        // The person may stop while the portal's dialog is up.
-        let portal = {
+        let mut sides = vec![];
+        // The person may stop while the portal's dialog is up; the sides that come meanwhile
+        // are kept for when the session is there.
+        let opened = {
             let setup = Portal::open();
             tokio::pin!(setup);
             loop {
@@ -191,14 +195,13 @@ fn run(mut sink: Sink, mut cmds: UnboundedReceiver<Cmd>, seen: &Mutex<Seen>) {
                     r = &mut setup => break r,
                     cmd = cmds.recv() => match cmd {
                         None | Some(Cmd::Stop) => return,
-                        Some(Cmd::Crossable(on)) => crossable = on,
-                        Some(Cmd::Warp(x, y)) => warp = Some((x, y)),
-                        Some(Cmd::Release) => {}
+                        Some(Cmd::Sides(s)) => sides = s,
+                        Some(Cmd::Warp(..) | Cmd::Release) => {}
                     },
                 }
             }
         };
-        let mut portal = match portal {
+        let mut portal = match opened {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("keyboard-and-mouse capture refused: {e:#}");
@@ -207,17 +210,32 @@ fn run(mut sink: Sink, mut cmds: UnboundedReceiver<Cmd>, seen: &Mutex<Seen>) {
             }
         };
         seen.lock().unwrap().screens = portal.screens.clone();
-        let mut state =
-            State { sink, crossable, warp, away: None, carry: Carry::default(), delta: None, discrete: false };
-        if !crossable && let Err(e) = portal.barriers(false).await {
-            tracing::warn!("keyboard-and-mouse capture: {e:#}");
+        let mut st = State {
+            sink,
+            sides,
+            warp: None,
+            away: None,
+            last: None,
+            carry: Carry::default(),
+            delta: None,
+            discrete: false,
+        };
+        // Barriers can only be set while the session is not enabled (GNOME 46 refuses them
+        // after), so they go first.
+        let proxy = portal.portal.clone();
+        let served = match Signals::of(&proxy).await {
+            Ok(mut signals) => match portal.arm(&st.sides).await {
+                Ok(()) => portal.serve(&mut st, &mut signals, &mut cmds, seen).await,
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        if st.away.is_some() {
+            portal.release(&mut st).await;
         }
-        if let Err(e) = portal.serve(&mut state, &mut cmds, seen).await {
+        if let Err(e) = served {
             tracing::warn!("keyboard-and-mouse capture ended: {e:#}");
-            (state.sink)(Local::Unavailable);
-        }
-        if state.away.is_some() {
-            portal.release(&mut state).await;
+            (st.sink)(Local::Unavailable);
         }
         let _ = portal.session.close().await;
     });
@@ -226,21 +244,44 @@ fn run(mut sink: Sink, mut cmds: UnboundedReceiver<Cmd>, seen: &Mutex<Seen>) {
 /// The capture thread's own state.
 struct State {
     sink: Sink,
-    crossable: bool,
+    /// Where the barriers go.
+    sides: Vec<Side>,
     /// Where the pointer shows up on release.
     warp: Option<(i32, i32)>,
     /// The activation that holds the input while the pointer is away.
     away: Option<u32>,
+    /// The last activation, kept to let go of it if the compositor still sends input after
+    /// rdesk thought it ended.
+    last: Option<u32>,
     carry: Carry,
-    /// A smooth scroll in the frame being read, sent at its end unless the frame also had
+    /// The smooth scroll of the frame being read, sent at its end unless the frame also had
     /// wheel notches.
     delta: Option<(f32, f32)>,
     discrete: bool,
 }
 
+/// The portal's signals, subscribed before the session is enabled so none is missed.
+struct Signals<'a> {
+    activated: BoxStream<'a, Activated>,
+    deactivated: BoxStream<'a, Deactivated>,
+    disabled: BoxStream<'a, Disabled>,
+    zones_changed: BoxStream<'a, ZonesChanged>,
+}
+
+impl<'a> Signals<'a> {
+    async fn of(portal: &'a InputCapture) -> Result<Signals<'a>> {
+        Ok(Signals {
+            activated: portal.receive_activated().await?.boxed(),
+            deactivated: portal.receive_deactivated().await?.boxed(),
+            disabled: portal.receive_disabled().await?.boxed(),
+            zones_changed: portal.receive_zones_changed().await?.boxed(),
+        })
+    }
+}
+
 /// A portal session with its libei connection.
 struct Portal {
-    /// Shared with the signal streams, which outlive borrows of the session's own state.
+    /// Shared with the signal streams, which borrow it.
     portal: Arc<InputCapture>,
     session: Session<InputCapture>,
     events: reis::tokio::EiConvertEventStream,
@@ -251,7 +292,8 @@ struct Portal {
 }
 
 impl Portal {
-    /// Session, zones, barriers, libei, enable: what the portal's dialog stands between.
+    /// Session, zones, libei and the signals: what the portal's dialog stands between. A
+    /// session that fails after it was made is closed.
     async fn open() -> Result<Portal> {
         let portal = Arc::new(InputCapture::new().await.context("the input capture portal")?);
         let caps = Capabilities::KEYBOARD | Capabilities::POINTER;
@@ -259,26 +301,21 @@ impl Portal {
             .create_session(None, CreateSessionOptions::default().set_capabilities(caps))
             .await
             .context("starting a portal session")?;
-        let zones = portal.zones(&session, Default::default()).await?.response().context("the screens")?;
-        let fd = portal.connect_to_eis(&session, Default::default()).await.context("libei")?;
-        let stream = UnixStream::from(fd);
-        stream.set_nonblocking(true)?;
-        let context = ei::Context::new(stream)?;
-        context.flush().map_err(std::io::Error::from)?;
-        let (connection, events) = context
-            .handshake_tokio("rdesk", ei::handshake::ContextType::Receiver)
-            .await
-            .map_err(|e| anyhow!("libei handshake: {e}"))?;
-        let screens = regions(&zones);
-        let mut p = Portal { portal, session, events, connection, zones, screens, barriers: vec![] };
-        p.barriers(true).await?;
-        p.portal.enable(&p.session, Default::default()).await.context("enabling the capture")?;
-        Ok(p)
+        match connect(&portal, &session).await {
+            Ok((events, connection, zones)) => {
+                let screens = regions(&zones);
+                Ok(Portal { portal, session, events, connection, zones, screens, barriers: vec![] })
+            }
+            Err(e) => {
+                let _ = session.close().await;
+                Err(e)
+            }
+        }
     }
 
-    /// Puts barriers on the open sides, or takes them all away.
-    async fn barriers(&mut self, on: bool) -> Result<()> {
-        self.barriers = if on { decode::barriers(&self.screens) } else { vec![] };
+    /// Barriers on the sides with a computer beyond, then the capture enabled.
+    async fn arm(&mut self, sides: &[Side]) -> Result<()> {
+        self.barriers = decode::barriers(&self.screens).into_iter().filter(|(s, _)| sides.contains(s)).collect();
         let list: Vec<Barrier> = self
             .barriers
             .iter()
@@ -297,7 +334,24 @@ impl Portal {
         if !r.failed_barriers().is_empty() {
             tracing::warn!("keyboard-and-mouse capture: barriers refused: {:?}", r.failed_barriers());
         }
+        self.portal.enable(&self.session, Default::default()).await.context("enabling the capture")?;
         Ok(())
+    }
+
+    /// New barriers on a session that may be enabled: disabled first (GNOME takes barriers
+    /// only then), armed again. False when it could not be enabled again.
+    async fn rearm(&mut self, st: &mut State) -> bool {
+        if st.away.is_some() {
+            self.release(st).await;
+        }
+        let _ = self.portal.disable(&self.session, Default::default()).await;
+        match self.arm(&st.sides).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("keyboard-and-mouse capture: {e:#}");
+                false
+            }
+        }
     }
 
     /// Gives the input back to this computer, the pointer where the group left it.
@@ -311,12 +365,13 @@ impl Portal {
     }
 
     /// Until the stop command, or an error the capture cannot carry on from.
-    async fn serve(&mut self, st: &mut State, cmds: &mut UnboundedReceiver<Cmd>, seen: &Mutex<Seen>) -> Result<()> {
-        let signals = self.portal.clone();
-        let mut activated = signals.receive_activated().await?.boxed();
-        let mut deactivated = signals.receive_deactivated().await?.boxed();
-        let mut disabled = signals.receive_disabled().await?.boxed();
-        let mut zones_changed = signals.receive_zones_changed().await?.boxed();
+    async fn serve(
+        &mut self,
+        st: &mut State,
+        sig: &mut Signals<'_>,
+        cmds: &mut UnboundedReceiver<Cmd>,
+        seen: &Mutex<Seen>,
+    ) -> Result<()> {
         let mut enabled = true;
         loop {
             tokio::select! {
@@ -324,33 +379,40 @@ impl Portal {
                     None | Some(Cmd::Stop) => return Ok(()),
                     Some(Cmd::Warp(x, y)) => st.warp = Some((x, y)),
                     Some(Cmd::Release) => self.release(st).await,
-                    Some(Cmd::Crossable(on)) => {
-                        st.crossable = on;
-                        self.barriers(on).await?;
+                    Some(Cmd::Sides(sides)) => {
+                        if sides != st.sides {
+                            st.sides = sides;
+                            enabled = self.rearm(st).await;
+                        }
                     }
                 },
-                Some(a) = activated.next() => self.activated(st, &a).await,
-                Some(_) = deactivated.next() => {
+                Some(a) = sig.activated.next() => self.activated(st, &a).await,
+                Some(d) = sig.deactivated.next() => {
+                    // Only the activation that holds the input: a late one for an older
+                    // activation must not leave the compositor holding it unseen.
+                    if st.away.is_some() && d.activation_id().is_none_or(|id| Some(id) == st.away) {
+                        st.away = None;
+                        (st.sink)(Local::Lost);
+                    }
+                }
+                Some(_) = sig.disabled.next() => {
+                    enabled = false;
                     if st.away.take().is_some() {
                         (st.sink)(Local::Lost);
                     }
                 }
-                Some(_) = disabled.next() => {
-                    enabled = false;
-                    st.away = None;
-                    (st.sink)(Local::Lost);
-                }
                 () = tokio::time::sleep(RETRY), if !enabled => {
                     enabled = self.portal.enable(&self.session, Default::default()).await.is_ok();
                 }
-                Some(_) = zones_changed.next() => {
+                Some(_) = sig.zones_changed.next() => {
+                    // GNOME disables the session when the monitors change, and says only this.
                     self.zones = self.portal.zones(&self.session, Default::default()).await?.response()?;
                     self.screens = regions(&self.zones);
                     seen.lock().unwrap().screens = self.screens.clone();
-                    self.barriers(st.crossable).await?;
+                    enabled = self.rearm(st).await;
                 }
                 ev = self.events.next() => match ev {
-                    Some(Ok(ev)) => self.ei(st, ev, seen),
+                    Some(Ok(ev)) => self.ei(st, ev, seen).await,
                     Some(Err(e)) => bail!("libei: {e}"),
                     None => bail!("libei closed"),
                 },
@@ -362,19 +424,36 @@ impl Portal {
     async fn activated(&self, st: &mut State, a: &Activated) {
         let Some(id) = a.activation_id() else { return };
         st.away = Some(id);
+        st.last = Some(id);
         st.warp = None;
         let edge = match (a.barrier_id(), a.cursor_position()) {
             (Some(ActivatedBarrier::Barrier(b)), Some(at)) => edge_at(&self.barriers, b.get(), at),
             _ => None,
         };
-        let taken =
-            st.crossable && edge.is_some_and(|(side, x, y)| (st.sink)(Local::Edge { side, x, y }) == Verdict::Swallow);
+        let taken = edge.is_some_and(|(side, x, y)| (st.sink)(Local::Edge { side, x, y }) == Verdict::Swallow);
         if !taken {
             self.release(st).await;
         }
     }
 
-    fn ei(&self, st: &mut State, ev: EiEvent, seen: &Mutex<Seen>) {
+    async fn ei(&self, st: &mut State, ev: EiEvent, seen: &Mutex<Seen>) {
+        let input = matches!(
+            ev,
+            EiEvent::PointerMotion(_)
+                | EiEvent::Button(_)
+                | EiEvent::ScrollDiscrete(_)
+                | EiEvent::ScrollDelta(_)
+                | EiEvent::KeyboardKey(_)
+        );
+        if input && st.away.is_none() {
+            // Input comes only while an activation holds it: one rdesk lost track of. Let go
+            // of it, or this computer's keyboard and mouse stay with the compositor.
+            if let Some(id) = st.last.take() {
+                st.away = Some(id);
+                self.release(st).await;
+            }
+            return;
+        }
         match ev {
             EiEvent::SeatAdded(s) => {
                 s.seat.bind_capabilities(
@@ -386,7 +465,6 @@ impl Portal {
                 let _ = self.connection.flush();
             }
             EiEvent::KeyboardModifiers(m) => seen.lock().unwrap().locks = x_locks(m.locked),
-            _ if st.away.is_none() => {}
             EiEvent::PointerMotion(m) => {
                 let (dx, dy) = st.carry.take(f64::from(m.dx), f64::from(m.dy));
                 if dx != 0 || dy != 0 {
@@ -402,10 +480,13 @@ impl Portal {
                 st.discrete = true;
                 (st.sink)(ei_scroll_discrete(s.discrete_dx, s.discrete_dy));
             }
-            EiEvent::ScrollDelta(s) => st.delta = Some((s.dx, s.dy)),
+            EiEvent::ScrollDelta(s) => {
+                let (dx, dy) = st.delta.unwrap_or_default();
+                st.delta = Some((dx + s.dx, dy + s.dy));
+            }
             EiEvent::Frame(_) => {
                 if let Some((dx, dy)) = st.delta.take()
-                    && !std::mem::take(&mut st.discrete)
+                    && !st.discrete
                 {
                     (st.sink)(ei_scroll(dx, dy));
                 }
@@ -419,6 +500,24 @@ impl Portal {
             _ => {}
         }
     }
+}
+
+/// Zones and libei for a session just made.
+async fn connect(
+    portal: &InputCapture,
+    session: &Session<InputCapture>,
+) -> Result<(reis::tokio::EiConvertEventStream, reis::event::Connection, Zones)> {
+    let zones = portal.zones(session, Default::default()).await?.response().context("the screens")?;
+    let fd = portal.connect_to_eis(session, Default::default()).await.context("libei")?;
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(true)?;
+    let context = ei::Context::new(stream)?;
+    context.flush().map_err(std::io::Error::from)?;
+    let (connection, events) = context
+        .handshake_tokio("rdesk", ei::handshake::ContextType::Receiver)
+        .await
+        .map_err(|e| anyhow!("libei handshake: {e}"))?;
+    Ok((events, connection, zones))
 }
 
 /// The zones as this computer's screens.

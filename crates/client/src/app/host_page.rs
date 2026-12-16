@@ -314,9 +314,11 @@ impl HostPage {
         self.reporter.snapshot().group.len()
     }
 
-    /// Another computer of a group drives this computer's pointer now.
-    pub(super) fn group_pointer_here(&self) -> bool {
-        self.reporter.snapshot().group_pointer_here
+    /// Asks the host, each time it is called, whether another computer of a group drives
+    /// this computer's pointer.
+    pub(super) fn group_pointer_here(&self) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+        let reporter = self.reporter.clone();
+        std::sync::Arc::new(move || reporter.snapshot().group_pointer_here)
     }
 
     pub(super) fn rt(&self) -> tokio::runtime::Handle {

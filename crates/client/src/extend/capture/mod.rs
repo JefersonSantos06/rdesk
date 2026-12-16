@@ -43,10 +43,9 @@ pub trait Capture: Send + Sync {
     fn locks(&self) -> (bool, bool);
     /// Stop seeing input.
     fn stop(&self);
-    /// Whether a push at this computer's edges may be taken as the person here (`false` while
-    /// another computer of the group drives this one's pointer). Only captures that cannot
-    /// tell injected input from the person's need it.
-    fn crossable(&self, _on: bool) {}
+    /// The sides of this computer with another computer beyond them (after start, and again
+    /// when they change). Only captures that fence the edges in advance need it.
+    fn sides(&self, _sides: Vec<crate::extend::geometry::Side>) {}
 }
 
 fn fake() -> bool {
@@ -126,11 +125,11 @@ mod platform {
 }
 
 /// What a [`Fake`] capture was asked to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FakeCall {
     Grab(bool),
     Warp(i32, i32),
-    Crossable(bool),
+    Sides(Vec<crate::extend::geometry::Side>),
 }
 
 /// A capture that only sees the input it is handed ([`Fake::push`]).
@@ -184,7 +183,7 @@ impl Capture for Fake {
     fn stop(&self) {
         *self.sink.lock().unwrap() = None;
     }
-    fn crossable(&self, on: bool) {
-        self.calls.lock().unwrap().push(FakeCall::Crossable(on));
+    fn sides(&self, sides: Vec<crate::extend::geometry::Side>) {
+        self.calls.lock().unwrap().push(FakeCall::Sides(sides));
     }
 }

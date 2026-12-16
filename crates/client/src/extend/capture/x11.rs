@@ -24,7 +24,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::decode::{Carry, edge, park_point, raw_xy, x_button, x_locks};
+use super::decode::{Carry, Parked, edge, park_point, raw_xy, x_button, x_locks};
 use super::{Capture, Local, ScreenRect, Sink};
 
 /// One capture at a time on this computer.
@@ -40,7 +40,7 @@ struct State {
     /// XTEST devices: what they send is injected.
     xtest: HashSet<u16>,
     /// Where the pointer waits while away.
-    park: Option<(i32, i32)>,
+    parked: Option<Parked>,
     /// The pointer is hidden (shown again exactly once).
     hidden: bool,
     carry: Carry,
@@ -151,7 +151,7 @@ impl X11 {
             sink,
             screens: monitors(&conn, root),
             xtest: xtest_devices(&conn),
-            park: None,
+            parked: None,
             hidden: false,
             carry: Carry::default(),
         };
@@ -205,8 +205,12 @@ impl Capture for X11 {
         if on { grab(&s) } else { release(&s) }
     }
 
+    /// Coming home: the pointer stops being kept at the park point first, so no park warp
+    /// for a move still on its way lands after this one.
     fn warp(&self, x: i32, y: i32) {
         let Some(s) = self.shared() else { return };
+        let mut st = s.state.lock().unwrap();
+        st.parked = None;
         let _ = s.conn.warp_pointer(x11rb::NONE, s.root, 0, 0, 0, 0, clamp16(x), clamp16(y));
         let _ = s.conn.flush();
     }
@@ -241,7 +245,7 @@ fn clamp16(v: i32) -> i16 {
 /// sink the input is lost, so the pointer comes home.
 fn grab(s: &Shared) {
     let mut st = s.state.lock().unwrap();
-    if st.park.is_some() {
+    if st.parked.is_some() {
         return;
     }
     let events = EventMask::POINTER_MOTION | EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE;
@@ -284,8 +288,11 @@ fn grab(s: &Shared) {
         _ => (0, 0),
     };
     let park = park_point(&st.screens, at);
-    st.park = Some(park);
-    let _ = s.conn.warp_pointer(x11rb::NONE, s.root, 0, 0, 0, 0, clamp16(park.0), clamp16(park.1));
+    let mut parked = Parked::new(park, at);
+    if let Ok(c) = s.conn.warp_pointer(x11rb::NONE, s.root, 0, 0, 0, 0, clamp16(park.0), clamp16(park.1)) {
+        parked.warped(c.sequence_number() as u16);
+    }
+    st.parked = Some(parked);
     let _ = s.conn.flush();
 }
 
@@ -298,7 +305,7 @@ fn release(s: &Shared) {
         let _ = s.conn.xfixes_show_cursor(s.root);
         st.hidden = false;
     }
-    st.park = None;
+    st.parked = None;
     // Given back once the server has it, not when it is sent.
     let _ = s.conn.sync();
 }
@@ -365,21 +372,26 @@ fn handle(s: &Shared, ev: Event) {
         }
         // Away: what the grabs bring.
         Event::MotionNotify(e) => {
-            let Some(park) = st.park else { return };
-            let (dx, dy) = (i32::from(e.root_x) - park.0, i32::from(e.root_y) - park.1);
-            if dx != 0 || dy != 0 {
-                (st.sink)(Local::Motion { dx, dy });
-                let _ = s.conn.warp_pointer(x11rb::NONE, s.root, 0, 0, 0, 0, clamp16(park.0), clamp16(park.1));
+            let Some(parked) = &mut st.parked else { return };
+            let ((dx, dy), back) = parked.motion(e.sequence, (i32::from(e.root_x), i32::from(e.root_y)));
+            if back {
+                let park = parked.park();
+                if let Ok(c) = s.conn.warp_pointer(x11rb::NONE, s.root, 0, 0, 0, 0, clamp16(park.0), clamp16(park.1)) {
+                    parked.warped(c.sequence_number() as u16);
+                }
                 let _ = s.conn.flush();
             }
+            if dx != 0 || dy != 0 {
+                (st.sink)(Local::Motion { dx, dy });
+            }
         }
-        Event::KeyPress(e) | Event::KeyRelease(e) if st.park.is_some() => {
+        Event::KeyPress(e) | Event::KeyRelease(e) if st.parked.is_some() => {
             let down = e.response_type & 0x7f == xproto::KEY_PRESS_EVENT;
             if let Some(key) = u32::from(e.detail).checked_sub(8).and_then(crate::keys::from_evdev) {
                 (st.sink)(Local::Key { key, down });
             }
         }
-        Event::ButtonPress(e) | Event::ButtonRelease(e) if st.park.is_some() => {
+        Event::ButtonPress(e) | Event::ButtonRelease(e) if st.parked.is_some() => {
             let down = e.response_type & 0x7f == xproto::BUTTON_PRESS_EVENT;
             if let Some(ev) = x_button(e.detail, down) {
                 (st.sink)(ev);
@@ -394,7 +406,7 @@ fn handle(s: &Shared, ev: Event) {
 ///
 /// A raw event to take: the pointer is home and its device is not XTEST.
 fn home(st: &State, source: u16) -> bool {
-    st.park.is_none() && !st.xtest.contains(&source)
+    st.parked.is_none() && !st.xtest.contains(&source)
 }
 
 #[cfg(test)]

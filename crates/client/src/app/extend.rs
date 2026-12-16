@@ -154,8 +154,9 @@ pub(super) struct Here<'a> {
     pub group_sessions: usize,
     /// The person's "swap Cmd and Ctrl" setting.
     pub swap_cmd_ctrl: bool,
-    /// Another computer of the group drives this computer's pointer now (the host says).
-    pub pointer_here: bool,
+    /// Whether another computer of the group drives this computer's pointer, as the host
+    /// says at the moment it is asked.
+    pub pointer_here: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// What to do with a piece of group mail.
@@ -278,7 +279,16 @@ impl Extend {
             ctx.request_repaint();
         });
         let swap_cmd_ctrl = here.swap_cmd_ctrl;
-        let setup = Setup { me: here.me, plan, capture, dial, password: None, notify, swap_cmd_ctrl };
+        let setup = Setup {
+            me: here.me,
+            plan,
+            capture,
+            dial,
+            password: None,
+            notify,
+            swap_cmd_ctrl,
+            pointer_here: here.pointer_here.clone(),
+        };
         self.running = Some(driver::start(setup, here.rt)?);
         self.alone_since = None;
         Ok(())
@@ -338,8 +348,7 @@ impl Extend {
             self.running = None;
             self.remember_ended(id);
         }
-        if let Some(r) = &self.running {
-            r.pointer_here(here.pointer_here);
+        if self.running.is_some() {
             self.see(here);
             if alone(&mut self.alone_since, here.group_sessions, std::time::Instant::now()) {
                 self.quit();
@@ -569,7 +578,7 @@ mod tests {
             loaded,
             group_sessions: 1,
             swap_cmd_ctrl: false,
-            pointer_here: false,
+            pointer_here: Arc::new(|| false),
         };
         extend.poll(&[], &here(false));
         extend.poll(std::slice::from_ref(&start), &here(false));
