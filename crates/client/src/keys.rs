@@ -50,6 +50,17 @@ pub fn from_windows_scan(scan: u32, extended: bool) -> Option<Key> {
     }
 }
 
+/// A Linux key code (evdev; an X keycode is this + 8) → protocol key.
+#[cfg(target_os = "linux")]
+pub fn from_evdev(code: u32) -> Option<Key> {
+    use egui_winit::winit::keyboard::PhysicalKey;
+    use egui_winit::winit::platform::scancode::PhysicalKeyExtScancode as _;
+    match PhysicalKey::from_scancode(code) {
+        PhysicalKey::Code(code) => map(code),
+        PhysicalKey::Unidentified(_) => None,
+    }
+}
+
 /// A Mac's virtual key code → protocol key.
 #[cfg(target_os = "macos")]
 pub fn from_mac_keycode(code: u16) -> Option<Key> {
@@ -180,5 +191,15 @@ mod tests {
         assert_eq!(swap_cmd_ctrl(Key::ControlLeft), Key::AltLeft);
         assert_eq!(swap_cmd_ctrl(Key::AltRight), Key::AltRight, "right Option stays AltGr");
         assert_eq!(swap_cmd_ctrl(Key::KeyC), Key::KeyC);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evdev_key_codes() {
+        assert_eq!(from_evdev(30), Some(Key::KeyA));
+        assert_eq!(from_evdev(1), Some(Key::Escape));
+        assert_eq!(from_evdev(125), Some(Key::MetaLeft));
+        assert_eq!(from_evdev(97), Some(Key::ControlRight));
+        assert_eq!(from_evdev(105), Some(Key::ArrowLeft));
     }
 }

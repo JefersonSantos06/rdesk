@@ -186,6 +186,179 @@ pub fn hooks_gone(park: Option<(i32, i32)>, at: (i32, i32), moved: bool) -> bool
     park.is_some_and(|p| p != at) && !moved
 }
 
+/// An X button number (core and XInput2): 1 left, 2 middle, 3 right, 8 back, 9 forward; a
+/// press of 4/5/6/7 is one notch of scroll up/down/left/right (their releases mean nothing).
+pub fn x_button(detail: u8, down: bool) -> Option<Local> {
+    let button = |button| Some(Local::Button { button, down });
+    let notch = |dx, dy| down.then_some(Local::Scroll { dx, dy });
+    match detail {
+        1 => button(MouseButton::Left),
+        2 => button(MouseButton::Middle),
+        3 => button(MouseButton::Right),
+        8 => button(MouseButton::Back),
+        9 => button(MouseButton::Forward),
+        4 => notch(0.0, 1.0),
+        5 => notch(0.0, -1.0),
+        6 => notch(-1.0, 0.0),
+        7 => notch(1.0, 0.0),
+        _ => None,
+    }
+}
+
+/// A Linux button code (libei gives these): `BTN_LEFT` … `BTN_EXTRA`.
+pub fn evdev_button(code: u32, down: bool) -> Option<Local> {
+    let button = match code {
+        0x110 => MouseButton::Left,
+        0x111 => MouseButton::Right,
+        0x112 => MouseButton::Middle,
+        0x113 => MouseButton::Back,
+        0x114 => MouseButton::Forward,
+        _ => return None,
+    };
+    Some(Local::Button { button, down })
+}
+
+/// Caps Lock and Num Lock from X's modifier mask (`LockMask`, `Mod2Mask`); libei's locked
+/// modifiers use the same bits.
+pub fn x_locks(mask: u32) -> (bool, bool) {
+    (mask & 0x2 != 0, mask & 0x10 != 0)
+}
+
+/// Valuators 0 and 1 (x and y) of an XInput2 raw event: `mask` says which valuators are set,
+/// `values` are theirs in order, as X's fixed point (integral, fraction of 2^32).
+pub fn raw_xy(mask: &[u32], values: &[(i32, u32)]) -> (f64, f64) {
+    let mut values = values.iter();
+    let mut xy = (0.0, 0.0);
+    for n in 0..2 {
+        let set = mask.first().is_some_and(|m| m & (1 << n) != 0);
+        if !set {
+            continue;
+        }
+        let Some((integral, frac)) = values.next() else { break };
+        let v = f64::from(*integral) + f64::from(*frac) / 4_294_967_296.0;
+        if n == 0 {
+            xy.0 = v;
+        } else {
+            xy.1 = v;
+        }
+    }
+    xy
+}
+
+/// Moves in fractions of a pixel, given in whole pixels: what is left waits for the next.
+#[derive(Debug, Default)]
+pub struct Carry {
+    x: f64,
+    y: f64,
+}
+
+impl Carry {
+    /// Whole pixels of the move so far, truncated toward zero; the rest is kept.
+    pub fn take(&mut self, dx: f64, dy: f64) -> (i32, i32) {
+        self.x += dx;
+        self.y += dy;
+        let (x, y) = (self.x.trunc(), self.y.trunc());
+        self.x -= x;
+        self.y -= y;
+        (x as i32, y as i32)
+    }
+}
+
+/// A smooth scroll's pixels in one notch.
+pub const SCROLL_PX: f32 = 15.0;
+
+/// libei's wheel: 120 a notch, positive down and right (here positive is up).
+pub fn ei_scroll_discrete(dx: i32, dy: i32) -> Local {
+    Local::Scroll { dx: dx as f32 / 120.0, dy: -(dy as f32) / 120.0 }
+}
+
+/// libei's smooth scroll, in pixels ([`SCROLL_PX`] a notch).
+pub fn ei_scroll(dx: f32, dy: f32) -> Local {
+    Local::Scroll { dx: dx / SCROLL_PX, dy: -dy / SCROLL_PX }
+}
+
+/// A pointer barrier of the input-capture portal: the side of this computer it stands on and
+/// its line (x1, y1, x2, y2), ends included.
+pub type Barrier = (Side, (i32, i32, i32, i32));
+
+/// Barriers on every outer stretch of the zones' sides (the portal's rule: the right and bottom
+/// lines lie just past the zone). A side touching another zone keeps only the stretches that
+/// touch none. By zone, then left, right, top, bottom; barrier id is the index + 1.
+pub fn barriers(zones: &[ScreenRect]) -> Vec<Barrier> {
+    let end = |at: i32, len: u32| (i64::from(at) + i64::from(len) - 1) as i32;
+    let mut out = Vec::new();
+    for (i, z) in zones.iter().enumerate() {
+        let others = || zones.iter().enumerate().filter(move |(j, _)| *j != i).map(|(_, o)| o);
+        let (x0, x1, y0, y1) = (z.x, end(z.x, z.w), z.y, end(z.y, z.h));
+        let (right, bottom) = (x1 + 1, y1 + 1);
+        let vertical = |line: i32, touches: &dyn Fn(&ScreenRect) -> bool| {
+            let cut: Vec<_> = others().filter(|o| touches(o)).map(|o| (o.y, end(o.y, o.h))).collect();
+            open(y0, y1, &cut).into_iter().map(move |(a, b)| (line, a, line, b)).collect::<Vec<_>>()
+        };
+        let horizontal = |line: i32, touches: &dyn Fn(&ScreenRect) -> bool| {
+            let cut: Vec<_> = others().filter(|o| touches(o)).map(|o| (o.x, end(o.x, o.w))).collect();
+            open(x0, x1, &cut).into_iter().map(move |(a, b)| (a, line, b, line)).collect::<Vec<_>>()
+        };
+        let sides = [
+            (Side::Left, vertical(x0, &|o| end(o.x, o.w) + 1 == x0)),
+            (Side::Right, vertical(right, &|o| o.x == right)),
+            (Side::Top, horizontal(y0, &|o| end(o.y, o.h) + 1 == y0)),
+            (Side::Bottom, horizontal(bottom, &|o| o.y == bottom)),
+        ];
+        for (side, lines) in sides {
+            out.extend(lines.into_iter().map(|l| (side, l)));
+        }
+    }
+    out
+}
+
+/// What is left of `a..=b` once every `cut` interval is taken out, ascending.
+fn open(a: i32, b: i32, cut: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut left = vec![(a, b)];
+    for &(c0, c1) in cut {
+        left = left
+            .into_iter()
+            .flat_map(|(s, e)| {
+                if c1 < s || c0 > e {
+                    return vec![(s, e)];
+                }
+                let mut parts = Vec::new();
+                if c0 > s {
+                    parts.push((s, c0 - 1));
+                }
+                if c1 < e {
+                    parts.push((c1 + 1, e));
+                }
+                parts
+            })
+            .collect();
+    }
+    left
+}
+
+/// The push an activation of barrier `id` was: its side, and where the pointer was, rounded
+/// onto this computer's side of the line and kept on the barrier's stretch.
+pub fn edge_at(barriers: &[Barrier], id: u32, at: (f32, f32)) -> Option<(Side, i32, i32)> {
+    let (side, (x1, y1, x2, y2)) = *barriers.get((id as usize).checked_sub(1)?)?;
+    let (x, y) = (at.0.round() as i32, at.1.round() as i32);
+    Some(match side {
+        Side::Left => (side, x1, y.clamp(y1, y2)),
+        Side::Right => (side, x1 - 1, y.clamp(y1, y2)),
+        Side::Top => (side, x.clamp(x1, x2), y1),
+        Side::Bottom => (side, x.clamp(x1, x2), y1 - 1),
+    })
+}
+
+/// Whether this is a Wayland session, as the host decides it: `RDESK_WAYLAND` ("0" or "1")
+/// wins, then `XDG_SESSION_TYPE` "wayland" or a `WAYLAND_DISPLAY`.
+pub fn wayland_session(forced: Option<&str>, session_type: Option<&str>, display: Option<&str>) -> bool {
+    match forced {
+        Some("0") => false,
+        Some("1") => true,
+        _ => session_type == Some("wayland") || display.is_some_and(|d| !d.is_empty()),
+    }
+}
+
 fn holds(r: &ScreenRect, p: (i32, i32)) -> bool {
     p.0 >= r.x
         && p.1 >= r.y
@@ -344,5 +517,90 @@ mod tests {
         // Its screen is gone: the middle of one that is there.
         let left = [ScreenRect { x: -1920, y: 0, w: 1920, h: 1080 }];
         assert_eq!(repark(&left, (960, 540), (960, 540)), Some((-960, 540)));
+    }
+
+    #[test]
+    fn x_buttons_and_wheel_notches() {
+        assert_eq!(x_button(1, true), Some(Local::Button { button: MouseButton::Left, down: true }));
+        assert_eq!(x_button(3, false), Some(Local::Button { button: MouseButton::Right, down: false }));
+        assert_eq!(x_button(9, true), Some(Local::Button { button: MouseButton::Forward, down: true }));
+        assert_eq!(x_button(4, true), Some(Local::Scroll { dx: 0.0, dy: 1.0 }));
+        assert_eq!(x_button(5, true), Some(Local::Scroll { dx: 0.0, dy: -1.0 }));
+        assert_eq!(x_button(6, true), Some(Local::Scroll { dx: -1.0, dy: 0.0 }));
+        assert_eq!(x_button(4, false), None);
+        assert_eq!(x_button(12, true), None);
+    }
+
+    #[test]
+    fn evdev_buttons() {
+        assert_eq!(evdev_button(0x110, true), Some(Local::Button { button: MouseButton::Left, down: true }));
+        assert_eq!(evdev_button(0x112, false), Some(Local::Button { button: MouseButton::Middle, down: false }));
+        assert_eq!(evdev_button(0x113, true), Some(Local::Button { button: MouseButton::Back, down: true }));
+        assert_eq!(evdev_button(0x120, true), None);
+    }
+
+    #[test]
+    fn lock_bits() {
+        assert_eq!(x_locks(0x2), (true, false));
+        assert_eq!(x_locks(0x10 | 0x1), (false, true));
+    }
+
+    #[test]
+    fn raw_valuators_x_and_y() {
+        assert_eq!(raw_xy(&[0b11], &[(3, 0x8000_0000), (-2, 0)]), (3.5, -2.0));
+        assert_eq!(raw_xy(&[0b10], &[(4, 0)]), (0.0, 4.0));
+        assert_eq!(raw_xy(&[0b101], &[(1, 0), (9, 0)]), (1.0, 0.0));
+    }
+
+    #[test]
+    fn fractions_of_a_pixel_add_up() {
+        let mut c = Carry::default();
+        assert_eq!(c.take(0.4, 0.0), (0, 0));
+        assert_eq!(c.take(0.4, 0.0), (0, 0));
+        assert_eq!(c.take(0.4, -1.5), (1, -1));
+        assert_eq!(c.take(0.0, -0.5), (0, -1));
+    }
+
+    #[test]
+    fn libei_scrolls() {
+        assert_eq!(ei_scroll_discrete(0, 120), Local::Scroll { dx: 0.0, dy: -1.0 });
+        assert_eq!(ei_scroll_discrete(-240, 0), Local::Scroll { dx: -2.0, dy: 0.0 });
+        assert_eq!(ei_scroll(0.0, -30.0), Local::Scroll { dx: 0.0, dy: 2.0 });
+    }
+
+    #[test]
+    fn barriers_cover_only_the_open_sides() {
+        assert_eq!(
+            barriers(&ONE),
+            vec![
+                (Side::Left, (0, 0, 0, 1079)),
+                (Side::Right, (1920, 0, 1920, 1079)),
+                (Side::Top, (0, 0, 1919, 0)),
+                (Side::Bottom, (0, 1080, 1919, 1080)),
+            ]
+        );
+        // A bigger screen with a smaller one at its right: only the open stretch of the shared side.
+        let two = [ScreenRect { x: 0, y: 0, w: 2560, h: 1440 }, ScreenRect { x: 2560, y: 0, w: 1920, h: 1080 }];
+        let b = barriers(&two);
+        assert!(b.contains(&(Side::Right, (2560, 1080, 2560, 1439))));
+        assert!(!b.iter().any(|(s, (x, y0, ..))| *s == Side::Left && *x == 2560 && *y0 == 0));
+        assert!(b.contains(&(Side::Right, (4480, 0, 4480, 1079))));
+    }
+
+    #[test]
+    fn an_activation_is_a_push_at_that_side() {
+        let b = barriers(&ONE);
+        assert_eq!(edge_at(&b, 2, (1920.4, 500.6)), Some((Side::Right, 1919, 501)));
+        assert_eq!(edge_at(&b, 1, (-0.2, 10.0)), Some((Side::Left, 0, 10)));
+        assert_eq!(edge_at(&b, 9, (5.0, 5.0)), None);
+    }
+
+    #[test]
+    fn which_session_is_wayland() {
+        assert!(wayland_session(None, Some("wayland"), None));
+        assert!(wayland_session(None, Some("x11"), Some("wayland-0")));
+        assert!(!wayland_session(None, Some("x11"), None));
+        assert!(!wayland_session(Some("0"), Some("wayland"), Some("wayland-0")));
+        assert!(wayland_session(Some("1"), Some("x11"), None));
     }
 }
