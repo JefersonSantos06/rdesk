@@ -423,6 +423,10 @@ pub async fn run(
                                     if agent && perms.has(Perm::Input) {
                                         log_agent_input(&reporter, &who, &ev);
                                     }
+                                    // The group's pointer leaves this computer with a ReleaseAll.
+                                    if group && ev == InputEvent::ReleaseAll {
+                                        reporter.group_pointer(false);
+                                    }
                                     // View-only sessions: everything is read and dropped.
                                     if perms.has(Perm::Input) {
                                         injector.event_from(owner, ev);
@@ -755,6 +759,9 @@ pub async fn run(
     };
     tasks.abort_all();
     injector.event_from(owner, InputEvent::ReleaseAll);
+    if group {
+        reporter.group_pointer(false);
+    }
     // The client's own close may come just after its streams end.
     let close = match conn.close_reason() {
         Some(r) => Some(r),
@@ -1149,7 +1156,10 @@ where
                 ExtClient::Nav(action) if input => injector_local.send(InputCmd::Nav(action)),
                 ExtClient::Touch(points) if input => injector_local.send(InputCmd::Touch(points)),
                 ExtClient::Locks { caps, num } if input => injector_local.send(InputCmd::Locks { caps, num }),
-                ExtClient::EnterAt { x, y } if group && input => injector_local.enter_at(owner, x, y),
+                ExtClient::EnterAt { x, y } if group && input => {
+                    reporter.group_pointer(true);
+                    injector_local.enter_at(owner, x, y);
+                }
                 ExtClient::Group(msg) if group => reporter.group_mail(who.clone(), from_user, msg),
                 ExtClient::Lock if can_lock => {
                     if let Err(e) = tokio::task::spawn_blocking(crate::lock::lock).await? {

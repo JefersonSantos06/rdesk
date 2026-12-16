@@ -135,6 +135,8 @@ async fn a_group_crosses_to_a_real_host_and_back() {
     assert_eq!(running.state().at, Where::At(b));
     assert!(until(Duration::from_secs(2), || fake.calls().last() == Some(&FakeCall::Grab(true))).await);
     assert!(running.state().leading);
+    // the_host_says_when_the_group_pointer_is_here
+    assert!(until(Duration::from_secs(5), || host.status().group_pointer_here).await);
 
     // Left on B, past its left edge: back here where it crossed, at the same height.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -142,6 +144,7 @@ async fn a_group_crosses_to_a_real_host_and_back() {
     let back = || fake.calls().ends_with(&[FakeCall::Warp(1919, 540), FakeCall::Grab(false)]);
     assert!(until(Duration::from_secs(5), back).await, "{:?}", fake.calls());
     assert_eq!(running.state().at, Where::Home);
+    assert!(until(Duration::from_secs(5), || !host.status().group_pointer_here).await);
 
     // this_computers_new_screens_reach_the_group: a screen twice as tall here; half-way down
     // it is half-way down B (with the old screen it would be B's bottom row).

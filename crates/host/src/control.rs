@@ -78,6 +78,9 @@ pub struct HostStatus {
     /// Keyboard-and-mouse group sessions, beside `session`.
     #[serde(default)]
     pub group: Vec<SessionInfo>,
+    /// Another computer of a keyboard-and-mouse group drives this computer's pointer now.
+    #[serde(default)]
+    pub group_pointer_here: bool,
     /// Mail for this computer's app from keyboard-and-mouse group sessions, newest last; at
     /// most [`MAX_GROUP_MAIL`].
     #[serde(default)]
@@ -183,6 +186,14 @@ impl Reporter {
 
     pub fn group(&self, list: Vec<SessionInfo>) {
         self.update(|st| st.group = list);
+    }
+
+    /// Another computer of a group drives this computer's pointer (`true`) or no longer does.
+    /// Said only when it changes: no repaint for every input.
+    pub fn group_pointer(&self, here: bool) {
+        if self.snapshot().group_pointer_here != here {
+            self.update(|st| st.group_pointer_here = here);
+        }
     }
 
     /// A terminal opened (+1) or closed (-1) in the current session (`admin`: with
