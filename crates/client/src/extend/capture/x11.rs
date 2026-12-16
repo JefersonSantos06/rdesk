@@ -22,6 +22,7 @@ use x11rb::protocol::xproto::{
     WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 use super::decode::{Carry, edge, park_point, raw_xy, x_button, x_locks};
 use super::{Capture, Local, ScreenRect, Sink};
@@ -268,7 +269,9 @@ fn grab(s: &Shared) {
     if !keyboard {
         let _ = s.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
         let _ = s.conn.ungrab_pointer(x11rb::CURRENT_TIME);
-        let _ = s.conn.flush();
+        // Done once the server has it, not when it is sent: the program that holds the
+        // keyboard may try for the pointer at once.
+        let _ = s.conn.sync();
         (st.sink)(Local::Lost);
         return;
     }
@@ -296,7 +299,8 @@ fn release(s: &Shared) {
         st.hidden = false;
     }
     st.park = None;
-    let _ = s.conn.flush();
+    // Given back once the server has it, not when it is sent.
+    let _ = s.conn.sync();
 }
 
 /// The capture thread: X's events until the capture's own window is woken.
@@ -396,7 +400,6 @@ fn home(st: &State, source: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use x11rb::protocol::xtest::ConnectionExt as _;
-    use x11rb::wrapper::ConnectionExt as _;
 
     use super::*;
     use crate::extend::coordinator::Verdict;
