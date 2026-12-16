@@ -147,8 +147,9 @@ pub fn set_screen_source(make: fn() -> Box<dyn Backend>) {
 }
 
 /// This computer has no screen to share: built without one (`headless`), or a Linux host
-/// started with no display to capture (rdesk-host as a system service on a server). Its
-/// sessions get the terminal, files and tunnels ([`rdesk_common::auth::HostAuthConfig::screenless`]).
+/// started with no display to capture (rdesk-host as a system service on a server) and no
+/// screen brought by the program around it ([`set_screen_source`]). Its sessions get the
+/// terminal, files and tunnels ([`rdesk_common::auth::HostAuthConfig::screenless`]).
 pub fn screenless() -> bool {
     #[cfg(headless)]
     {
@@ -159,7 +160,7 @@ pub fn screenless() -> bool {
         static NO_DISPLAY: OnceLock<bool> = OnceLock::new();
         *NO_DISPLAY.get_or_init(|| {
             let no_x = std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty());
-            let none = no_x && !crate::wayland::active();
+            let none = SOURCE.get().is_none() && no_x && !crate::wayland::active();
             if none {
                 tracing::info!("no display (DISPLAY, WAYLAND_DISPLAY): no screen to share, terminal and files only");
             }
