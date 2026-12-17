@@ -113,6 +113,9 @@ pub fn run(opts: AppOpts) -> Result<()> {
         native,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
+            if let Some(rs) = &cc.wgpu_render_state {
+                crate::gpu::log_device_loss(&rs.device, "app");
+            }
             ui::install(&ctx);
             let _ = ctx_slot.set(ctx.clone());
             let tray = match tray::Tray::create(tx.clone(), ctx.clone(), cfg!(feature = "host")) {

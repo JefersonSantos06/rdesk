@@ -711,6 +711,9 @@ impl ApplicationHandler<Ev> for App {
             egui_wgpu::RendererOptions::default(),
         ));
         pollster::block_on(painter.set_window(ViewportId::ROOT, Some(window.clone()))).expect("init GPU surface");
+        if let Some(rs) = painter.render_state() {
+            crate::gpu::log_device_loss(&rs.device, "keyboard-and-mouse");
+        }
         let state = egui_winit::State::new(
             self.egui.clone(),
             ViewportId::ROOT,

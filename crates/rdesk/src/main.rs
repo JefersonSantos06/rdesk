@@ -831,6 +831,18 @@ fn service_cmd(cmd: ServiceCmd) -> Result<()> {
 const DEFAULT_LOG: &str = "warn,rdesk=info,rdesk_host=info,rdesk_client=info,rdesk_core=info,rdesk_common=info,\
     iroh::_events=debug,iroh::socket::transports::relay=off";
 
+/// A panic goes to the log as well: the app and the service have no console, so what
+/// ended them used to leave with stderr and the log only showed the session closing.
+fn log_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        tracing::error!("thread '{}' {info}\n{backtrace}", thread.name().unwrap_or("unnamed"));
+        previous(info);
+    }));
+}
+
 fn init_logging(verbose: u8) {
     use tracing_subscriber::EnvFilter;
     let default = match verbose {
@@ -918,6 +930,7 @@ fn main() -> Result<()> {
     } else {
         init_logging(cli.verbose)
     }
+    log_panics();
     // The language of what people read: the app (and its helpers in the user's session)
     // follows Settings, the service the system's; the command line stays in English.
     // The file and terminal helper runs as the signed-in person, for the service.
@@ -2301,4 +2314,38 @@ async fn cli_ls(target: String, path: String, a: AuthArgs) -> Result<()> {
     }
     s.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_panic_reaches_the_log() {
+        let out = Shared(Arc::new(Mutex::new(Vec::new())));
+        let writer = out.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        super::log_panics();
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = std::panic::catch_unwind(|| panic!("the GPU is gone"));
+        });
+        let log = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("ERROR"), "{log}");
+        assert!(log.contains("the GPU is gone"), "{log}");
+        assert!(log.contains("main.rs"), "the place it panicked: {log}");
+    }
 }

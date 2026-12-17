@@ -4,6 +4,7 @@ pub mod agents;
 pub mod app;
 pub mod audio;
 pub mod extend;
+pub mod gpu;
 pub mod headless;
 pub mod input_only;
 pub mod keys;
