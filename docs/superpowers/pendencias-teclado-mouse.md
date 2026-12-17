@@ -117,3 +117,56 @@ sem testar ou para depois. Os registros de cada plano foram apagados ao terminar
 
 A captura do Mac nunca rodou num Mac de verdade: só foi conferida pelo compilador, e a CI
 confere a ligação fraca do ScreenCaptureKit.
+
+### Para conferir antes do merge
+
+- Linux no Docker: clippy, a bateria completa (uma rodada anterior morreu com "Bus error", sem
+  saber em qual teste), o teste de captura contra um PulseAudio de mentira, e `readelf -d` sem
+  nenhuma biblioteca pulse no binário.
+- Mac na CI: compilar, ligar e a checagem do otool de que o ScreenCaptureKit ficou fraco.
+
+### Atualização
+
+- `rdesk update` instala com `dpkg -i`, que não instala dependências novas. Esta versão não
+  ganhou nenhuma (o PulseAudio é carregado na hora), mas uma versão futura que ganhar uma
+  deixa o computador sem abrir o rdesk. Trocar por `apt-get install ./arquivo.deb`.
+
+### Pendências pequenas
+
+Comportamento:
+- Duas escolhas de quem ouve feitas no mesmo instante podem nunca chegar a um acordo (mesmo
+  `seq`); desempatar por `(seq, at)`. Tirar o ouvinte numa troca de arranjo mantém o `seq`.
+- Uma escolha de quem ouve que cita um computador que só um arranjo mais novo tem se perde se
+  chegar antes desse arranjo.
+- "Ouvindo" diz que sim mesmo quando os alto-falantes não abriram.
+- Abrir os alto-falantes trava por um instante uma thread do runtime daquele computador.
+- O botão de "Ouvir aqui" pode mostrar o valor antigo por um quadro depois do clique; no mesmo
+  quadro, um clique em Ouvir aqui ganha de um arrasto.
+- O Mac não diz na própria página Mesa por que não manda som (só a página de quem ouve diz).
+- O convite para entrar num grupo fala só de teclado e mouse, mas aceitar agora também deixa
+  esse grupo ouvir o som deste computador quando a conta tem permissão de som aqui.
+- Cada reconexão anota "está ouvindo"/"parou de ouvir" no registro e reabre a barra de aviso
+  do Windows; uma captura que termina logo de cara reabre em laço, anotando a cada volta.
+- Uma sessão abortada não anota "parou de ouvir" (o estado fica certo).
+- Windows: um app mais antigo que o serviço não lê o estado enquanto houver uma mensagem
+  "quem ouve" entre as 16 últimas (curto: o app reinicia em até 60 s depois de atualizar).
+- Linux: perder a conexão com o PulseAudio encerra a captura em silêncio, sem motivo; se o
+  servidor parar de mandar dados, a thread fica presa na leitura; o monitor padrão é escolhido
+  só ao abrir; manda pacotes de silêncio o tempo todo (o Windows fica quieto); não reconhece
+  `PULSE_RUNTIME_PATH` nem o `default-server` do `client.conf`, e `PULSE_SERVER=` vazio conta
+  como definido; o codificador é criado depois de avisar que a captura começou.
+- Mac: nenhuma saída de tela registrada, então o sistema anota "stream output NOT found" a cada
+  quadro.
+- Os erros ao começar a captura chegam a quem ouve só em inglês (igual Windows e Linux).
+- Salvar quem ouve pela página ignora erros sem avisar.
+
+Código e testes:
+- Faltam testes: a decodificação de áudio do Mac; a posição no protocolo de `GroupSound` e
+  `Listen`; o filtro de ouvinte velho em `Panel::open`, Tirar limpando, os cliques do botão,
+  `start` aplicando o que ouviu antes de entrar; `mail(Listen None)`, entrar sem ouvinte e
+  escolher depois do fim; o caminho que salva no `poll` (só a regra está testada).
+- `state()` segura a trava do coordenador enquanto pega outras e monta textos; o som pega uma
+  trava a cada pacote; `Announce` aninha duas travas.
+- `Shared` guarda um `OnceLock<Weak<Server>>`; o laço de `try_send` repete o do Windows; o
+  `poll` clona a mensagem para montar uma `Decision`; o teste de `group_label` depende de
+  nenhum outro teste trocar o idioma; `group_sound.rs` deixa uma fonte de som global.
