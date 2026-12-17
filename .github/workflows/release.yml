@@ -203,6 +203,7 @@ jobs:
       run:
         shell: bash
     env:
+      # Also in the rust-toolchain step below (its inputs do not see this env).
       TOOLCHAIN: nightly-2026-12-15
       TARGET: x86_64-win7-windows-msvc
     steps:
@@ -217,7 +218,7 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: ${{ env.TOOLCHAIN }}
+          toolchain: nightly-2026-12-15
           components: rust-src
       - uses: Swatinem/rust-cache@v2
         with:
