@@ -78,6 +78,18 @@ impl Saved {
         Ok(saved)
     }
 
+    /// The arrangement `self` shows, with the listener as saved: the listener changes only
+    /// by a choice here ("Ouvir aqui") or the own group's, never by what the panel happens to
+    /// show (a listener that is off now, or one from someone else's group that ended).
+    pub(super) fn keeping_listener(self) -> Saved {
+        Self::with_places(config::load_toml(EXTEND_CONFIG), self.places)
+    }
+
+    /// `loaded`'s listener with `places` (an unreadable file: no listener).
+    fn with_places(loaded: Result<Saved>, places: Vec<SavedPlace>) -> Saved {
+        Saved { places, listener: loaded.ok().and_then(|s| s.listener) }
+    }
+
     /// Where `host` was placed.
     pub(super) fn place(&self, host: &HostId) -> Option<(i32, i32)> {
         self.get(host).map(|p| (p.x, p.y))
@@ -737,6 +749,18 @@ mod tests {
         let st = extend.state().unwrap();
         assert_eq!((st.listener, st.listener_seq), (Some(B), 42));
         extend.quit();
+    }
+
+    #[test]
+    fn the_places_are_saved_keeping_the_saved_listener() {
+        let place = SavedPlace { host: format_host_id(&B), x: 1, y: 2, w: 3, h: 4 };
+        let file = Saved { places: vec![], listener: Some(format_host_id(&B)) };
+        // The panel shows no listener (B is off now, or a group that ended had none): the
+        // saved one stays.
+        let kept = Saved::with_places(Ok(file), vec![place.clone()]);
+        assert_eq!(kept, Saved { places: vec![place.clone()], listener: Some(format_host_id(&B)) });
+        let bad: Result<Saved> = toml::from_str::<Saved>("places = 3").map_err(Into::into);
+        assert_eq!(Saved::with_places(bad, vec![place.clone()]), Saved { places: vec![place], listener: None });
     }
 
     #[test]

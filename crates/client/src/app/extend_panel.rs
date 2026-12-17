@@ -67,8 +67,10 @@ pub(super) struct Panel {
     frozen: Option<(f32, egui::Pos2)>,
     /// Why this computer's keyboard and mouse cannot be shared yet (it would only receive).
     pub(super) missing: Option<String>,
-    /// The computer marked "Ouvir aqui".
+    /// The computer marked "Ouvir aqui": the running group's, or the saved one.
     pub(super) listener: Option<HostId>,
+    /// Whether `listener` is the running group's.
+    following: bool,
 }
 
 impl Panel {
@@ -97,8 +99,31 @@ impl Panel {
                 });
             }
         }
-        let listener = saved.listener().filter(|l| boxes.iter().any(|b| b.host == *l));
-        Panel { boxes, frozen: None, missing, listener }
+        let mut panel = Panel { boxes, frozen: None, missing, listener: None, following: false };
+        panel.listener = panel.among_boxes(saved);
+        panel
+    }
+
+    /// The listener shown, each frame: the running group's (`running`: `Some`, with its
+    /// listener), or, with none running, the saved one, read again only when a group just
+    /// ended here (what it had stays its own: someone else's group, or a choice it refused).
+    pub(super) fn follow(&mut self, running: Option<Option<HostId>>, saved: impl FnOnce() -> Saved) {
+        match running {
+            Some(listener) => {
+                self.listener = listener;
+                self.following = true;
+            }
+            None if self.following => {
+                self.following = false;
+                self.listener = self.among_boxes(&saved());
+            }
+            None => {}
+        }
+    }
+
+    /// `saved`'s listener, if it is one of the boxes (a computer on now).
+    fn among_boxes(&self, saved: &Saved) -> Option<HostId> {
+        saved.listener().filter(|l| self.boxes.iter().any(|b| b.host == *l))
     }
 
     /// The arrangement as it stands.
@@ -448,5 +473,51 @@ mod tests {
         assert_eq!(snap(&[MAIN], (100, 1100, 800, 600)), (100, 1080));
         // Its right edge onto the main box's left edge, its bottom onto its bottom.
         assert_eq!(snap(&[MAIN], (-1300, 390, 1280, 720)), (-1280, 360));
+    }
+
+    /// Three host IDs that read back (real keys): this computer, Casa and Sala.
+    fn ids() -> [HostId; 3] {
+        let ok = |h: &HostId| rdesk_common::config::parse_host_id(&format_host_id(h)).is_ok();
+        let found: Vec<HostId> = (0..=255u8).map(|n| [n; 32]).filter(ok).take(3).collect();
+        [found[0], found[1], found[2]]
+    }
+
+    fn saved(listener: Option<HostId>) -> Saved {
+        Saved {
+            listener: listener.as_ref().map(format_host_id),
+            places: ids()
+                .iter()
+                .enumerate()
+                .map(|(i, h)| SavedPlace { host: format_host_id(h), x: i as i32 * 1920, y: 0, w: 0, h: 0 })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_listener_shown_is_the_running_groups_then_the_saved_one() {
+        let [me, casa, sala] = ids();
+        // Sala is off now: not a box.
+        let mut p = Panel::open((me, "Mac".into()), (1920, 1080), &saved(Some(casa)), &[(casa, "Casa".into())], None);
+        assert_eq!(p.listener, Some(casa));
+        // Nothing running: the file is not read every frame.
+        p.follow(None, || panic!("read with no group having ended"));
+        assert_eq!(p.listener, Some(casa));
+        // A group (someone else's) runs with its own listener.
+        p.follow(Some(Some(me)), || panic!("read while a group runs"));
+        assert_eq!(p.listener, Some(me));
+        p.follow(Some(None), || panic!("read while a group runs"));
+        assert_eq!(p.listener, None);
+        // It ends: back to what is saved, not what it had.
+        let mut reads = 0;
+        p.follow(None, || {
+            reads += 1;
+            saved(Some(casa))
+        });
+        assert_eq!((p.listener, reads), (Some(casa), 1));
+        p.follow(None, || panic!("read again"));
+        // A saved listener that is off now is not shown (nor chosen).
+        p.follow(Some(Some(casa)), Saved::default);
+        p.follow(None, || saved(Some(sala)));
+        assert_eq!(p.listener, None);
     }
 }
