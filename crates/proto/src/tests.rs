@@ -287,7 +287,13 @@ fn group_mail_round_trips() {
             GroupPlace { host: [2; 32], name: "Casa".into(), x: -1920, y: 120, w: 1920, h: 1080 },
         ],
     };
-    for m in [GroupMsg::Start(plan), GroupMsg::Lead { id: 7, by: [2; 32] }, GroupMsg::Stop { id: 7 }] {
+    for m in [
+        GroupMsg::Start(plan),
+        GroupMsg::Lead { id: 7, by: [2; 32] },
+        GroupMsg::Stop { id: 7 },
+        GroupMsg::Listen { id: 7, at: Some([2; 32]), seq: 9 },
+        GroupMsg::Listen { id: 7, at: None, seq: u64::MAX },
+    ] {
         let m = ExtClient::Group(m);
         assert_eq!(roundtrip(&m), m);
     }
@@ -302,5 +308,6 @@ fn group_mail_comes_after_rev_11() {
         tag(encode(&ExtClient::Group(GroupMsg::Stop { id: 1 })).unwrap()),
         tag(encode(&ExtClient::EnterAt { x: 0, y: 0 }).unwrap()) + 1
     );
-    assert_eq!(EXT_REV, 12);
+    // Group mail came in rev 12; later revisions only add.
+    const { assert!(EXT_REV >= 12) };
 }
