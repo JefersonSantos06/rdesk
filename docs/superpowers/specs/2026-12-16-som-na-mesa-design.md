@@ -109,8 +109,10 @@ Linux ao lado do Windows, com a mesma saída (pacotes Opus num `mpsc::Receiver`)
   runtime Swift e o macOS 12.3). O framework é ligado como *weak* (`-weak_framework
   ScreenCaptureKit`), para o app continuar abrindo no macOS 11 e 12. `supported()` é falso
   abaixo do macOS 13.
-- Linux (feature `screen`): `libpulse-simple-binding`, gravação de `@DEFAULT_MONITOR@` em f32
-  48 kHz estéreo. `supported()` é falso sem servidor de som alcançável.
+- Linux (feature `screen`): a API simples do PulseAudio, carregada da `libpulse-simple.so.0`
+  quando usada (`libloading`, sem ligar na compilação: o `.deb` não ganha dependência nova, e o
+  `rdesk update` instala com `dpkg -i`), gravação de `@DEFAULT_MONITOR@` em f32 48 kHz estéreo.
+  `supported()` é falso sem servidor de som alcançável ou sem a biblioteca.
 - Windows: sem mudança.
 
 **Sessões de grupo podem ouvir** (decisão do desenho, não pedida pelo dono):
@@ -157,8 +159,8 @@ cada linha, e o motivo de não mandar som. Os textos em português e inglês, co
   chega à página.
 - Detalhes de buffer e conversão de formato do ScreenCaptureKit e do PulseAudio (o
   `Resampler` e o `to_stereo` de `audio.rs` já existem).
-- Dependências de sistema do pacote Linux (`libpulse0` no `.deb`, `libpulse-dev` no CI e no
-  build do release em Ubuntu 22.04).
+- Dependências de sistema do pacote Linux: nenhuma nova (a `libpulse-simple.so.0` é carregada
+  quando usada; sem ela, o computador só não manda som).
 
 ## Como provar
 

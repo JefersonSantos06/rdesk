@@ -13,6 +13,8 @@ use tokio::sync::mpsc;
 
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(all(target_os = "linux", desktop))]
+mod pulse;
 
 /// Sound from the program the host runs in: whether it can send it now, and its packets.
 #[derive(Clone, Copy)]
@@ -47,7 +49,9 @@ pub fn why_not() -> Option<String> {
         #[cfg(all(target_os = "linux", desktop))]
         None => {
             let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
-            let found = sound_server(std::env::var_os("PULSE_SERVER").as_deref(), runtime.as_deref());
+            // No server, or no PulseAudio client library to reach it with (loaded, not linked).
+            let found =
+                sound_server(std::env::var_os("PULSE_SERVER").as_deref(), runtime.as_deref()) && pulse::available();
             (!found).then(|| t!("no sound server", "sem servidor de som").into())
         }
         #[cfg(not(any(target_os = "macos", all(target_os = "linux", desktop))))]
@@ -242,32 +246,10 @@ fn sound_server(pulse_server: Option<&std::ffi::OsStr>, runtime_dir: Option<&std
 #[cfg(all(target_os = "linux", desktop))]
 fn capture(tx: mpsc::Sender<Vec<u8>>, ready: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
     use anyhow::Context;
-    use libpulse_binding::def::BufferAttr;
-    use libpulse_binding::sample::{Format, Spec};
-    use libpulse_binding::stream::Direction;
-    use libpulse_simple_binding::Simple;
 
-    let spec = Spec { format: Format::F32le, channels: CHANNELS, rate: RATE };
     let bytes = FRAME * CHANNELS as usize * 4;
-    let attr = BufferAttr {
-        maxlength: u32::MAX,
-        tlength: u32::MAX,
-        prebuf: u32::MAX,
-        minreq: u32::MAX,
-        fragsize: bytes as u32,
-    };
-    let pulse = Simple::new(
-        None,
-        "rdesk",
-        Direction::Record,
-        Some("@DEFAULT_MONITOR@"),
-        "rdesk sound",
-        &spec,
-        None,
-        Some(&attr),
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))
-    .context("listening to the default output")?;
+    let mut stream = pulse::Record::new("rdesk", "@DEFAULT_MONITOR@", "rdesk sound", RATE, CHANNELS, bytes as u32)
+        .context("listening to the default output")?;
     let _ = ready.send(Ok(()));
     tracing::info!("sending sound (PulseAudio)");
 
@@ -278,7 +260,7 @@ fn capture(tx: mpsc::Sender<Vec<u8>>, ready: &std::sync::mpsc::Sender<Result<()>
         if tx.is_closed() {
             return Ok(());
         }
-        if let Err(e) = pulse.read(&mut buf) {
+        if let Err(e) = stream.read(&mut buf) {
             tracing::debug!("audio capture: {e}");
             return Ok(());
         }
@@ -406,6 +388,7 @@ mod tests {
     #[test]
     #[ignore = "needs a PulseAudio server (Docker: pulseaudio -D with a null sink)"]
     fn linux_sends_what_the_speakers_play() {
+        assert_eq!(why_not(), None);
         let mut rx = start().unwrap();
         assert!(rx.blocking_recv().is_some());
     }

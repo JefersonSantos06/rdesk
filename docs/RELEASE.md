@@ -19,7 +19,9 @@ Cada versão é um GitHub Release com os binários e um `release.json` assinado.
 | `release.json.sig` | Assinatura Ed25519 do `release.json` (hex) |
 
 O app para Linux (x86_64 e ARM64) é compilado no Ubuntu 22.04, o Linux mais antigo que ele atende (glibc 2.35, PipeWire 0.3), e roda no Ubuntu 22.04 ou mais novo, no Debian 12 ou mais novo e no Raspberry Pi OS (bookworm e trixie); o release falha se o programa passar a pedir uma glibc mais nova que a 2.35. O crate `libspa` pede cabeçalhos do PipeWire 0.3.65 ou mais novos, e o 22.04 tem os do 0.3.48: `.github/scripts/pipewire-headers.sh` baixa só os cabeçalhos do Debian 12 (com SHA-256 fixo), e o programa continua ligado à `libpipewire` do próprio 22.04, então uma função mais nova que a 0.3.48 quebra a compilação, não a abertura do app. O servidor também é compilado no Ubuntu 22.04 e roda em VPS com Debian 12. O app para Mac (Apple Silicon, macOS 11+) não tem assinatura da Apple: na primeira vez, botão direito → *Abrir* até o macOS 14, e *Ajustes → Privacidade e Segurança → Abrir mesmo assim* do 15 em diante (ou `xattr -dr com.apple.quarantine rdesk.app`); como host, o macOS pede Gravação de Tela e Acessibilidade. O instalador do Windows (Inno Setup) entra na fase 9.
-O Linux manda o som do computador pelo PulseAudio ou pelo serviço PulseAudio do PipeWire (o monitor da saída padrão); compilar pede `libpulse-dev`, e o `.deb` pega a `libpulse0` pelo `$auto`.
+
+O Linux manda o som do computador pelo PulseAudio ou pelo serviço PulseAudio do PipeWire (o monitor da saída padrão). O programa carrega a `libpulse-simple.so.0` quando vai mandar som, sem ligá-la na compilação: compilar não pede `libpulse-dev` e os `.deb` não ganham dependência nova (o `rdesk update` instala com `dpkg -i`, que não instala dependências); sem a biblioteca, o computador só não manda som (“sem servidor de som”).
+
 Como host, o Mac manda o som do computador do macOS 13 em diante (ScreenCaptureKit), com a mesma permissão de Gravação de Tela; o app liga o ScreenCaptureKit de forma fraca (*weak link*, conferido pelo CI com `otool`) e continua abrindo no macOS 11 e 12.
 
 ## Configuração (uma vez)

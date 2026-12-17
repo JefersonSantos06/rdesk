@@ -70,9 +70,10 @@ x11rb = { version = "0.13", optional = true, features = ["shm", "damage", "randr
 # System V shared memory for MIT-SHM.
 libc = { version = "0.2", optional = true }
 # Sound: what the speakers play, from the monitor of the default output (PulseAudio, or
-# PipeWire's PulseAudio service).
-libpulse-binding = { version = "2.30", optional = true }
-libpulse-simple-binding = { version = "2.29", optional = true }
+# PipeWire's PulseAudio service). libpulse-simple is loaded when used, not linked, so the
+# package needs no new dependency (`rdesk update` installs with `dpkg -i`); the version other
+# crates already use.
+libloading = { version = "0.8", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # The speakers' sound (WASAPI loopback).
@@ -99,7 +100,7 @@ default = ["screen"]
 # A Linux computer's screen, keyboard, mouse and sound (X11 and Wayland). Without it, a server
 # reached only by terminal, files and tunnels, with no X11, PipeWire or sound libraries to
 # install. Windows and Mac computers always have them; phones bring their own.
-screen = ["rdesk-common/h264", "dep:xcap", "dep:opus", "dep:enigo", "dep:ashpd", "dep:pipewire", "dep:pollster", "dep:x11rb", "dep:libc", "dep:libpulse-binding", "dep:libpulse-simple-binding"]
+screen = ["rdesk-common/h264", "dep:xcap", "dep:opus", "dep:enigo", "dep:ashpd", "dep:pipewire", "dep:pollster", "dep:x11rb", "dep:libc", "dep:libloading"]
 
 [dev-dependencies]
 iroh-base = "1.5"
