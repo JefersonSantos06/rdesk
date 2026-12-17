@@ -1,21 +1,22 @@
 //! The group running: this computer's capture and one group session to each other computer,
 //! wired to the coordinator.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use rdesk_common::{t, tf};
-use rdesk_proto::{ExtClient, GroupMsg, GroupPlace, GroupPlan, InputEvent};
+use rdesk_proto::{ExtClient, Feature, GroupMsg, GroupPlace, GroupPlan, InputEvent};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use super::capture::Capture;
 use super::coordinator::{Coordinator, Local, Out, Verdict, Where};
 use super::geometry::{HostId, ScreenRect, Side};
-use crate::conn::{self, Cmd, ConnectOpts, PasswordAnswer, Status, UiEvent};
+use crate::audio::Player;
+use crate::conn::{self, AudioEvent, Cmd, ConnectOpts, PasswordAnswer, Status, UiEvent};
 use crate::keys;
 
 /// How often this computer's screens are looked at again.
@@ -68,6 +69,50 @@ pub struct State {
     pub at: Where,
     pub leading: bool,
     pub members: Vec<(HostId, String, Member)>,
+    /// The computer that plays the group's sound.
+    pub listener: Option<HostId>,
+    /// The computers whose sound plays here now (empty unless this is the listener).
+    pub hearing: Vec<HostId>,
+    /// The computers (not this one) that cannot send their sound to the listener, and why.
+    pub no_sound: Vec<(HostId, String)>,
+}
+
+/// What the members' sessions say about sound, shared with [`Running::state`].
+#[derive(Default)]
+struct Sound {
+    /// Whether this computer plays the group's sound.
+    listening: bool,
+    hearing: HashSet<HostId>,
+    errors: HashMap<HostId, String>,
+    /// Each member's features, once its session says.
+    features: HashMap<HostId, Vec<Feature>>,
+}
+
+impl Sound {
+    /// Whether the member's host lists the message about who listens.
+    fn knows_listen(&self, h: HostId) -> bool {
+        self.features.get(&h).is_some_and(|f| f.contains(&Feature::GroupSound))
+    }
+}
+
+fn is_listen(msg: &GroupMsg) -> bool {
+    matches!(msg, GroupMsg::Listen { .. })
+}
+
+/// Why a member's sound does not reach the listener, as people read it; `None`: it does, or
+/// it is not known yet, or this computer does not listen.
+pub(crate) fn no_sound(features: Option<&[Feature]>, listening: bool, error: Option<&str>) -> Option<String> {
+    let features = features?;
+    if !features.contains(&Feature::GroupSound) {
+        return Some(t!("older rdesk version", "versão do rdesk antiga").to_string());
+    }
+    if !listening {
+        return None;
+    }
+    if !features.contains(&Feature::Audio) {
+        return Some(t!("does not let you hear its sound", "não deixa ouvir o som").to_string());
+    }
+    error.map(str::to_string)
 }
 
 enum Ev {
@@ -75,6 +120,7 @@ enum Ev {
     Outs(Vec<Out>),
     Mail(GroupMsg),
     Replan(GroupPlan),
+    Listen(Option<HostId>),
     Stop,
     Quit,
 }
@@ -86,6 +132,7 @@ pub struct Running {
     tx: mpsc::UnboundedSender<Ev>,
     coord: Arc<Mutex<Coordinator>>,
     members: Members,
+    sound: Arc<Mutex<Sound>>,
     ended: Arc<AtomicBool>,
 }
 
@@ -98,6 +145,11 @@ impl Running {
     /// The arrangement changed here.
     pub fn replan(&self, plan: GroupPlan) {
         let _ = self.tx.send(Ev::Replan(plan));
+    }
+
+    /// Chosen here: `at` plays the group's sound (`None`: nobody).
+    pub fn listen(&self, at: Option<HostId>) {
+        let _ = self.tx.send(Ev::Listen(at));
     }
 
     /// Parar: the group ends everywhere.
@@ -117,12 +169,30 @@ impl Running {
 
     pub fn state(&self) -> State {
         let c = self.coord.lock().unwrap();
+        let members = self.members.lock().unwrap().clone();
+        let sound = self.sound.lock().unwrap();
+        let hearing = members.iter().map(|(h, _, _)| *h).filter(|h| sound.hearing.contains(h)).collect();
+        let no_sound = members
+            .iter()
+            .filter(|(_, _, m)| *m != Member::Me)
+            .filter_map(|(h, _, _)| {
+                let why = no_sound(
+                    sound.features.get(h).map(Vec::as_slice),
+                    sound.listening,
+                    sound.errors.get(h).map(String::as_str),
+                )?;
+                Some((*h, why))
+            })
+            .collect();
         State {
             id: c.plan().id,
             owner: c.plan().owner,
             at: c.where_(),
             leading: c.leading(),
-            members: self.members.lock().unwrap().clone(),
+            members,
+            listener: c.listener(),
+            hearing,
+            no_sound,
         }
     }
 }
@@ -141,6 +211,7 @@ pub fn start(setup: Setup, rt: &tokio::runtime::Handle) -> Result<Running> {
     let (tx, rx) = mpsc::unbounded_channel();
     let members: Members = Arc::new(Mutex::new(Vec::new()));
     let ended = Arc::new(AtomicBool::new(false));
+    let sound = Arc::new(Mutex::new(Sound::default()));
     let started = setup.capture.and_then(|capture| {
         let (coord, tx, pointer_here) = (coord.clone(), tx.clone(), setup.pointer_here.clone());
         capture
@@ -181,6 +252,8 @@ pub fn start(setup: Setup, rt: &tokio::runtime::Handle) -> Result<Running> {
         notify: setup.notify,
         coord: coord.clone(),
         members: members.clone(),
+        sound: sound.clone(),
+        players: HashMap::new(),
         sessions: HashMap::new(),
         tx: tx.clone(),
         ended: ended.clone(),
@@ -190,7 +263,7 @@ pub fn start(setup: Setup, rt: &tokio::runtime::Handle) -> Result<Running> {
     driver.sync();
     driver.tell_sides();
     rt.spawn(driver.run(rx));
-    Ok(Running { tx, coord, members, ended })
+    Ok(Running { tx, coord, members, sound, ended })
 }
 
 fn name_of(plan: &GroupPlan, h: HostId) -> String {
@@ -212,6 +285,9 @@ struct Driver {
     notify: Box<dyn Fn(String) + Send + Sync>,
     coord: Arc<Mutex<Coordinator>>,
     members: Members,
+    sound: Arc<Mutex<Sound>>,
+    /// The player of each member's sound.
+    players: HashMap<HostId, Arc<Player>>,
     sessions: HashMap<HostId, conn::Handle>,
     tx: mpsc::UnboundedSender<Ev>,
     ended: Arc<AtomicBool>,
@@ -240,6 +316,7 @@ impl Driver {
                 Ev::Outs(outs) => outs,
                 Ev::Mail(msg) => self.coord.lock().unwrap().mail(msg),
                 Ev::Replan(plan) => self.coord.lock().unwrap().replan(plan),
+                Ev::Listen(at) => self.coord.lock().unwrap().listen(at),
                 Ev::Stop => self.coord.lock().unwrap().stop(),
                 Ev::Quit => self.coord.lock().unwrap().quit(),
             };
@@ -253,7 +330,38 @@ impl Driver {
                 self.tell_sides();
             }
             self.sync();
+            self.sync_listening();
         }
+    }
+
+    /// Turns the sound on or off in every session when this computer became the listener, or
+    /// stopped being it.
+    fn sync_listening(&mut self) {
+        let wanted = self.coord.lock().unwrap().listener() == Some(self.me);
+        {
+            let mut sound = self.sound.lock().unwrap();
+            if sound.listening == wanted {
+                return;
+            }
+            sound.listening = wanted;
+            if !wanted {
+                sound.errors.clear();
+            }
+        }
+        for s in self.sessions.values() {
+            let _ = s.cmd.send(Cmd::Audio(wanted));
+        }
+    }
+
+    /// A member's player ends: its sound stops here.
+    fn drop_player(&mut self, h: HostId) {
+        if let Some(p) = self.players.remove(&h) {
+            p.sink()(AudioEvent::Stop);
+        }
+        let mut sound = self.sound.lock().unwrap();
+        sound.hearing.remove(&h);
+        sound.errors.remove(&h);
+        sound.features.remove(&h);
     }
 
     /// Tells the capture which sides have a computer beyond, when that changed.
@@ -296,6 +404,15 @@ impl Driver {
                     vec![]
                 }
             }
+            UiEvent::Extensions(features) => {
+                let tells = features.contains(&Feature::GroupSound);
+                self.sound.lock().unwrap().features.insert(h, features);
+                // Who listens, to a computer that only now says it knows.
+                match c.listener() {
+                    Some(at) if tells => vec![Out::AnnounceTo(h, GroupMsg::Listen { id: c.plan().id, at: Some(at) })],
+                    _ => vec![],
+                }
+            }
             UiEvent::GroupScreens { rects, .. } => {
                 c.screens(h, rects);
                 vec![]
@@ -304,6 +421,9 @@ impl Driver {
             UiEvent::Fatal(why) => {
                 self.set(h, Member::Out(why.clone()));
                 self.sessions.remove(&h);
+                drop(c);
+                self.drop_player(h);
+                let mut c = self.coord.lock().unwrap();
                 c.refused(h, why)
             }
             _ => vec![],
@@ -335,6 +455,7 @@ impl Driver {
             if let Some(s) = self.sessions.remove(&h) {
                 let _ = s.cmd.send(Cmd::Quit);
             }
+            self.drop_player(h);
             self.members.lock().unwrap().retain(|(m, _, _)| *m != h);
         }
         for place in &plan.members {
@@ -357,6 +478,30 @@ impl Driver {
         let mut opts = crate::input_only::connect_opts(opts);
         opts.group = true;
         opts.clipboard = true;
+        // After `input_only::connect_opts`, which clears them: a group session may hear.
+        let player = Arc::new(Player::default());
+        self.players.insert(h, player.clone());
+        let (sound, sink) = (self.sound.clone(), player.sink());
+        opts.audio = Some(Arc::new(move |ev| {
+            {
+                let mut sound = sound.lock().unwrap();
+                match &ev {
+                    AudioEvent::Start { .. } => {
+                        sound.hearing.insert(h);
+                        sound.errors.remove(&h);
+                    }
+                    AudioEvent::Stop => {
+                        sound.hearing.remove(&h);
+                    }
+                    AudioEvent::Error(why) => {
+                        sound.errors.insert(h, why.clone());
+                    }
+                    AudioEvent::Packet(_) => {}
+                }
+            }
+            sink(ev);
+        }));
+        opts.extensions.audio = self.sound.lock().unwrap().listening;
         let (tx, password) = (self.tx.clone(), self.password.clone());
         let handle = conn::spawn(opts, move |ev| {
             if let UiEvent::PasswordNeeded { reply, .. } = &ev {
@@ -409,6 +554,7 @@ impl Driver {
                     }
                 }
                 Out::Announce(msg) => {
+                    let sound = self.sound.lock().unwrap();
                     let up: Vec<HostId> = self
                         .members
                         .lock()
@@ -416,12 +562,18 @@ impl Driver {
                         .iter()
                         .filter(|(_, _, s)| *s == Member::Up)
                         .map(|(h, _, _)| *h)
+                        .filter(|h| !is_listen(&msg) || sound.knows_listen(*h))
                         .collect();
+                    drop(sound);
                     for h in up {
                         self.send(h, Cmd::Ext(ExtClient::Group(msg.clone())));
                     }
                 }
-                Out::AnnounceTo(h, msg) => self.send(h, Cmd::Ext(ExtClient::Group(msg))),
+                Out::AnnounceTo(h, msg) => {
+                    if !is_listen(&msg) || self.sound.lock().unwrap().knows_listen(h) {
+                        self.send(h, Cmd::Ext(ExtClient::Group(msg)));
+                    }
+                }
                 Out::Notice(text) => (self.notify)(text),
                 Out::Ended => over = true,
             }
@@ -439,5 +591,27 @@ impl Driver {
         for (_, s) in self.sessions.drain() {
             let _ = s.cmd.send(Cmd::Quit);
         }
+        for h in self.players.keys().copied().collect::<Vec<_>>() {
+            self.drop_player(h);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_sound_says_why() {
+        use Feature::*;
+        assert_eq!(no_sound(None, true, None), None); // not known yet
+        assert_eq!(no_sound(Some(&[Group, GroupMail]), false, None).as_deref(), Some("older rdesk version"));
+        assert_eq!(no_sound(Some(&[GroupSound]), true, None).as_deref(), Some("does not let you hear its sound"));
+        assert_eq!(no_sound(Some(&[GroupSound]), false, None), None); // only matters to the listener
+        assert_eq!(
+            no_sound(Some(&[GroupSound, Audio]), true, Some("needs macOS 13")).as_deref(),
+            Some("needs macOS 13")
+        );
+        assert_eq!(no_sound(Some(&[GroupSound, Audio]), true, None), None);
     }
 }
