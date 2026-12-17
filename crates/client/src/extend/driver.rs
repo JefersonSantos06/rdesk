@@ -71,6 +71,8 @@ pub struct State {
     pub members: Vec<(HostId, String, Member)>,
     /// The computer that plays the group's sound.
     pub listener: Option<HostId>,
+    /// When that was chosen (0: not known here yet).
+    pub listener_seq: u64,
     /// The computers whose sound plays here now (empty unless this is the listener).
     pub hearing: Vec<HostId>,
     /// The computers (not this one) that cannot send their sound to the listener, and why.
@@ -89,14 +91,17 @@ struct Sound {
 }
 
 impl Sound {
-    /// Whether the member's host lists the message about who listens.
-    fn knows_listen(&self, h: HostId) -> bool {
-        self.features.get(&h).is_some_and(|f| f.contains(&Feature::GroupSound))
+    /// Whether `msg` may go to the member `h` ([`reaches`]).
+    fn reaches(&self, h: HostId, msg: &GroupMsg) -> bool {
+        reaches(msg, self.features.get(&h).map(Vec::as_slice))
     }
 }
 
-fn is_listen(msg: &GroupMsg) -> bool {
-    matches!(msg, GroupMsg::Listen { .. })
+/// Whether `msg` may go to a member whose host lists `features` (`None`: not said yet). Who
+/// listens goes only to a host that lists [`Feature::GroupSound`]: an older one does not know
+/// the message and would end the session's extensions stream on it.
+fn reaches(msg: &GroupMsg, features: Option<&[Feature]>) -> bool {
+    !matches!(msg, GroupMsg::Listen { .. }) || features.is_some_and(|f| f.contains(&Feature::GroupSound))
 }
 
 /// Why a member's sound does not reach the listener, as people read it; `None`: it does, or
@@ -191,6 +196,7 @@ impl Running {
             leading: c.leading(),
             members,
             listener: c.listener(),
+            listener_seq: c.listener_seq(),
             hearing,
             no_sound,
         }
@@ -407,11 +413,10 @@ impl Driver {
             UiEvent::Extensions(features) => {
                 let tells = features.contains(&Feature::GroupSound);
                 self.sound.lock().unwrap().features.insert(h, features);
-                // Who listens, to a computer that only now says it knows.
-                if tells {
-                    vec![Out::AnnounceTo(h, GroupMsg::Listen { id: c.plan().id, at: c.listener() })]
-                } else {
-                    vec![]
+                // Who listens, to a computer that only now says it knows (if known here).
+                match c.listen_msg() {
+                    Some(msg) if tells => vec![Out::AnnounceTo(h, msg)],
+                    _ => vec![],
                 }
             }
             UiEvent::GroupScreens { rects, .. } => {
@@ -563,7 +568,7 @@ impl Driver {
                         .iter()
                         .filter(|(_, _, s)| *s == Member::Up)
                         .map(|(h, _, _)| *h)
-                        .filter(|h| !is_listen(&msg) || sound.knows_listen(*h))
+                        .filter(|h| sound.reaches(*h, &msg))
                         .collect();
                     drop(sound);
                     for h in up {
@@ -571,7 +576,7 @@ impl Driver {
                     }
                 }
                 Out::AnnounceTo(h, msg) => {
-                    if !is_listen(&msg) || self.sound.lock().unwrap().knows_listen(h) {
+                    if self.sound.lock().unwrap().reaches(h, &msg) {
                         self.send(h, Cmd::Ext(ExtClient::Group(msg)));
                     }
                 }
@@ -614,5 +619,98 @@ mod tests {
             Some("needs macOS 13")
         );
         assert_eq!(no_sound(Some(&[GroupSound, Audio]), true, None), None);
+    }
+
+    #[test]
+    fn who_listens_reaches_only_hosts_that_know_it() {
+        use Feature::*;
+        let listen = GroupMsg::Listen { id: 1, at: None, seq: 1 };
+        assert!(reaches(&listen, Some(&[Group, GroupMail, GroupSound])));
+        assert!(!reaches(&listen, Some(&[Group, GroupMail])), "an older host");
+        assert!(!reaches(&listen, None), "not said yet");
+        // The rest of the group's mail goes to every host.
+        assert!(reaches(&GroupMsg::Stop { id: 1 }, Some(&[Group, GroupMail])));
+        assert!(reaches(&GroupMsg::Stop { id: 1 }, None));
+    }
+
+    const A: HostId = [1; 32];
+    const NEW: HostId = [2; 32];
+    const OLD: HostId = [3; 32];
+
+    /// A driver for this computer (A) with two members up, a new host and an old one, whose
+    /// sessions' commands come out of the receivers.
+    fn driver() -> (Driver, HashMap<HostId, mpsc::UnboundedReceiver<Cmd>>) {
+        let place = |host: HostId, x| GroupPlace { host, name: format!("{}", host[0]), x, y: 0, w: 1920, h: 1080 };
+        let plan = GroupPlan { id: 5, owner: None, members: vec![place(A, 0), place(NEW, 1920), place(OLD, -1920)] };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut sessions = HashMap::new();
+        let mut cmds = HashMap::new();
+        for h in [NEW, OLD] {
+            let (cmd, rx) = mpsc::unbounded_channel();
+            let mut handle = conn::test_handle();
+            handle.cmd = cmd;
+            sessions.insert(h, handle);
+            cmds.insert(h, rx);
+        }
+        let members = vec![(A, "1".into(), Member::Me), (NEW, "2".into(), Member::Up), (OLD, "3".into(), Member::Up)];
+        let driver = Driver {
+            me: A,
+            capture: None,
+            my_screens: vec![],
+            swap_cmd_ctrl: false,
+            sides: None,
+            os: HashMap::new(),
+            dial: Box::new(|_| None),
+            password: None,
+            notify: Box::new(|_| {}),
+            coord: Arc::new(Mutex::new(Coordinator::new(A, plan, vec![]))),
+            members: Arc::new(Mutex::new(members)),
+            sound: Arc::default(),
+            players: HashMap::new(),
+            sessions,
+            tx,
+            ended: Arc::default(),
+        };
+        (driver, cmds)
+    }
+
+    /// The group mail sent to a session so far.
+    fn mail(rx: &mut mpsc::UnboundedReceiver<Cmd>) -> Vec<GroupMsg> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|c| match c {
+                Cmd::Ext(ExtClient::Group(msg)) => Some(msg),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_old_host_never_gets_who_listens() {
+        use Feature::*;
+        let (mut d, mut cmds) = driver();
+        let outs = d.member(NEW, UiEvent::Extensions(vec![Group, GroupMail, GroupSound]));
+        assert_eq!(outs, vec![], "nothing known to tell yet");
+        assert_eq!(d.member(OLD, UiEvent::Extensions(vec![Group, GroupMail])), vec![]);
+        // Chosen here: announced to the whole group, and to each member.
+        let outs = d.coord.lock().unwrap().listen(Some(A));
+        let listen = outs[0].clone();
+        let Out::Announce(msg) = &listen else { panic!("{outs:?}") };
+        d.run_outs(vec![
+            listen.clone(),
+            Out::AnnounceTo(OLD, msg.clone()),
+            Out::AnnounceTo(NEW, msg.clone()),
+            Out::Announce(GroupMsg::Stop { id: 5 }),
+        ]);
+        assert_eq!(mail(cmds.get_mut(&NEW).unwrap()), vec![msg.clone(), msg.clone(), GroupMsg::Stop { id: 5 }]);
+        assert_eq!(mail(cmds.get_mut(&OLD).unwrap()), vec![GroupMsg::Stop { id: 5 }], "only what it knows");
+        // A session saying its features again: only the new host hears who listens.
+        let outs = d.member(OLD, UiEvent::Extensions(vec![Group, GroupMail]));
+        assert_eq!(outs, vec![]);
+        let outs = d.member(NEW, UiEvent::Extensions(vec![Group, GroupMail, GroupSound]));
+        assert_eq!(outs, vec![Out::AnnounceTo(NEW, msg.clone())]);
+        // A link coming up announces to it too: dropped for the old host.
+        let outs = d.coord.lock().unwrap().link(OLD, true);
+        d.run_outs(outs);
+        assert_eq!(mail(cmds.get_mut(&OLD).unwrap()), vec![GroupMsg::Start(d.coord.lock().unwrap().plan().clone())]);
     }
 }

@@ -187,8 +187,8 @@ pub(super) enum Decision {
     Join(GroupPlan),
     Ask(Pending),
     Forget(u64),
-    /// Who listens, for a group not running here (yet).
-    Heard(u64, Option<HostId>),
+    /// Who listens, for a group not running here (yet): its id, the listener, when chosen.
+    Heard(u64, Option<HostId>, u64),
     Ignore,
 }
 
@@ -209,16 +209,31 @@ pub(super) fn decide(mail: &GroupMail, running: Option<u64>, ended: &[u64], me: 
         GroupMsg::Stop { id } => Decision::Forget(*id),
         GroupMsg::Listen { id, .. } if ended.contains(id) => Decision::Ignore,
         GroupMsg::Listen { id, .. } if running == Some(*id) => Decision::ToGroup(mail.msg.clone()),
-        GroupMsg::Listen { id, at } => Decision::Heard(*id, *at),
+        GroupMsg::Listen { id, at, seq } => Decision::Heard(*id, *at, *seq),
         _ => Decision::Ignore,
     }
 }
 
-/// Whether the listener `decision` carries is written to the saved arrangement: only for the
-/// running group when this account started it. What came from a group not joined (yet), or
-/// someone else's, is kept in memory only.
-pub(super) fn saves_listener(decision: &Decision, owner: Option<i64>, user: Option<i64>) -> bool {
-    matches!(decision, Decision::ToGroup(GroupMsg::Listen { .. })) && owner.is_some() && owner == user
+/// The listener to write to the saved arrangement (`Some(None)`: nobody), when the running
+/// group took a new choice: only for a group this account started, and only once its group
+/// knows one and its seq moved (a choice it ignored as old leaves the seq, so nothing is
+/// written). What came from a group not joined (yet), or someone else's, stays in memory.
+/// `last`: the group and seq last written, updated.
+pub(super) fn listener_to_save(st: &State, user: Option<i64>, last: &mut Option<(u64, u64)>) -> Option<Option<HostId>> {
+    let mine = st.owner.is_some() && st.owner == user;
+    if !mine || st.listener_seq == 0 || *last == Some((st.id, st.listener_seq)) {
+        return None;
+    }
+    *last = Some((st.id, st.listener_seq));
+    Some(st.listener)
+}
+
+/// Keeps `new` (group id, listener, seq) as who listens in a group not joined yet, unless what
+/// was heard for that group is as new or newer.
+pub(super) fn keep_heard(heard: &mut Option<(u64, Option<HostId>, u64)>, new: (u64, Option<HostId>, u64)) {
+    if heard.is_none_or(|(id, _, seq)| id != new.0 || new.2 > seq) {
+        *heard = Some(new);
+    }
 }
 
 /// How long this computer stays in a group no other computer of it is connected to (missed
@@ -261,8 +276,11 @@ pub(super) struct Extend {
     /// This account's computers and sign-in, as now: the running group dials with them.
     machines: Arc<Mutex<Vec<Machine>>>,
     session: Arc<Mutex<Option<Session>>>,
-    /// Who listens, as heard for a group not running here yet (its id first).
-    heard: Option<(u64, Option<HostId>)>,
+    /// Who listens, as heard for a group not running here yet: its id, the listener, and
+    /// when that was chosen.
+    heard: Option<(u64, Option<HostId>, u64)>,
+    /// The running group's listener last written to the saved arrangement: its id and seq.
+    saved_listener: Option<(u64, u64)>,
 }
 
 impl Extend {
@@ -278,6 +296,7 @@ impl Extend {
             machines: Arc::default(),
             session: Arc::default(),
             heard: None,
+            saved_listener: None,
         }
     }
 
@@ -327,9 +346,10 @@ impl Extend {
             pointer_here: here.pointer_here.clone(),
         };
         let running = driver::start(setup, here.rt)?;
-        // Who listens was said before this computer joined: apply it, without announcing.
-        if let Some((_, at)) = self.heard.take_if(|(h, _)| *h == id) {
-            running.mail(GroupMsg::Listen { id, at });
+        // Who listens was said before this computer joined: apply it as chosen then (a newer
+        // choice still wins), without announcing.
+        if let Some((_, at, seq)) = self.heard.take_if(|(h, ..)| *h == id) {
+            running.mail(GroupMsg::Listen { id, at, seq });
         }
         self.running = Some(running);
         self.alone_since = None;
@@ -399,6 +419,13 @@ impl Extend {
             self.running = None;
             self.remember_ended(id);
         }
+        // A new listener the own running group took (from here or another computer) is kept
+        // for the next groups. Before this poll's mail, which the group takes only later.
+        if let Some(st) = self.state()
+            && let Some(at) = listener_to_save(&st, here.user, &mut self.saved_listener)
+        {
+            let _ = Saved::set_listener(at);
+        }
         if self.running.is_some() {
             self.see(here);
             if alone(&mut self.alone_since, here.group_sessions, std::time::Instant::now()) {
@@ -425,12 +452,6 @@ impl Extend {
             let ended: Vec<u64> = self.ended.iter().map(|(id, _)| *id).collect();
             match decide(&m, running, &ended, here.me, here.user) {
                 Decision::ToGroup(msg) => {
-                    let owner = self.running.as_ref().and_then(|r| r.state().owner);
-                    if let (true, GroupMsg::Listen { at, .. }) =
-                        (saves_listener(&Decision::ToGroup(msg.clone()), owner, here.user), &msg)
-                    {
-                        let _ = Saved::set_listener(*at);
-                    }
                     if let Some(r) = &self.running {
                         r.mail(msg);
                     }
@@ -452,9 +473,7 @@ impl Extend {
                     }
                     self.remember_ended(id);
                 }
-                Decision::Heard(id, at) => {
-                    self.heard = Some((id, at));
-                }
+                Decision::Heard(id, at, seq) => keep_heard(&mut self.heard, (id, at, seq)),
                 Decision::Ignore => {}
             }
         }
@@ -638,14 +657,86 @@ mod tests {
 
     const B: HostId = [8; 32];
 
+    fn running(id: u64, owner: Option<i64>, listener: Option<HostId>, listener_seq: u64) -> State {
+        State {
+            id,
+            owner,
+            at: crate::extend::coordinator::Where::Home,
+            leading: false,
+            members: vec![],
+            listener,
+            listener_seq,
+            hearing: vec![],
+            no_sound: vec![],
+        }
+    }
+
     #[test]
-    fn only_the_own_running_groups_listener_is_saved() {
-        let listen = Decision::ToGroup(GroupMsg::Listen { id: 3, at: Some(B) });
-        assert!(saves_listener(&listen, Some(7), Some(7)));
-        assert!(!saves_listener(&listen, Some(9), Some(7)), "someone else's group");
-        assert!(!saves_listener(&listen, None, Some(7)));
-        assert!(!saves_listener(&listen, Some(7), None));
-        assert!(!saves_listener(&Decision::Heard(3, Some(B)), Some(7), Some(7)), "not joined yet");
+    fn only_the_own_running_groups_applied_listener_is_saved() {
+        let mut last = None;
+        // Not known in the group yet: nothing to save (not even "nobody").
+        assert_eq!(listener_to_save(&running(3, Some(7), None, 0), Some(7), &mut last), None);
+        assert_eq!(listener_to_save(&running(3, Some(7), Some(B), 10), Some(7), &mut last), Some(Some(B)));
+        // Once per change: the group ignoring an old choice leaves its seq, so nothing is written.
+        assert_eq!(listener_to_save(&running(3, Some(7), Some(B), 10), Some(7), &mut last), None);
+        assert_eq!(listener_to_save(&running(3, Some(7), None, 11), Some(7), &mut last), Some(None));
+        // Someone else's group, or no account: kept in memory only.
+        let mut last = None;
+        assert_eq!(listener_to_save(&running(3, Some(9), Some(B), 10), Some(7), &mut last), None);
+        assert_eq!(listener_to_save(&running(3, None, Some(B), 10), Some(7), &mut last), None);
+        assert_eq!(listener_to_save(&running(3, Some(7), Some(B), 10), None, &mut last), None);
+        // Another group with the same seq is another change.
+        let mut last = Some((3, 10));
+        assert_eq!(listener_to_save(&running(4, Some(7), Some(B), 10), Some(7), &mut last), Some(Some(B)));
+    }
+
+    #[test]
+    fn the_newest_listen_heard_before_joining_is_kept() {
+        let mut heard = None;
+        keep_heard(&mut heard, (3, Some(B), 10));
+        keep_heard(&mut heard, (3, None, 9));
+        assert_eq!(heard, Some((3, Some(B), 10)), "an older one is ignored");
+        keep_heard(&mut heard, (3, None, 10));
+        assert_eq!(heard, Some((3, Some(B), 10)), "so is one as old");
+        keep_heard(&mut heard, (3, None, 11));
+        assert_eq!(heard, Some((3, None, 11)));
+        // Another group's replaces it.
+        keep_heard(&mut heard, (4, Some(B), 1));
+        assert_eq!(heard, Some((4, Some(B), 1)));
+    }
+
+    #[test]
+    fn a_listen_heard_before_joining_is_applied_with_its_seq() {
+        crate::extend::capture::FAKE_HERE.set(true);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut extend = Extend::new(egui::Context::default());
+        let here = Here {
+            me: ME,
+            user: Some(3),
+            session: None,
+            machines: &[],
+            rt: rt.handle(),
+            loaded: true,
+            group_sessions: 1,
+            swap_cmd_ctrl: false,
+            pointer_here: Arc::new(|| false),
+        };
+        extend.poll(&[], &here);
+        let listen = mail(1, 0, Some(3), GroupMsg::Listen { id: 5, at: Some(B), seq: 42 });
+        let start = mail(2, 0, Some(3), GroupMsg::Start(group(5, Some(3), ME)));
+        extend.poll(std::slice::from_ref(&listen), &here);
+        assert!(!extend.running());
+        extend.poll(&[listen, start], &here);
+        assert!(extend.running());
+        // No poll from here on: it would save the listener of this account's group to the real
+        // extend.toml.
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while extend.state().unwrap().listener_seq != 42 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let st = extend.state().unwrap();
+        assert_eq!((st.listener, st.listener_seq), (Some(B), 42));
+        extend.quit();
     }
 
     #[test]
@@ -659,20 +750,20 @@ mod tests {
     #[test]
     fn a_listen_for_the_running_group_goes_to_it() {
         assert_eq!(
-            decide(&mail(1, 0, Some(7), GroupMsg::Listen { id: 3, at: Some(B) }), Some(3), &[], ME, Some(7)),
-            Decision::ToGroup(GroupMsg::Listen { id: 3, at: Some(B) })
+            decide(&mail(1, 0, Some(7), GroupMsg::Listen { id: 3, at: Some(B), seq: 1 }), Some(3), &[], ME, Some(7)),
+            Decision::ToGroup(GroupMsg::Listen { id: 3, at: Some(B), seq: 1 })
         );
     }
 
     #[test]
     fn a_listen_heard_before_joining_is_kept() {
         assert_eq!(
-            decide(&mail(1, 0, Some(7), GroupMsg::Listen { id: 3, at: Some(B) }), None, &[], ME, Some(7)),
-            Decision::Heard(3, Some(B))
+            decide(&mail(1, 0, Some(7), GroupMsg::Listen { id: 3, at: Some(B), seq: 42 }), None, &[], ME, Some(7)),
+            Decision::Heard(3, Some(B), 42)
         );
         // Not for a group that ended here.
         assert_eq!(
-            decide(&mail(1, 0, Some(7), GroupMsg::Listen { id: 3, at: Some(B) }), None, &[3], ME, Some(7)),
+            decide(&mail(1, 0, Some(7), GroupMsg::Listen { id: 3, at: Some(B), seq: 1 }), None, &[3], ME, Some(7)),
             Decision::Ignore
         );
     }

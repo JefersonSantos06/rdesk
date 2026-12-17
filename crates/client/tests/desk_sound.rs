@@ -88,7 +88,13 @@ async fn the_listener_hears_the_other_computer() {
 
     running.listen(Some(A));
     assert!(until(secs(10), || running.state().hearing == vec![b]).await, "{:?}", running.state().no_sound);
-    let told = || host.handle.status().group_mail.iter().any(|m| m.msg == GroupMsg::Listen { id: 1, at: Some(A) });
+    let told = || {
+        host.handle
+            .status()
+            .group_mail
+            .iter()
+            .any(|m| matches!(m.msg, GroupMsg::Listen { id: 1, at: Some(a), .. } if a == A))
+    };
     assert!(until(secs(5), told).await);
     assert!(until(secs(5), || host.handle.status().group.iter().any(|s| s.sound)).await);
     assert_eq!(running.state().listener, Some(A));

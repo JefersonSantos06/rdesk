@@ -581,8 +581,10 @@ pub enum GroupMsg {
     /// The group ends, everywhere.
     Stop { id: u64 },
     /// Who plays the group's sound now (`None`: nobody); sent only to sessions that list
-    /// [`Feature::GroupSound`].
-    Listen { id: u64, at: Option<[u8; 32]> },
+    /// [`Feature::GroupSound`]. `seq`: when the choice was made (wall-clock nanoseconds, as plan
+    /// ids are); a computer takes only a choice newer than the one it knows, so one coming back
+    /// with an old value does not undo a later choice.
+    Listen { id: u64, at: Option<[u8; 32]>, seq: u64 },
 }
 
 /// A screen, in the coordinates the computer's pointer moves in.

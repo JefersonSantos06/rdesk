@@ -87,6 +87,11 @@ enum Held {
     Button(MouseButton),
 }
 
+/// Now, in wall-clock nanoseconds (as plan ids are made).
+fn now_nanos() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
+}
+
 /// A placeholder for a computer whose screens are not known yet: it still stands where it
 /// was placed, as a wall.
 const UNKNOWN: ScreenRect = ScreenRect { x: 0, y: 0, w: 1920, h: 1080 };
@@ -114,6 +119,8 @@ pub struct Coordinator {
     alt: [bool; 2],
     /// The computer that plays the group's sound, if any.
     listener: Option<HostId>,
+    /// When that was chosen (wall-clock nanoseconds; 0: not known here yet).
+    listener_seq: u64,
 }
 
 impl Coordinator {
@@ -134,6 +141,7 @@ impl Coordinator {
             ctrl: [false; 2],
             alt: [false; 2],
             listener: None,
+            listener_seq: 0,
         }
     }
 
@@ -220,8 +228,9 @@ impl Coordinator {
         let name = self.name(host);
         if up {
             let mut outs = vec![Out::AnnounceTo(host, GroupMsg::Start(self.plan.clone()))];
-            // Always: a member that missed "nobody listens" while its link was down must hear it.
-            outs.push(Out::AnnounceTo(host, GroupMsg::Listen { id: self.plan.id, at: self.listener }));
+            // Who listens, once known here ("nobody" too: a member that missed it while its
+            // link was down must hear it). Not known yet: nothing, or it would undo the choice.
+            outs.extend(self.listen_msg().map(|msg| Out::AnnounceTo(host, msg)));
             if self.down.remove(&host) {
                 outs.push(Out::Notice(tf!(
                     "{name} is back in the keyboard-and-mouse group.",
@@ -275,8 +284,13 @@ impl Coordinator {
                 self.home()
             }
             GroupMsg::Stop { id } if id == self.plan.id => self.end(None),
-            GroupMsg::Listen { id, at } if id == self.plan.id && at.is_none_or(|h| self.is_member(&h)) => {
+            // Only a choice newer than the one known here: a computer coming back with an old
+            // one does not undo it.
+            GroupMsg::Listen { id, at, seq }
+                if id == self.plan.id && seq > self.listener_seq && at.is_none_or(|h| self.is_member(&h)) =>
+            {
                 self.listener = at;
+                self.listener_seq = seq;
                 vec![]
             }
             _ => vec![],
@@ -288,13 +302,29 @@ impl Coordinator {
         self.listener
     }
 
+    /// When who listens was chosen (0: not known here yet).
+    pub fn listener_seq(&self) -> u64 {
+        self.listener_seq
+    }
+
+    /// Who listens, to tell another computer; `None` while it is not known here.
+    pub fn listen_msg(&self) -> Option<GroupMsg> {
+        (self.listener_seq > 0).then_some(GroupMsg::Listen {
+            id: self.plan.id,
+            at: self.listener,
+            seq: self.listener_seq,
+        })
+    }
+
     /// Chosen here: `at` plays the group's sound (`None`: nobody). Everyone hears of it.
     pub fn listen(&mut self, at: Option<HostId>) -> Vec<Out> {
         if self.ended || at.is_some_and(|h| !self.is_member(&h)) {
             return vec![];
         }
         self.listener = at;
-        vec![Out::Announce(GroupMsg::Listen { id: self.plan.id, at })]
+        // Newer than any choice known here, even with a clock that went back.
+        self.listener_seq = now_nanos().max(self.listener_seq.saturating_add(1));
+        vec![Out::Announce(GroupMsg::Listen { id: self.plan.id, at, seq: self.listener_seq })]
     }
 
     /// Parar here: the group ends everywhere.
@@ -816,12 +846,11 @@ mod tests {
     #[test]
     fn a_computer_back_gets_the_group_again() {
         let mut c = coordinator();
-        let nobody = AnnounceTo(B, GroupMsg::Listen { id: 5, at: None });
-        assert_eq!(c.link(B, true), vec![AnnounceTo(B, GroupMsg::Start(plan())), nobody]);
+        assert_eq!(c.link(B, true), vec![AnnounceTo(B, GroupMsg::Start(plan()))]);
         c.link(B, false);
         let outs = c.link(B, true);
         assert_eq!(outs[0], AnnounceTo(B, GroupMsg::Start(plan())));
-        assert!(matches!(&outs[2], Notice(n) if n.contains("Casa")), "{outs:?}");
+        assert!(matches!(&outs[1], Notice(n) if n.contains("Casa")), "{outs:?}");
         // A wall until its screens come again.
         assert_eq!(c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 }), (Verdict::Pass, vec![]));
         c.screens(B, vec![ScreenRect { x: 0, y: 0, w: 1280, h: 720 }]);
@@ -883,29 +912,109 @@ mod tests {
         assert_eq!(c.plan(), &p);
     }
 
+    fn listen(at: Option<HostId>, seq: u64) -> GroupMsg {
+        GroupMsg::Listen { id: 5, at, seq }
+    }
+
     #[test]
     fn choosing_who_listens_tells_everyone() {
         let mut c = coordinator();
-        assert_eq!(c.listen(Some(B)), vec![Announce(GroupMsg::Listen { id: 5, at: Some(B) })]);
+        let outs = c.listen(Some(B));
+        assert_eq!(outs, vec![Announce(listen(Some(B), c.listener_seq()))]);
+        assert!(c.listener_seq() > 0);
         assert_eq!(c.listener(), Some(B));
         // Not a member: ignored.
         assert_eq!(c.listen(Some([9; 32])), vec![]);
         assert_eq!(c.listener(), Some(B));
-        assert_eq!(c.listen(None), vec![Announce(GroupMsg::Listen { id: 5, at: None })]);
+        let before = c.listener_seq();
+        assert_eq!(c.listen(None), vec![Announce(listen(None, c.listener_seq()))]);
         assert_eq!(c.listener(), None);
+        assert!(c.listener_seq() > before, "each choice is newer than the last");
+    }
+
+    #[test]
+    fn a_choice_here_is_newer_than_any_known_even_from_a_clock_ahead() {
+        let mut c = coordinator();
+        c.mail(listen(Some(A), u64::MAX - 1));
+        c.listen(Some(B));
+        assert_eq!(c.listener_seq(), u64::MAX);
+        assert_eq!(c.listener(), Some(B));
     }
 
     #[test]
     fn mail_says_who_listens() {
         let mut c = coordinator();
-        assert_eq!(c.mail(GroupMsg::Listen { id: 5, at: Some(A) }), vec![]);
+        assert_eq!(c.mail(listen(Some(A), 10)), vec![]);
         assert_eq!(c.listener(), Some(A));
+        assert_eq!(c.listener_seq(), 10);
         // Another group's.
-        c.mail(GroupMsg::Listen { id: 6, at: None });
+        c.mail(GroupMsg::Listen { id: 6, at: None, seq: 20 });
         assert_eq!(c.listener(), Some(A));
         // Someone outside the group cannot be the listener.
-        c.mail(GroupMsg::Listen { id: 5, at: Some([9; 32]) });
+        c.mail(listen(Some([9; 32]), 30));
         assert_eq!(c.listener(), Some(A));
+        assert_eq!(c.listener_seq(), 10);
+    }
+
+    #[test]
+    fn a_newer_choice_from_mail_is_applied() {
+        let mut c = coordinator();
+        c.mail(listen(Some(A), 10));
+        c.mail(listen(None, 11));
+        assert_eq!((c.listener(), c.listener_seq()), (None, 11));
+        c.mail(listen(Some(B), 12));
+        assert_eq!((c.listener(), c.listener_seq()), (Some(B), 12));
+    }
+
+    #[test]
+    fn an_equal_or_older_choice_is_ignored() {
+        let mut c = coordinator();
+        c.mail(listen(Some(A), 10));
+        c.mail(listen(Some(B), 10));
+        assert_eq!((c.listener(), c.listener_seq()), (Some(A), 10));
+        c.mail(listen(None, 9));
+        assert_eq!((c.listener(), c.listener_seq()), (Some(A), 10));
+    }
+
+    #[test]
+    fn an_old_value_coming_back_does_not_undo_a_newer_choice() {
+        let mut c = coordinator();
+        c.mail(listen(Some(B), 10));
+        // B drops; the listener is changed here meanwhile.
+        c.link(B, false);
+        c.listen(Some(A));
+        let chosen = c.listener_seq();
+        // B comes back and says what it knew.
+        let outs = c.link(B, true);
+        assert!(outs.contains(&AnnounceTo(B, listen(Some(A), chosen))), "{outs:?}");
+        assert_eq!(c.mail(listen(Some(B), 10)), vec![]);
+        assert_eq!((c.listener(), c.listener_seq()), (Some(A), chosen));
+        // Nor does a "nobody" from before.
+        c.mail(listen(None, chosen - 1));
+        assert_eq!(c.listener(), Some(A));
+    }
+
+    #[test]
+    fn a_member_that_does_not_know_yet_announces_nothing() {
+        let mut c = coordinator();
+        assert_eq!(c.listen_msg(), None);
+        let outs = c.link(B, true);
+        assert!(!outs.iter().any(|o| matches!(o, AnnounceTo(_, GroupMsg::Listen { .. }))), "{outs:?}");
+        // Once it hears, it passes it on.
+        c.mail(listen(None, 7));
+        assert_eq!(c.listen_msg(), Some(listen(None, 7)));
+        c.link(B, false);
+        assert!(c.link(B, true).contains(&AnnounceTo(B, listen(None, 7))));
+    }
+
+    #[test]
+    fn a_choice_heard_before_joining_keeps_its_seq() {
+        // The app hands it over as mail when the group starts here.
+        let mut c = coordinator();
+        c.mail(listen(Some(B), 42));
+        assert_eq!(c.listen_msg(), Some(listen(Some(B), 42)));
+        c.mail(listen(Some(A), 41));
+        assert_eq!(c.listener(), Some(B));
     }
 
     #[test]
@@ -915,7 +1024,7 @@ mod tests {
         c.link(B, false);
         let outs = c.link(B, true);
         assert_eq!(outs[0], AnnounceTo(B, GroupMsg::Start(plan())));
-        assert!(outs.contains(&AnnounceTo(B, GroupMsg::Listen { id: 5, at: Some(A) })), "{outs:?}");
+        assert!(outs.contains(&AnnounceTo(B, listen(Some(A), c.listener_seq()))), "{outs:?}");
     }
 
     #[test]
@@ -925,7 +1034,7 @@ mod tests {
         c.link(B, false);
         c.listen(None);
         let outs = c.link(B, true);
-        assert!(outs.contains(&AnnounceTo(B, GroupMsg::Listen { id: 5, at: None })), "{outs:?}");
+        assert!(outs.contains(&AnnounceTo(B, listen(None, c.listener_seq()))), "{outs:?}");
     }
 
     #[test]

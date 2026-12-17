@@ -130,7 +130,11 @@ Linux ao lado do Windows, com a mesma saída (pacotes Opus num `mpsc::Receiver`)
 **Quem escuta, no grupo:** `listener: Option<HostId>` faz parte do arranjo (o que o
 coordenador e o driver chamam de plano). O que escuta, ao ver que é ele, liga o som nas sessões
 com os outros membros; os outros não fazem nada além de servir o som que o host já serve.
-Trocar de quem escuta, ou desmarcar, é uma mensagem própria do grupo (não muda o plano).
+Trocar de quem escuta, ou desmarcar, é uma mensagem própria do grupo (não muda o plano). A
+mensagem leva quando a escolha foi feita (`seq`, nanossegundos do relógio, como o id do plano):
+cada computador só aceita uma escolha mais nova que a que conhece, e só repassa a escolha (ao
+voltar a conexão de um membro) quando conhece alguma, para um membro que volta com um valor velho
+não desfazer a escolha feita enquanto estava fora.
 
 **Compatibilidade:** a escolha anda numa mensagem ou campo que só vai a quem anunciou entender
 (subir `EXT_REV` e/ou uma `Feature` nova listada às sessões de grupo). Um membro com rdesk
