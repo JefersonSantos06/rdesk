@@ -28,7 +28,7 @@ Notebook                   ( ) Ouvir aqui   [Tirar]   Não manda som: precisa do
   enquanto o grupo estiver ligado. O som não depende de onde está o ponteiro.
 - Clicar de novo no marcado desmarca (ninguém escuta).
 - A escolha vale para o grupo inteiro: marcar em qualquer computador muda em todos, como mover
-  uma caixa no arranjo (um *replan*). Ela é guardada com o arranjo e volta na próxima vez que o
+  uma caixa no arranjo. Ela é guardada com o arranjo e volta na próxima vez que o
   grupo começar.
 - Cada computador continua tocando o próprio som nas próprias caixas: o rdesk não muda o volume
   nem deixa ninguém mudo.
@@ -91,7 +91,7 @@ Notebook                   ( ) Ouvir aqui   [Tirar]   Não manda som: precisa do
    reconectar do grupo. Descartado.
 3. **O som passando por um computador do meio.** Mais atraso e nada em troca. Descartado.
 
-Para o Mac: **ScreenCaptureKit** (escolhido), macOS 13+, que usa a permissão de Gravação de Tela
+Para o Mac: **ScreenCaptureKit** (escolhido, pela `objc2-screen-capture-kit`), macOS 13+, que usa a permissão de Gravação de Tela
 que o host já pede. A alternativa, os *process taps* do Core Audio (macOS 14.2+), pede uma
 permissão nova e só valeria para deixar o Mac mudo, o que ficou fora.
 
@@ -104,8 +104,11 @@ PipeWire (já uma dependência para a tela) não pegaria o som no Ubuntu 22.04 n
 **Captura no host** (`crates/host/src/audio.rs`): `supported()` e `start()` ganham o Mac e o
 Linux ao lado do Windows, com a mesma saída (pacotes Opus num `mpsc::Receiver`).
 - Mac: um `SCStream` só de som (`captures_audio`, 48 kHz, 2 canais,
-  `excludes_current_process_audio`), com a crate `screencapturekit` (doom-fish). `supported()`
-  é falso abaixo do macOS 13.
+  `excludes_current_process_audio`), com a crate `objc2-screen-capture-kit` (a mesma família
+  `objc2` 0.6 que o `xcap` já traz; sem a ponte em Swift da `screencapturekit`, que pede um
+  runtime Swift e o macOS 12.3). O framework é ligado como *weak* (`-weak_framework
+  ScreenCaptureKit`), para o app continuar abrindo no macOS 11 e 12. `supported()` é falso
+  abaixo do macOS 13.
 - Linux (feature `screen`): `libpulse-simple-binding`, gravação de `@DEFAULT_MONITOR@` em f32
   48 kHz estéreo. `supported()` é falso sem servidor de som alcançável.
 - Windows: sem mudança.
@@ -125,7 +128,7 @@ Linux ao lado do Windows, com a mesma saída (pacotes Opus num `mpsc::Receiver`)
 **Quem escuta, no grupo:** `listener: Option<HostId>` faz parte do arranjo (o que o
 coordenador e o driver chamam de plano). O que escuta, ao ver que é ele, liga o som nas sessões
 com os outros membros; os outros não fazem nada além de servir o som que o host já serve.
-Trocar de quem escuta, ou desmarcar, é um *replan*.
+Trocar de quem escuta, ou desmarcar, é uma mensagem própria do grupo (não muda o plano).
 
 **Compatibilidade:** a escolha anda numa mensagem ou campo que só vai a quem anunciou entender
 (subir `EXT_REV` e/ou uma `Feature` nova listada às sessões de grupo). Um membro com rdesk
