@@ -7,6 +7,7 @@
 //! [`start`] is given, and [`super`] turns them into Opus packets.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
@@ -39,6 +40,9 @@ pub fn version() -> String {
 /// How long the system has to answer before the sound is given up.
 const WAIT: Duration = Duration::from_secs(5);
 
+/// How long a capture being dropped waits for the system to say it stopped.
+const STOP_WAIT: Duration = Duration::from_secs(1);
+
 /// A running capture; dropping it stops it.
 pub struct Capture {
     stream: Retained<SCStream>,
@@ -47,10 +51,28 @@ pub struct Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        // SAFETY: the stream was made and started by `start`; no completion handler is needed.
-        unsafe { self.stream.stopCaptureWithCompletionHandler(None) };
         // Buffers still on their way go nowhere.
         self.output.ivars().sink.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // SAFETY: `output` was added to this stream for audio by `start`, and is still alive.
+        let removed = unsafe {
+            self.stream
+                .removeStreamOutput_type_error(ProtocolObject::from_ref(&*self.output), SCStreamOutputType::Audio)
+        };
+        if let Err(e) = removed {
+            tracing::debug!("audio capture: removing the output: {}", e.localizedDescription());
+        }
+        let (done_tx, done_rx) = channel::<()>();
+        let done = RcBlock::new(move |_error: *mut NSError| {
+            let _ = done_tx.send(());
+        });
+        // SAFETY: the stream was made and started by `start`; the handler only sends on a
+        // channel, from whatever queue the system calls it on.
+        unsafe { self.stream.stopCaptureWithCompletionHandler(Some(&*done)) };
+        // The system is done with the stream and `output` before they are released here (a
+        // bounded wait: dropping never hangs on a system that does not answer).
+        if done_rx.recv_timeout(STOP_WAIT).is_err() {
+            tracing::debug!("audio capture: the system did not say it stopped");
+        }
     }
 }
 
@@ -226,6 +248,13 @@ unsafe fn samples(buffer: &CMSampleBuffer) -> Option<(Vec<f32>, usize, u32)> {
         (asbd.mSampleRate, asbd.mChannelsPerFrame as usize, asbd.mBitsPerChannel, asbd.mFormatFlags)
     };
     if flags & kAudioFormatFlagIsFloat == 0 || bits != 32 || channels == 0 || rate < 1.0 {
+        // Once: otherwise the listener just hears nothing, with no word why.
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        if !TOLD.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "audio capture: unexpected format ({bits}-bit, flags {flags:#x}, {channels} channels, {rate} Hz): no sound is sent"
+            );
+        }
         return None;
     }
 
