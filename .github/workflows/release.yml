@@ -202,10 +202,11 @@ jobs:
     defaults:
       run:
         shell: bash
+    # Not TOOLCHAIN or TARGET: Windows ignores case in environment variables, and
+    # rust-toolchain's own `toolchain` (and the build scripts' TARGET) would be overwritten.
     env:
-      # Also in the rust-toolchain step below (its inputs do not see this env).
-      TOOLCHAIN: nightly-2026-12-15
-      TARGET: x86_64-win7-windows-msvc
+      NIGHTLY: nightly-2026-12-15
+      WIN7_TARGET: x86_64-win7-windows-msvc
     steps:
       - uses: actions/checkout@v6
       - name: The tag matches the workspace version
@@ -218,23 +219,23 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-12-15
+          toolchain: ${{ env.NIGHTLY }}
           components: rust-src
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows7
       - name: Build rdesk-host for Windows 7
         run: >-
-          cargo +$TOOLCHAIN build --release --locked -p rdesk --no-default-features --features screen
-          --target $TARGET -Zbuild-std=std,panic_abort
+          cargo +$NIGHTLY build --release --locked -p rdesk --no-default-features --features screen
+          --target $WIN7_TARGET -Zbuild-std=std,panic_abort
       # A function Windows 7 lacks would keep the program from starting there.
       - name: Every import exists on Windows 7
-        run: python .github/scripts/win7-imports.py "target/$TARGET/release/rdesk.exe" .github/scripts/win7-imports.txt
+        run: python .github/scripts/win7-imports.py "target/$WIN7_TARGET/release/rdesk.exe" .github/scripts/win7-imports.txt
       - name: Package
         run: |
           mkdir dist
-          7z a "dist/rdesk-host-$VERSION-windows7-x86_64.zip" "./target/$TARGET/release/rdesk.exe"
-          cp "target/$TARGET/release/rdesk.exe" "dist/rdesk-host-$VERSION-windows7-x86_64.exe"
+          7z a "dist/rdesk-host-$VERSION-windows7-x86_64.zip" "./target/$WIN7_TARGET/release/rdesk.exe"
+          cp "target/$WIN7_TARGET/release/rdesk.exe" "dist/rdesk-host-$VERSION-windows7-x86_64.exe"
       - uses: actions/upload-artifact@v6
         with:
           name: dist-windows7-x86_64-host
