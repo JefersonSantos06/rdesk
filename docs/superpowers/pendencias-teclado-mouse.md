@@ -101,3 +101,19 @@ sem testar ou para depois. Os registros de cada plano foram apagados ao terminar
   pouco para um portal que ainda está iniciando.
 - Parar o grupo com o diálogo do portal aberto deixa o diálogo na tela.
 - Quando o X11 não consegue pegar o teclado, o cursor remoto dá um pulo rápido antes de voltar.
+
+## Som na Mesa
+
+### Testes à mão nos computadores reais (nenhum feito)
+
+1. Mac → Casa: marcar a Casa em "Ouvir aqui" e ouvir o Mac nos fones ligados na Casa (o caso
+   que motivou isto).
+2. Linux 22.04 (PulseAudio) → Casa.
+3. Linux 24.04 (PipeWire) → Casa.
+4. Casa → Mac: marcar o Mac e ouvir a Casa nele.
+5. Um Mac com macOS 12: a página Mesa mostra "Sem som: precisa do macOS 13" e o app abre
+   normalmente.
+6. Uma janela de acesso ao Mac agora toca o som dele também (antes era mudo).
+
+A captura do Mac nunca rodou num Mac de verdade: só foi conferida pelo compilador, e a CI
+confere a ligação fraca do ScreenCaptureKit.
