@@ -1,0 +1,14 @@
+# rdesk-host for Windows 7 (VMs that are only accessed). The target is tier 3: nightly with
+# -Zbuild-std, see .github/workflows/release.yml and docs/RELEASE.md.
+[target.x86_64-win7-windows-msvc]
+rustflags = [
+    # No Visual C++ runtime or Universal CRT to install on the VM.
+    "-C", "target-feature=+crt-static",
+    # windows-result imports RoOriginateErrorW (Windows 8) only for its extended error info.
+    "--cfg", "windows_slim_errors",
+    # Missing on Windows 7, or missing functions there: loaded when first used, and
+    # crates/rdesk/src/win7.rs stands in for them.
+    "-C", "link-arg=/DELAYLOAD:combase.dll",
+    "-C", "link-arg=/DELAYLOAD:mmdevapi.dll",
+    "-C", "link-arg=delayimp.lib",
+]

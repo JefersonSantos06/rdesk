@@ -181,6 +181,13 @@ fn capture(tx: mpsc::Sender<Vec<u8>>, ready: &std::sync::mpsc::Sender<Result<()>
 
     let host = cpal::default_host();
     let device = host.default_output_device().context("no speakers to listen to")?;
+    // cpal opens "the default speakers" with ActivateAudioInterfaceAsync (Windows 8 and newer);
+    // the build for Windows 7 opens the speakers that are the default now instead.
+    #[cfg(target_vendor = "win7")]
+    let device = {
+        let id = device.id().context("the default speakers")?;
+        host.device_by_id(&id).context("the default speakers")?
+    };
     let config = device.default_output_config().context("speaker format")?;
     let (rate, channels, format) = (config.sample_rate(), config.channels() as usize, config.sample_format());
     let (raw_tx, raw_rx) = std::sync::mpsc::channel::<Vec<f32>>();

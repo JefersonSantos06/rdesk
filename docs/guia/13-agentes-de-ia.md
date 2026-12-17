@@ -160,6 +160,8 @@ Ele vê só as ferramentas que algum computador da chave permite. Quando isso mu
 
 Os comandos e o terminal rodam como a pessoa conectada no computador, como no terminal comum do rdesk.
 
+Num **Windows 7** (o `rdesk-host` para Windows 7, em máquinas virtuais) não há terminal interativo: `shell_open` responde que o Windows 7 não tem terminal, e o agente usa `run_command`, que roda no PowerShell da VM (2.0, ou 5.1 com o WMF 5.1 instalado).
+
 ## O que as pessoas veem
 
 - **No computador**: a sessão do agente aparece em *Este computador* como qualquer outra, marcada como "agente de IA *nome* de *e-mail*", com **Desconectar**. Com *Pedir permissão antes de cada sessão* ligado (ou um perfil que pergunta antes), quem está lá precisa permitir o agente também.

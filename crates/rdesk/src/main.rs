@@ -31,6 +31,8 @@ use rdesk_proto::api::{
 use ssh_key::PublicKey;
 #[cfg(feature = "client")]
 mod mcp;
+#[cfg(target_vendor = "win7")]
+mod win7;
 #[cfg(feature = "host")]
 use zeroize::Zeroizing;
 

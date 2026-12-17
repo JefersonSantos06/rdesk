@@ -193,6 +193,53 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # rdesk-host for Windows 7 SP1 (VMs that are only accessed). Rust's x86_64-pc-windows-msvc
+  # needs Windows 10, so this is x86_64-win7-windows-msvc: tier 3, built with a pinned nightly
+  # and -Zbuild-std; its flags are in .cargo/config.toml. The .exe is the download and what its
+  # service updates from (Windows 7 has no tar.exe for the zip).
+  windows7:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      TOOLCHAIN: nightly-2026-12-15
+      TARGET: x86_64-win7-windows-msvc
+    steps:
+      - uses: actions/checkout@v6
+      - name: The tag matches the workspace version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows7
+      - name: Build rdesk-host for Windows 7
+        run: >-
+          cargo +$TOOLCHAIN build --release --locked -p rdesk --no-default-features --features screen
+          --target $TARGET -Zbuild-std=std,panic_abort
+      # A function Windows 7 lacks would keep the program from starting there.
+      - name: Every import exists on Windows 7
+        run: python .github/scripts/win7-imports.py "target/$TARGET/release/rdesk.exe" .github/scripts/win7-imports.txt
+      - name: Package
+        run: |
+          mkdir dist
+          7z a "dist/rdesk-host-$VERSION-windows7-x86_64.zip" "./target/$TARGET/release/rdesk.exe"
+          cp "target/$TARGET/release/rdesk.exe" "dist/rdesk-host-$VERSION-windows7-x86_64.exe"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist-windows7-x86_64-host
+          path: dist/*
+          if-no-files-found: error
+
   # The phone apps: an APK for Android (signed with the project's release key, so each
   # version updates the last) and an unsigned IPA for iPhone (signed when sideloaded).
   # See mobile/README.md.
@@ -275,7 +322,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [build, mobile]
+    needs: [build, mobile, windows7]
     runs-on: ubuntu-latest
     # Put RDESK_RELEASE_KEY in this environment's secrets; required reviewers here make
     # every release wait for your approval.

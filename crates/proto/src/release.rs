@@ -91,15 +91,23 @@ pub const LINUX_HOST: [&str; 2] = ["linux-x86_64-host", "linux-aarch64-host"];
 /// its service updates from).
 pub const WINDOWS_HOST: &str = "windows-x86_64-host";
 
+/// rdesk-host for Windows 7 (built for `x86_64-win7-windows-msvc`), for VMs that are only
+/// accessed: `rdesk-host-<v>-windows7-x86_64.exe`, the download and what its service updates
+/// from (Windows 7 has no `tar.exe` to unpack a zip), and the `.zip`.
+pub const WINDOWS7_HOST: &str = "windows7-x86_64-host";
+
 /// What an asset is, from its name:
 /// `rdesk-<v>-<platform>.zip|.tar.gz`, `rdesk-<v>-windows-x86_64.exe`,
 /// `rdesk-server-<v>-<platform>.tar.gz`, `rdesk_<v>_amd64.deb|arm64.deb`,
-/// `rdesk-host_<v>_amd64.deb|arm64.deb`, `rdesk-host-<v>-windows-x86_64.zip|.exe`.
+/// `rdesk-host_<v>_amd64.deb|arm64.deb`, `rdesk-host-<v>-windows-x86_64.zip|.exe`,
+/// `rdesk-host-<v>-windows7-x86_64.zip|.exe`.
 pub fn classify(name: &str, version: &str) -> Option<(FileKind, &'static str)> {
     if let Some(rest) = name.strip_prefix(&format!("rdesk-host-{version}-")) {
         return match rest {
             "windows-x86_64.zip" => Some((FileKind::App, WINDOWS_HOST)),
             "windows-x86_64.exe" => Some((FileKind::Exe, WINDOWS_HOST)),
+            "windows7-x86_64.zip" => Some((FileKind::App, WINDOWS7_HOST)),
+            "windows7-x86_64.exe" => Some((FileKind::Exe, WINDOWS7_HOST)),
             _ => None,
         };
     }
@@ -169,6 +177,9 @@ mod tests {
         assert_eq!(classify("rdesk-host_0.1.0_arm64.deb", v), None, "other version");
         assert_eq!(classify("rdesk-host-0.2.0-windows-x86_64.zip", v), Some((FileKind::App, WINDOWS_HOST)));
         assert_eq!(classify("rdesk-host-0.2.0-windows-x86_64.exe", v), Some((FileKind::Exe, WINDOWS_HOST)));
+        assert_eq!(classify("rdesk-host-0.2.0-windows7-x86_64.zip", v), Some((FileKind::App, WINDOWS7_HOST)));
+        assert_eq!(classify("rdesk-host-0.2.0-windows7-x86_64.exe", v), Some((FileKind::Exe, WINDOWS7_HOST)));
+        assert_eq!(classify("rdesk-0.2.0-windows7-x86_64.exe", v), None, "only the host is built for Windows 7");
         assert_eq!(classify("rdesk-host-0.2.0-linux-x86_64.tar.gz", v), None);
         assert_eq!(classify("rdesk-0.1.0-linux-x86_64.tar.gz", v), None, "other version");
         assert_eq!(classify("rdesk-0.2.0-windows-x86_64.tar.gz", v), None);

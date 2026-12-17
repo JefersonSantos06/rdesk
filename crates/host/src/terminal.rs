@@ -79,6 +79,15 @@ where
         write_msg(w, &TermHost::Error(why.into())).await?;
         return Ok(());
     }
+    // The terminal is a ConPTY, from Windows 10 1809; commands (Exec) need none.
+    if cfg!(target_vendor = "win7") {
+        let why = t!(
+            "Windows 7 has no terminal for rdesk (commands still run)",
+            "o Windows 7 não tem terminal para o rdesk (comandos continuam rodando)"
+        );
+        write_msg(w, &TermHost::Error(why.into())).await?;
+        return Ok(());
+    }
     let started = (|| {
         let pair = native_pty_system().openpty(size(cols, rows)).map_err(|e| anyhow!("opening a terminal: {e}"))?;
         let (name, cmd) = shell();

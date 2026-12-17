@@ -145,6 +145,26 @@ aguarda sua aprovação"** → **Revisar** → confira se o código é o mesmo �
 > `rdesk@rdesk.seu-dominio.com.exe` e rode `install --only-share --key …`; aí o código do
 > pedido aparece no app, aberto pelo menu Iniciar.
 
+#### Windows 7 (máquinas virtuais)
+
+Para uma VM com **Windows 7 SP1 de 64 bits** que só vai ser acessada (por exemplo, por
+agentes de IA testando um programa), há um `rdesk-host` próprio. Na página
+`https://rdesk.seu-dominio.com/download`, baixe o **rdesk-host para Windows 7** e instale do
+mesmo jeito, no PowerShell, com `install --key …`. Ele também se atualiza sozinho, sempre
+para a versão de Windows 7.
+
+O que muda nele:
+
+- a tela vem pelo GDI, mais lento que no Windows 10 (que usa a Desktop Duplication);
+- **não há terminal interativo** (a aba Terminal e o `shell_open` dos agentes); comandos
+  avulsos (`run_command`) funcionam;
+- os comandos rodam no **PowerShell 2.0** que vem no Windows 7. Para comandos de hoje
+  (`Invoke-WebRequest`, `ConvertTo-Json`…), instale o **WMF 5.1** na VM, que traz o
+  PowerShell 5.1;
+- a VM precisa confiar no certificado do seu servidor: um Windows 7 sem atualizações desde
+  2020 pode não ter as raízes de hoje. Se o host não conectar e o `host.log` falar em
+  certificado, atualize os certificados raiz da VM.
+
 **Linux** (Ubuntu 22.04+, Debian 12+, Raspberry Pi OS):
 
 1. Entre no computador com o **usuário da área de trabalho** (não como root), na sessão

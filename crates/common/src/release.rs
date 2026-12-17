@@ -46,9 +46,11 @@ pub fn file_for<'a>(
     m.files.iter().find(|f| f.kind == kind && f.platform == platform)
 }
 
-/// This build's platform as release files name it (`windows-x86_64`, `linux-aarch64`…).
+/// This build's platform as release files name it (`windows-x86_64`, `linux-aarch64`…;
+/// `windows7-x86_64` for the build for Windows 7).
 pub fn this_platform() -> String {
-    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    let os = if cfg!(target_vendor = "win7") { "windows7" } else { std::env::consts::OS };
+    format!("{os}-{}", std::env::consts::ARCH)
 }
 
 static HOST_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -64,7 +66,7 @@ pub fn is_host_only() -> bool {
 }
 
 /// The platform this program updates from: [`this_platform`], with `-host` for rdesk-host
-/// (`rdesk_proto::release::LINUX_HOST`, `WINDOWS_HOST`).
+/// (`rdesk_proto::release::LINUX_HOST`, `WINDOWS_HOST`, `WINDOWS7_HOST`).
 pub fn update_platform() -> String {
     if is_host_only() { format!("{}-host", this_platform()) } else { this_platform() }
 }

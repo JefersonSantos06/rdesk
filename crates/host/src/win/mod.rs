@@ -2,6 +2,7 @@
 //! it runs that way (following the sign-in/lock/UAC desktop, files as the signed-in user,
 //! the session notice).
 
+pub mod compat;
 pub mod desktop;
 pub mod dxgi;
 pub mod files;

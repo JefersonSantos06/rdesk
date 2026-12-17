@@ -2,7 +2,7 @@
 
 Acesso remoto pessoal em Rust, para substituir o AnyDesk: **QUIC com hole punching ([iroh](https://www.iroh.computer))** e um **servidor privado** seu (contas com Google/GitHub + 2FA, e o relay), autenticação com **chave SSH do 1Password** (ou senha forte guardada no 1Password) e reconexão automática. Nada a instalar à parte.
 
-- **Host** (máquina controlada): Windows, macOS, Linux (X11).
+- **Host** (máquina controlada): Windows, macOS, Linux (X11). Também Windows 7 SP1 (64 bits), só o host, para máquinas virtuais ([docs/guia/04-cenarios.md](docs/guia/04-cenarios.md#windows-7-máquinas-virtuais)).
 - **Cliente** (viewer): macOS, Linux, Windows, e o app do celular para **Android** e **iPhone** ([mobile/README.md](mobile/README.md)).
 - Tela + mouse + teclado, múltiplos monitores, área de transferência (textos e imagens) nos dois sentidos, envio/download de arquivos com retomada, terminal remoto.
 - Som do computador (Opus), o cursor de verdade dele (I, mãozinha, setas), túnel de portas (`rdesk tunnel -L 13389:localhost:3389`), ligar pela rede (Wake-on-LAN, por outro computador ligado na mesma rede), reiniciar (também em modo de segurança), bloquear o computador (agora ou ao fim da sessão), tela preta e bloqueio do teclado/mouse de lá, pedido de permissão opcional a quem estiver no computador, limites do que as sessões podem fazer nele, encerramento de sessões paradas e papel de parede escondido durante as sessões (Windows).
@@ -284,6 +284,7 @@ O agente só vê as ferramentas que algum computador da chave permite (quando is
 - Tela de bloqueio/UAC do Windows e Ctrl+Alt+Del: só com o serviço instalado.
 - Wayland: imagem e input vão pelo portal do desktop; na primeira conexão alguém no computador precisa permitir (depois a permissão fica guardada, no GNOME 46+ e no KDE Plasma 6.1+). Ainda não testado num desktop de verdade: se der problema, `RDESK_WAYLAND=0` volta ao X11.
 - O formato do cursor e o som vêm só de hosts Windows por enquanto (no Mac e no Linux o cursor local é uma seta e não há som); o app toca o som em qualquer sistema.
+- Windows 7: só o `rdesk-host`, com a tela pelo GDI e sem terminal interativo (comandos rodam); tela preta não existe lá.
 - Tela preta: Windows 10 2004 ou mais novo, com o serviço instalado; bloqueio do teclado/mouse e reiniciar: Windows com o serviço. Ctrl+Alt+Del no computador devolve o teclado e o mouse.
 - Captura: DXGI no Windows (GDI se não der: monitor girado, HDR); no Mac e no Linux X11 ainda `xcap` (~20–40 ms por quadro em 1080p); ScreenCaptureKit é o próximo passo.
 - H.264 por software (OpenH264); codificação por hardware (NVENC, Quick Sync, VideoToolbox) ainda não. O app do celular recebe os outros formatos, não o H.264.

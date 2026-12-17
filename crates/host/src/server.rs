@@ -326,9 +326,8 @@ pub fn load_auth_config(
 
 #[cfg(windows)]
 fn platform_init() {
-    use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
     // Without this Windows virtualizes coordinates and capture sizes on scaled displays.
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    crate::win::compat::set_dpi_aware();
 }
 
 #[cfg(not(windows))]

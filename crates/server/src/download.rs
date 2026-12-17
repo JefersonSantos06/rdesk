@@ -63,6 +63,13 @@ pub async fn page_handler(State(st): State<Shared>) -> Html<String> {
                  it installs the service, asks Windows for administrator rights and keeps itself up to date.</p>"
             ));
         }
+        if file(&m, FileKind::Exe, rdesk_proto::release::WINDOWS7_HOST).is_some() {
+            body.push_str(&format!(
+                "<p>The same for Windows 7 SP1 (64-bit), for virtual machines that are only accessed: \
+                 <a href=\"/download/windows7-host\">rdesk-host@{server}.exe for Windows 7</a>, installed the same way. \
+                 No interactive terminal there (commands still run).</p>"
+            ));
+        }
     } else if let Some(l) = link(FileKind::App, "windows-x86_64", "rdesk (zip)") {
         // Releases before the plain .exe: the zip, and type the server on the sign-in page.
         body.push_str(&format!(
@@ -120,6 +127,11 @@ pub async fn windows(State(st): State<Shared>) -> Response {
 /// only accessed), named after this server.
 pub async fn windows_host(State(st): State<Shared>) -> Response {
     exe_response(windows_exe(&st, rdesk_proto::release::WINDOWS_HOST, "rdesk-host").await)
+}
+
+/// `GET /download/windows7-host`: rdesk-host for Windows 7, named after this server.
+pub async fn windows7_host(State(st): State<Shared>) -> Response {
+    exe_response(windows_exe(&st, rdesk_proto::release::WINDOWS7_HOST, "rdesk-host").await)
 }
 
 fn exe_response(r: anyhow::Result<(Vec<u8>, String)>) -> Response {

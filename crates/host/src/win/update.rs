@@ -79,13 +79,30 @@ async fn prepare(offer: &UpdateOffer) -> Result<Option<PathBuf>> {
     ensure!(m.version == offer.version, "the signed manifest is for {}, not {}", m.version, offer.version);
     // rdesk-host updates to rdesk-host, the app to the app.
     let platform = rdesk_common::release::update_platform();
-    let file = file_for(&m, FileKind::App, &platform).ok_or_else(|| anyhow!("no {platform} file in {}", m.version))?;
+    // Windows 7 has no tar.exe to unpack the zip: its build updates from the .exe itself.
+    let kind = if cfg!(target_vendor = "win7") { FileKind::Exe } else { FileKind::App };
+    let file = file_for(&m, kind, &platform).ok_or_else(|| anyhow!("no {platform} file in {}", m.version))?;
     let data = download(&format!("{}{}", offer.download_base, file.name), file.size).await?;
     check_file(file, &data)?;
 
     std::fs::create_dir_all(&dir)?;
-    let zip = dir.join(&file.name);
-    std::fs::write(&zip, &data)?;
+    if kind == FileKind::Exe {
+        std::fs::write(dir.join("rdesk.exe"), &data)?;
+    } else {
+        unpack(&dir, &file.name, &data)?;
+    }
+    let exe = dir.join("rdesk.exe");
+    // It must say it is the version the manifest promises.
+    let out = rdesk_common::std_command(&exe).arg("--version").output().context("running the new program")?;
+    let says = String::from_utf8_lossy(&out.stdout);
+    ensure!(says.trim() == format!("rdesk {}", m.version), "the new program says {:?}", says.trim());
+    Ok(Some(exe))
+}
+
+/// Unpack the release's zip into `dir`.
+fn unpack(dir: &std::path::Path, name: &str, data: &[u8]) -> Result<()> {
+    let zip = dir.join(name);
+    std::fs::write(&zip, data)?;
     // Windows' own tar unpacks zip files.
     let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
         .join("System32")
@@ -94,16 +111,11 @@ async fn prepare(offer: &UpdateOffer) -> Result<Option<PathBuf>> {
         .arg("-xf")
         .arg(&zip)
         .arg("-C")
-        .arg(&dir)
+        .arg(dir)
         .output()
         .context("unpacking the update")?;
     ensure!(out.status.success(), "unpacking the update: {}", String::from_utf8_lossy(&out.stderr));
-    let exe = dir.join("rdesk.exe");
-    // It must say it is the version the manifest promises.
-    let out = rdesk_common::std_command(&exe).arg("--version").output().context("running the new program")?;
-    let says = String::from_utf8_lossy(&out.stdout);
-    ensure!(says.trim() == format!("rdesk {}", m.version), "the new program says {:?}", says.trim());
-    Ok(Some(exe))
+    Ok(())
 }
 
 /// The applier runs on its own: stopping the service stops this process.

@@ -20,7 +20,6 @@ use windows_sys::Win32::Graphics::Gdi::{
     SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowRect,
@@ -261,7 +260,7 @@ unsafe fn window_thread() {
             over_button: false,
             pressed: false,
         };
-        state.set_dpi(GetDpiForWindow(hwnd) as i32);
+        state.set_dpi(crate::win::compat::dpi_for_window(hwnd) as i32);
         STATE.with(|s| *s.borrow_mut() = Some(state));
         WINDOW.store(hwnd as isize, Ordering::Release);
         // A session may have started before the window existed.
