@@ -110,6 +110,11 @@ jobs:
           .github/scripts/glibc-max.sh target/release/rdesk
           cargo deb -p rdesk --variant host --no-build --output dist/
 
+      # The Mac sends its sound through ScreenCaptureKit (macOS 13+); linked weakly, or the app
+      # would not open on the macOS 11 and 12 it still supports.
+      - name: ScreenCaptureKit is weak-linked (the app opens on macOS 11 and 12)
+        if: matrix.part == 'app' && runner.os == 'macOS'
+        run: otool -l target/release/rdesk | grep -B2 -A3 ScreenCaptureKit | grep -q LC_LOAD_WEAK_DYLIB
       # macOS: rdesk.app, signed with rdesk's own certificate (not Apple's: the first launch
       # needs right-click → Open). Always the same certificate, so macOS keeps Screen Recording
       # and Accessibility across updates; signed ad hoc (a new identity each version, so the

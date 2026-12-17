@@ -51,6 +51,13 @@ jobs:
         run: |
           sudo apt-get install -y xvfb
           xvfb-run -a -s "-screen 0 1920x1080x24 -noreset" cargo test -p rdesk-client --lib extend::capture::x11 -- --ignored --test-threads=1
+      # The Mac sends its sound through ScreenCaptureKit (macOS 13+); linked weakly, or the app
+      # would not open on the macOS 11 and 12 it still supports.
+      - name: ScreenCaptureKit is weak-linked (the app opens on macOS 11 and 12)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build -p rdesk --bin rdesk
+          otool -l target/debug/rdesk | grep -B2 -A3 ScreenCaptureKit | grep -q LC_LOAD_WEAK_DYLIB
       - run: cargo build --release -p rdesk
       # The host alone (rdesk-host), and on Linux also built with no screen at all.
       - run: cargo clippy --locked -p rdesk --no-default-features --features screen -- -D warnings

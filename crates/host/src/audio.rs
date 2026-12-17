@@ -2,13 +2,17 @@
 //! play, captured on Windows with WASAPI loopback, encoded as Opus (20 ms packets at 48 kHz,
 //! stereo), like every other remote desktop. A phone app brings its own ([`set_source`]: what
 //! the phone plays, already Opus). On Linux the monitor of the default output comes from
-//! PulseAudio (or PipeWire's PulseAudio service). Elsewhere the feature is not offered yet.
+//! PulseAudio (or PipeWire's PulseAudio service), and on a Mac (macOS 13 and later) from
+//! ScreenCaptureKit. Elsewhere the feature is not offered yet.
 
 use std::sync::OnceLock;
 
 use anyhow::Result;
 use rdesk_common::t;
 use tokio::sync::mpsc;
+
+#[cfg(target_os = "macos")]
+mod mac;
 
 /// Sound from the program the host runs in: whether it can send it now, and its packets.
 #[derive(Clone, Copy)]
@@ -38,15 +42,23 @@ pub fn why_not() -> Option<String> {
         Some(s) if !(s.available)() => Some(t!("no sound to send now", "sem som para mandar agora").into()),
         Some(_) => None,
         None if cfg!(windows) => None,
+        #[cfg(target_os = "macos")]
+        None => (!macos_at_least(&mac::version(), 13)).then(|| t!("needs macOS 13", "precisa do macOS 13").into()),
         #[cfg(all(target_os = "linux", desktop))]
         None => {
             let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
             let found = sound_server(std::env::var_os("PULSE_SERVER").as_deref(), runtime.as_deref());
             (!found).then(|| t!("no sound server", "sem servidor de som").into())
         }
-        #[cfg(not(all(target_os = "linux", desktop)))]
+        #[cfg(not(any(target_os = "macos", all(target_os = "linux", desktop))))]
         None => Some(t!("this system does not send sound yet", "este sistema ainda não manda som").into()),
     }
+}
+
+/// Whether a macOS version ("15.1.1") is `major` or later.
+#[cfg(any(target_os = "macos", test))]
+fn macos_at_least(version: &str, major: u32) -> bool {
+    version.split('.').next().and_then(|m| m.parse::<u32>().ok()).is_some_and(|m| m >= major)
 }
 
 /// Whether this computer can send its sound.
@@ -282,7 +294,47 @@ fn capture(tx: mpsc::Sender<Vec<u8>>, ready: &std::sync::mpsc::Sender<Result<()>
     }
 }
 
-#[cfg(not(any(windows, all(target_os = "linux", desktop))))]
+/// What a Mac plays (macOS 13 and later; [`why_not`] says so before), through ScreenCaptureKit.
+#[cfg(target_os = "macos")]
+fn capture(tx: mpsc::Sender<Vec<u8>>, ready: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
+    let (raw_tx, raw_rx) = std::sync::mpsc::channel::<(Vec<f32>, usize, u32)>();
+    // Stopped when dropped, on return; it stays on this thread until then.
+    let _capture = mac::start(Box::new(move |data: &[f32], channels, rate| {
+        let _ = raw_tx.send((data.to_vec(), channels, rate));
+    }))?;
+    let _ = ready.send(Ok(()));
+    tracing::info!("sending sound (ScreenCaptureKit)");
+
+    let mut enc = Encoder::new()?;
+    let mut resampler = Resampler::new(RATE, RATE);
+    let (mut stereo, mut resampled) = (Vec::new(), Vec::new());
+    loop {
+        if tx.is_closed() {
+            return Ok(());
+        }
+        let (data, channels, rate) = match raw_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(d) => d,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            // The system stopped the capture.
+            Err(_) => return Ok(()),
+        };
+        if rate != resampler.from {
+            resampler = Resampler::new(rate, RATE);
+        }
+        stereo.clear();
+        to_stereo(&data, channels, &mut stereo);
+        resampled.clear();
+        resampler.run(&stereo, &mut resampled);
+        for p in enc.push(&resampled)? {
+            // Full: the client is behind; this packet is dropped rather than delayed.
+            if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(p) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", desktop))))]
 fn capture(_: mpsc::Sender<Vec<u8>>, _: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
     anyhow::bail!("sound is only sent from Windows computers for now")
 }
@@ -328,6 +380,14 @@ mod tests {
         let mut d = opus::Decoder::new(RATE, opus::Channels::Stereo).unwrap();
         let mut pcm = vec![0f32; FRAME * 2];
         assert_eq!(d.decode_float(&packets[1], &mut pcm, false).unwrap(), FRAME);
+    }
+
+    #[test]
+    fn the_mac_version_is_read() {
+        assert!(!macos_at_least("12.7.4", 13));
+        assert!(macos_at_least("13.0", 13));
+        assert!(macos_at_least("15.1.1", 13));
+        assert!(!macos_at_least("", 13));
     }
 
     #[cfg(all(target_os = "linux", desktop))]

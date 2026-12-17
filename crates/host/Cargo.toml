@@ -45,6 +45,16 @@ ndk = { version = "0.9", default-features = false, features = ["media", "api-lev
 # Windows injects input with SendInput directly (scancodes), so enigo is only for macOS/Linux.
 [target.'cfg(target_os = "macos")'.dependencies]
 enigo = "0.6"
+# Sound (macOS 13+): ScreenCaptureKit, weak-linked by the app so it still opens on macOS 11
+# and 12. The objc2 family is the one xcap already uses.
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "block2", "dispatch2", "objc2-core-media", "SCShareableContent", "SCStream"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "objc2", "CMSampleBuffer", "CMBlockBuffer", "CMFormatDescription", "CMTime", "objc2-core-audio-types"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSArray", "NSProcessInfo", "NSString"] }
+block2 = "0.6"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 
 # Linux with the `screen` feature: the same as above, plus Wayland (screen and input through
 # the desktop portal, frames over PipeWire) and X11's Caps Lock and Num Lock.
