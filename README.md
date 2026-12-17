@@ -2,7 +2,7 @@
 
 Acesso remoto pessoal em Rust, para substituir o AnyDesk: **QUIC com hole punching ([iroh](https://www.iroh.computer))** e um **servidor privado** seu (contas com Google/GitHub + 2FA, e o relay), autenticação com **chave SSH do 1Password** (ou senha forte guardada no 1Password) e reconexão automática. Nada a instalar à parte.
 
-- **Host** (máquina controlada): Windows, macOS, Linux (X11). Também Windows 7 SP1 (64 bits), só o host, para máquinas virtuais ([docs/guia/04-cenarios.md](docs/guia/04-cenarios.md#windows-7-máquinas-virtuais)).
+- **Host** (máquina controlada): Windows, macOS, Linux (X11). Também Windows 7 SP1 (64 e 32 bits), só o host, para máquinas virtuais ([docs/guia/04-cenarios.md](docs/guia/04-cenarios.md#windows-7-máquinas-virtuais)).
 - **Cliente** (viewer): macOS, Linux, Windows, e o app do celular para **Android** e **iPhone** ([mobile/README.md](mobile/README.md)).
 - Tela + mouse + teclado, múltiplos monitores, área de transferência (textos e imagens) nos dois sentidos, envio/download de arquivos com retomada, terminal remoto.
 - Som do computador (Opus), o cursor de verdade dele (I, mãozinha, setas), túnel de portas (`rdesk tunnel -L 13389:localhost:3389`), ligar pela rede (Wake-on-LAN, por outro computador ligado na mesma rede), reiniciar (também em modo de segurança), bloquear o computador (agora ou ao fim da sessão), tela preta e bloqueio do teclado/mouse de lá, pedido de permissão opcional a quem estiver no computador, limites do que as sessões podem fazer nele, encerramento de sessões paradas e papel de parede escondido durante as sessões (Windows).

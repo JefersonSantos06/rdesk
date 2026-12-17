@@ -193,11 +193,19 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # rdesk-host for Windows 7 SP1 (VMs that are only accessed). Rust's x86_64-pc-windows-msvc
-  # needs Windows 10, so this is x86_64-win7-windows-msvc: tier 3, built with a pinned nightly
-  # and -Zbuild-std; its flags are in .cargo/config.toml. The .exe is the download and what its
-  # service updates from (Windows 7 has no tar.exe for the zip).
+  # rdesk-host for Windows 7 SP1 (VMs that are only accessed), 64 and 32 bits. Rust's
+  # *-pc-windows-msvc need Windows 10, so these are x86_64-/i686-win7-windows-msvc: tier 3,
+  # built with a pinned nightly and -Zbuild-std; their flags are in .cargo/config.toml. The
+  # .exe is the download and what its service updates from (Windows 7 has no tar.exe for the zip).
   windows7:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-win7-windows-msvc
+          - arch: x86
+            target: i686-win7-windows-msvc
     runs-on: windows-latest
     defaults:
       run:
@@ -206,7 +214,8 @@ jobs:
     # rust-toolchain's own `toolchain` (and the build scripts' TARGET) would be overwritten.
     env:
       NIGHTLY: nightly-2026-12-15
-      WIN7_TARGET: x86_64-win7-windows-msvc
+      WIN7_TARGET: ${{ matrix.target }}
+      WIN7_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v6
       - name: The tag matches the workspace version
@@ -223,8 +232,8 @@ jobs:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
         with:
-          key: windows7
-      - name: Build rdesk-host for Windows 7
+          key: windows7-${{ matrix.arch }}
+      - name: Build rdesk-host for Windows 7 (${{ matrix.arch }})
         run: >-
           cargo +$NIGHTLY build --release --locked -p rdesk --no-default-features --features screen
           --target $WIN7_TARGET -Zbuild-std=std,panic_abort
@@ -234,11 +243,11 @@ jobs:
       - name: Package
         run: |
           mkdir dist
-          7z a "dist/rdesk-host-$VERSION-windows7-x86_64.zip" "./target/$WIN7_TARGET/release/rdesk.exe"
-          cp "target/$WIN7_TARGET/release/rdesk.exe" "dist/rdesk-host-$VERSION-windows7-x86_64.exe"
+          7z a "dist/rdesk-host-$VERSION-windows7-$WIN7_ARCH.zip" "./target/$WIN7_TARGET/release/rdesk.exe"
+          cp "target/$WIN7_TARGET/release/rdesk.exe" "dist/rdesk-host-$VERSION-windows7-$WIN7_ARCH.exe"
       - uses: actions/upload-artifact@v6
         with:
-          name: dist-windows7-x86_64-host
+          name: dist-windows7-${{ matrix.arch }}-host
           path: dist/*
           if-no-files-found: error
 

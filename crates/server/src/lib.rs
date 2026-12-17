@@ -49,6 +49,7 @@ pub fn router(st: Shared) -> Router {
         .route("/download/windows", get(download::windows))
         .route("/download/windows-host", get(download::windows_host))
         .route("/download/windows7-host", get(download::windows7_host))
+        .route("/download/windows7-x86-host", get(download::windows7_x86_host))
         .route("/install.sh", get(download::install_sh))
         .route(paths::PATH_INFO, get(api::info))
         .route(paths::PATH_TOKEN, post(api::token))

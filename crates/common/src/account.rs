@@ -405,7 +405,9 @@ pub fn install_crypto() {
 
 /// An HTTPS client builder with rdesk's user agent. The system's certificate store checks
 /// the server, except on Android: reaching it there needs the app's Java side, so the
-/// Mozilla roots built into the app are used instead.
+/// Mozilla roots built into the app are used instead. On Windows 7 the system checks it
+/// with the Mozilla roots added: one without updates since 2020 has no root for Let's
+/// Encrypt, and would refuse most servers.
 pub fn http_client() -> reqwest::ClientBuilder {
     install_crypto();
     let b = reqwest::Client::builder().user_agent(concat!("rdesk/", env!("CARGO_PKG_VERSION")));
@@ -415,7 +417,30 @@ pub fn http_client() -> reqwest::ClientBuilder {
         let tls = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
         b.tls_backend_preconfigured(tls)
     };
+    #[cfg(target_vendor = "win7")]
+    let b = match win7_tls() {
+        Ok(tls) => b.tls_backend_preconfigured(tls),
+        Err(e) => {
+            tracing::warn!("built-in certificate roots unavailable, using the system's only: {e}");
+            b
+        }
+    };
     b
+}
+
+/// Windows 7: the system's certificate check, with the Mozilla roots as extra roots.
+#[cfg(target_vendor = "win7")]
+fn win7_tls() -> Result<rustls::ClientConfig> {
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = rustls_platform_verifier::Verifier::new_with_extra_roots(
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned(),
+        provider.clone(),
+    )?;
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
+        .with_no_client_auth())
 }
 
 /// `https://host` from what the user typed (`host`, `host:port`, a URL).

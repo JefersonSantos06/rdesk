@@ -63,11 +63,24 @@ pub async fn page_handler(State(st): State<Shared>) -> Html<String> {
                  it installs the service, asks Windows for administrator rights and keeps itself up to date.</p>"
             ));
         }
-        if file(&m, FileKind::Exe, rdesk_proto::release::WINDOWS7_HOST).is_some() {
+        let win7_64 = file(&m, FileKind::Exe, rdesk_proto::release::WINDOWS7_HOST).is_some();
+        let win7_32 = file(&m, FileKind::Exe, rdesk_proto::release::WINDOWS7_X86_HOST).is_some();
+        if win7_64 || win7_32 {
+            let mut links = Vec::new();
+            if win7_64 {
+                links.push(format!(
+                    "<a href=\"/download/windows7-host\">rdesk-host@{server}.exe for Windows 7, 64-bit</a>"
+                ));
+            }
+            if win7_32 {
+                links.push(format!(
+                    "<a href=\"/download/windows7-x86-host\">rdesk-host@{server}.exe for Windows 7, 32-bit</a>"
+                ));
+            }
             body.push_str(&format!(
-                "<p>The same for Windows 7 SP1 (64-bit), for virtual machines that are only accessed: \
-                 <a href=\"/download/windows7-host\">rdesk-host@{server}.exe for Windows 7</a>, installed the same way. \
-                 No interactive terminal there (commands still run).</p>"
+                "<p>The same for Windows 7 SP1, for virtual machines that are only accessed: {}, installed the same way. \
+                 No interactive terminal there (commands still run).</p>",
+                links.join(" or ")
             ));
         }
     } else if let Some(l) = link(FileKind::App, "windows-x86_64", "rdesk (zip)") {
@@ -129,9 +142,14 @@ pub async fn windows_host(State(st): State<Shared>) -> Response {
     exe_response(windows_exe(&st, rdesk_proto::release::WINDOWS_HOST, "rdesk-host").await)
 }
 
-/// `GET /download/windows7-host`: rdesk-host for Windows 7, named after this server.
+/// `GET /download/windows7-host`: rdesk-host for 64-bit Windows 7, named after this server.
 pub async fn windows7_host(State(st): State<Shared>) -> Response {
     exe_response(windows_exe(&st, rdesk_proto::release::WINDOWS7_HOST, "rdesk-host").await)
+}
+
+/// `GET /download/windows7-x86-host`: rdesk-host for 32-bit Windows 7, named after this server.
+pub async fn windows7_x86_host(State(st): State<Shared>) -> Response {
+    exe_response(windows_exe(&st, rdesk_proto::release::WINDOWS7_X86_HOST, "rdesk-host").await)
 }
 
 fn exe_response(r: anyhow::Result<(Vec<u8>, String)>) -> Response {

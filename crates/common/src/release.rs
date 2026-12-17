@@ -47,7 +47,7 @@ pub fn file_for<'a>(
 }
 
 /// This build's platform as release files name it (`windows-x86_64`, `linux-aarch64`…;
-/// `windows7-x86_64` for the build for Windows 7).
+/// `windows7-x86_64` and `windows7-x86` for the builds for Windows 7).
 pub fn this_platform() -> String {
     let os = if cfg!(target_vendor = "win7") { "windows7" } else { std::env::consts::OS };
     format!("{os}-{}", std::env::consts::ARCH)
@@ -66,7 +66,7 @@ pub fn is_host_only() -> bool {
 }
 
 /// The platform this program updates from: [`this_platform`], with `-host` for rdesk-host
-/// (`rdesk_proto::release::LINUX_HOST`, `WINDOWS_HOST`, `WINDOWS7_HOST`).
+/// (`rdesk_proto::release::LINUX_HOST`, `WINDOWS_HOST`, `WINDOWS7_HOST`, `WINDOWS7_X86_HOST`).
 pub fn update_platform() -> String {
     if is_host_only() { format!("{}-host", this_platform()) } else { this_platform() }
 }

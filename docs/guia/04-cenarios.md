@@ -147,11 +147,16 @@ aguarda sua aprovação"** → **Revisar** → confira se o código é o mesmo �
 
 #### Windows 7 (máquinas virtuais)
 
-Para uma VM com **Windows 7 SP1 de 64 bits** que só vai ser acessada (por exemplo, por
+Para uma VM com **Windows 7 SP1** (64 ou 32 bits) que só vai ser acessada (por exemplo, por
 agentes de IA testando um programa), há um `rdesk-host` próprio. Na página
-`https://rdesk.seu-dominio.com/download`, baixe o **rdesk-host para Windows 7** e instale do
-mesmo jeito, no PowerShell, com `install --key …`. Ele também se atualiza sozinho, sempre
-para a versão de Windows 7.
+`https://rdesk.seu-dominio.com/download`, baixe o **rdesk-host para Windows 7** de 64 ou de
+32 bits, conforme o Windows da VM, e instale do mesmo jeito, no PowerShell, com
+`install --key …`. Ele também se atualiza sozinho, sempre para a versão de Windows 7.
+
+O navegador que vem no Windows 7 costuma não abrir sites HTTPS de hoje: se a página não
+abrir na VM, baixe o arquivo em outro computador e copie para a VM, sem mudar o nome dele
+(o nome diz qual é o servidor). Depois de instalado, o programa fica em
+`C:\Program Files\rdesk\rdesk.exe` (não entra no PATH).
 
 O que muda nele:
 
@@ -161,9 +166,13 @@ O que muda nele:
 - os comandos rodam no **PowerShell 2.0** que vem no Windows 7. Para comandos de hoje
   (`Invoke-WebRequest`, `ConvertTo-Json`…), instale o **WMF 5.1** na VM, que traz o
   PowerShell 5.1;
-- a VM precisa confiar no certificado do seu servidor: um Windows 7 sem atualizações desde
-  2020 pode não ter as raízes de hoje. Se o host não conectar e o `host.log` falar em
-  certificado, atualize os certificados raiz da VM.
+- o certificado do servidor: um Windows 7 sem atualizações desde 2020 não tem as raízes de
+  hoje (a da Let's Encrypt, por exemplo), então o host para Windows 7 já traz as raízes
+  atuais e não pede nada na VM. Na versão 0.14.0 ainda não trazia: se o `host.log` falar em
+  `UnknownIssuer`, baixe o host de novo e rode o mesmo `install --key …` (ele não chega ao
+  servidor para se atualizar sozinho), ou instale a raiz na VM
+  (`certutil -addstore Root isrgrootx1.der`, com o arquivo de
+  `https://letsencrypt.org/certs/isrgrootx1.der`).
 
 **Linux** (Ubuntu 22.04+, Debian 12+, Raspberry Pi OS):
 

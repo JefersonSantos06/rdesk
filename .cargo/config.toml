@@ -1,5 +1,6 @@
-# rdesk-host for Windows 7 (VMs that are only accessed). The target is tier 3: nightly with
-# -Zbuild-std, see .github/workflows/release.yml and docs/RELEASE.md.
+# rdesk-host for Windows 7 (VMs that are only accessed), 64 and 32 bits. The targets are
+# tier 3: nightly with -Zbuild-std, see .github/workflows/release.yml and docs/RELEASE.md.
+# The same flags for both: keep the two lists alike.
 [target.x86_64-win7-windows-msvc]
 rustflags = [
     # No Visual C++ runtime or Universal CRT to install on the VM.
@@ -8,6 +9,15 @@ rustflags = [
     "--cfg", "windows_slim_errors",
     # Missing on Windows 7, or missing functions there: loaded when first used, and
     # crates/rdesk/src/win7.rs stands in for them.
+    "-C", "link-arg=/DELAYLOAD:combase.dll",
+    "-C", "link-arg=/DELAYLOAD:mmdevapi.dll",
+    "-C", "link-arg=delayimp.lib",
+]
+
+[target.i686-win7-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "--cfg", "windows_slim_errors",
     "-C", "link-arg=/DELAYLOAD:combase.dll",
     "-C", "link-arg=/DELAYLOAD:mmdevapi.dll",
     "-C", "link-arg=delayimp.lib",

@@ -93,6 +93,7 @@ kernel32.dll!CreatePipe
 kernel32.dll!CreateProcessW
 kernel32.dll!CreateThread
 kernel32.dll!CreateWaitableTimerExW
+kernel32.dll!DecodePointer
 kernel32.dll!DeleteCriticalSection
 kernel32.dll!DeleteFileW
 kernel32.dll!DisconnectNamedPipe
@@ -165,6 +166,8 @@ kernel32.dll!HeapAlloc
 kernel32.dll!HeapFree
 kernel32.dll!HeapReAlloc
 kernel32.dll!HeapSize
+kernel32.dll!InitOnceBeginInitialize
+kernel32.dll!InitOnceComplete
 kernel32.dll!InitializeCriticalSection
 kernel32.dll!InitializeCriticalSectionAndSpinCount
 kernel32.dll!InitializeCriticalSectionEx
@@ -199,6 +202,7 @@ kernel32.dll!RemoveDirectoryW
 kernel32.dll!RtlCaptureContext
 kernel32.dll!RtlLookupFunctionEntry
 kernel32.dll!RtlPcToFileHeader
+kernel32.dll!RtlUnwind
 kernel32.dll!RtlUnwindEx
 kernel32.dll!RtlVirtualUnwind
 kernel32.dll!SetConsoleCtrlHandler

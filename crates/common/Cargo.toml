@@ -64,6 +64,12 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 webpki-roots = "1"
 ndk = { version = "0.9", default-features = false, features = ["media", "nativewindow", "api-level-26"] }
 
+# Windows 7: the system's check plus the Mozilla roots built in (see `account::http_client`).
+# A Windows 7 without updates has no root for Let's Encrypt (ISRG Root X1).
+[target.'cfg(target_vendor = "win7")'.dependencies]
+rustls-platform-verifier = "0.7"
+webpki-root-certs = "1"
+
 [dev-dependencies]
 tempfile = "3"
 # An in-process relay for the end-to-end tests.

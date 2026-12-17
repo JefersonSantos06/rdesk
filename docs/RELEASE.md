@@ -12,6 +12,7 @@ Cada versão é um GitHub Release com os binários e um `release.json` assinado.
 | `rdesk-host_<versão>_amd64.deb`, `…_arm64.deb` | Só o host (sem o app), para um computador só acessado; num servidor sem display, terminal, arquivos e túneis. Atualiza para o próprio pacote (plataformas `linux-x86_64-host`, `linux-aarch64-host` no `release.json`) |
 | `rdesk-host-<versão>-windows-x86_64.exe`, `.zip` | Só o host para Windows: o `.exe` é o download (`rdesk-host@servidor.exe`, que instala o serviço), o `.zip` é de onde o serviço se atualiza (plataforma `windows-x86_64-host`) |
 | `rdesk-host-<versão>-windows7-x86_64.exe`, `.zip` | Só o host para Windows 7 SP1 (64 bits), para máquinas virtuais só acessadas. O `.exe` é o download e também de onde o serviço se atualiza (o Windows 7 não tem `tar.exe` para abrir o zip); plataforma `windows7-x86_64-host` |
+| `rdesk-host-<versão>-windows7-x86.exe`, `.zip` | O mesmo para Windows 7 SP1 de 32 bits; plataforma `windows7-x86-host` |
 | `rdesk-<versão>-macos-aarch64.tar.gz` | O `rdesk.app` para Mac com Apple Silicon (assinado com o certificado próprio do rdesk, não o da Apple: na primeira vez, o macOS 15 em diante só abre por *Ajustes → Privacidade e Segurança → Abrir mesmo assim*) |
 | `rdesk-<versão>-android.apk` | O app do celular para Android (assinado com a chave de release do Android) |
 | `rdesk-<versão>-ios.ipa` | O app para iPhone, **sem assinatura**: o Sideloadly ou o AltStore assinam com o seu Apple ID ao instalar ([mobile/README.md](../mobile/README.md)) |
@@ -25,7 +26,7 @@ O Linux manda o som do computador pelo PulseAudio ou pelo serviço PulseAudio do
 
 Como host, o Mac manda o som do computador do macOS 13 em diante (ScreenCaptureKit), com a mesma permissão de Gravação de Tela; o app liga o ScreenCaptureKit de forma fraca (*weak link*, conferido pelo CI com `otool`) e continua abrindo no macOS 11 e 12.
 
-O Rust só gera programas para Windows 10 ou mais novo no alvo de sempre (`x86_64-pc-windows-msvc`). O host para Windows 7 sai do alvo `x86_64-win7-windows-msvc`, que é tier 3: o job `windows7` do Release compila com um nightly fixo (`NIGHTLY` no job) e `-Zbuild-std`, com as flags de `.cargo/config.toml` (CRT estático, `windows_slim_errors`, `combase.dll` e `mmdevapi.dll` carregadas só quando usadas, com `crates/rdesk/src/win7.rs` no lugar do que falta). Depois ele confere cada função que o `.exe` importa contra `.github/scripts/win7-imports.txt`, a lista das que existem no Windows 7: uma função nova (vinda de uma dependência atualizada, por exemplo) faz o Release falhar em vez de gerar um programa que não abre lá. Se for uma função que o Windows 7 tem (confira o *Minimum supported client* na página da Microsoft), acrescente com `python .github/scripts/win7-imports.py <rdesk.exe> .github/scripts/win7-imports.txt --write`. Para compilar à mão:
+O Rust só gera programas para Windows 10 ou mais novo no alvo de sempre (`x86_64-pc-windows-msvc`). O host para Windows 7 sai dos alvos `x86_64-win7-windows-msvc` (64 bits) e `i686-win7-windows-msvc` (32 bits), que são tier 3: o job `windows7` do Release compila os dois com um nightly fixo (`NIGHTLY` no job) e `-Zbuild-std`, com as flags de `.cargo/config.toml` (CRT estático, `windows_slim_errors`, `combase.dll` e `mmdevapi.dll` carregadas só quando usadas, com `crates/rdesk/src/win7.rs` no lugar do que falta). Depois ele confere cada função que o `.exe` importa contra `.github/scripts/win7-imports.txt`, a lista das que existem no Windows 7, a mesma para os dois: uma função nova (vinda de uma dependência atualizada, por exemplo) faz o Release falhar em vez de gerar um programa que não abre lá. Se for uma função que o Windows 7 tem (confira o *Minimum supported client* na página da Microsoft), acrescente com `python .github/scripts/win7-imports.py <rdesk.exe> .github/scripts/win7-imports.txt --write`. Para compilar à mão:
 
 ```powershell
 rustup toolchain install nightly-2026-12-15 --profile minimal --component rust-src
@@ -35,7 +36,9 @@ rustup toolchain install nightly-2026-12-15 --profile minimal --component rust-s
 cargo +nightly-2026-12-15 build --release --locked -p rdesk --no-default-features --features screen --target x86_64-win7-windows-msvc -Zbuild-std=std,panic_abort
 ```
 
-No Windows 7 a tela vem pelo GDI (a Desktop Duplication é do Windows 8), o som pelo alto-falante que é o padrão quando a sessão começa, e não há terminal interativo (o ConPTY é do Windows 10 1809); comandos (`run_command` dos agentes) rodam no PowerShell 2.0 que vem nele, ou no 5.1 com o WMF 5.1 instalado.
+Para 32 bits, troque o alvo por `i686-win7-windows-msvc`.
+
+No Windows 7 a tela vem pelo GDI (a Desktop Duplication é do Windows 8), o som pelo alto-falante que é o padrão quando a sessão começa, e não há terminal interativo (o ConPTY é do Windows 10 1809); comandos (`run_command` dos agentes) rodam no PowerShell 2.0 que vem nele, ou no 5.1 com o WMF 5.1 instalado. Um Windows 7 sem atualizações desde 2020 não tem a raiz da Let's Encrypt (ISRG Root X1): o host para Windows 7 confere o certificado do servidor pelo Windows com as raízes da Mozilla (`webpki-root-certs`) somadas às do sistema, e o relay já usa as da Mozilla em todo lugar.
 
 ## Configuração (uma vez)
 
