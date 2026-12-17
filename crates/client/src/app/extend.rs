@@ -67,9 +67,15 @@ impl Saved {
 
     /// Remembers who listens (`None`: nobody), keeping the rest of the saved file.
     pub(super) fn set_listener(at: Option<HostId>) -> Result<()> {
-        let mut saved = Self::load();
+        Self::with_listener(config::load_toml(EXTEND_CONFIG), at)?.save()
+    }
+
+    /// `loaded` with the listener set; a file that exists but cannot be read is an error, so
+    /// it is never overwritten with an empty arrangement (a missing one starts empty).
+    fn with_listener(loaded: Result<Saved>, at: Option<HostId>) -> Result<Saved> {
+        let mut saved = loaded?;
         saved.listener = at.as_ref().map(format_host_id);
-        saved.save()
+        Ok(saved)
     }
 
     /// Where `host` was placed.
@@ -206,6 +212,13 @@ pub(super) fn decide(mail: &GroupMail, running: Option<u64>, ended: &[u64], me: 
         GroupMsg::Listen { id, at } => Decision::Heard(*id, *at),
         _ => Decision::Ignore,
     }
+}
+
+/// Whether the listener `decision` carries is written to the saved arrangement: only for the
+/// running group when this account started it. What came from a group not joined (yet), or
+/// someone else's, is kept in memory only.
+pub(super) fn saves_listener(decision: &Decision, owner: Option<i64>, user: Option<i64>) -> bool {
+    matches!(decision, Decision::ToGroup(GroupMsg::Listen { .. })) && owner.is_some() && owner == user
 }
 
 /// How long this computer stays in a group no other computer of it is connected to (missed
@@ -412,7 +425,10 @@ impl Extend {
             let ended: Vec<u64> = self.ended.iter().map(|(id, _)| *id).collect();
             match decide(&m, running, &ended, here.me, here.user) {
                 Decision::ToGroup(msg) => {
-                    if let GroupMsg::Listen { at, .. } = &msg {
+                    let owner = self.running.as_ref().and_then(|r| r.state().owner);
+                    if let (true, GroupMsg::Listen { at, .. }) =
+                        (saves_listener(&Decision::ToGroup(msg.clone()), owner, here.user), &msg)
+                    {
                         let _ = Saved::set_listener(*at);
                     }
                     if let Some(r) = &self.running {
@@ -438,7 +454,6 @@ impl Extend {
                 }
                 Decision::Heard(id, at) => {
                     self.heard = Some((id, at));
-                    let _ = Saved::set_listener(at);
                 }
                 Decision::Ignore => {}
             }
@@ -622,6 +637,24 @@ mod tests {
     }
 
     const B: HostId = [8; 32];
+
+    #[test]
+    fn only_the_own_running_groups_listener_is_saved() {
+        let listen = Decision::ToGroup(GroupMsg::Listen { id: 3, at: Some(B) });
+        assert!(saves_listener(&listen, Some(7), Some(7)));
+        assert!(!saves_listener(&listen, Some(9), Some(7)), "someone else's group");
+        assert!(!saves_listener(&listen, None, Some(7)));
+        assert!(!saves_listener(&listen, Some(7), None));
+        assert!(!saves_listener(&Decision::Heard(3, Some(B)), Some(7), Some(7)), "not joined yet");
+    }
+
+    #[test]
+    fn an_unreadable_arrangement_is_not_overwritten() {
+        let bad: Result<Saved> = toml::from_str::<Saved>("places = 3").map_err(Into::into);
+        assert!(Saved::with_listener(bad, Some(B)).is_err());
+        let set = Saved::with_listener(Ok(Saved::default()), Some(B)).unwrap();
+        assert_eq!(set.listener, Some(format_host_id(&B)));
+    }
 
     #[test]
     fn a_listen_for_the_running_group_goes_to_it() {
