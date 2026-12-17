@@ -188,7 +188,8 @@ async fn a_group_crosses_to_a_real_host_and_back() {
     let before = host.status().group_mail.len();
     let running = driver::start(setup(Ok(Arc::new(Refuses))), &tokio::runtime::Handle::current()).unwrap();
     assert!(until(Duration::from_secs(30), || host.status().group_mail.len() > before).await);
-    assert_eq!(host.status().group_mail.last().unwrap().msg, GroupMsg::Start(plan.clone()));
+    // The Start comes first; who listens (nobody) follows it.
+    assert_eq!(host.status().group_mail[before].msg, GroupMsg::Start(plan.clone()));
     assert!(!running.state().leading);
     running.quit();
     host.shutdown().await;
