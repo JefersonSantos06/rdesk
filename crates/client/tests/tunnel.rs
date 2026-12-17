@@ -17,6 +17,10 @@ fn free_tcp_port() -> u16 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tunnel_carries_a_tcp_connection() {
+    // Shown when the test fails: why a session ended, the host's side of it, the paths under it.
+    let filter = std::env::var("RUST_LOG")
+        .unwrap_or_else(|_| "rdesk_core=debug,rdesk_host=debug,rdesk_common=debug,iroh::_events=debug".into());
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_test_writer().try_init();
     let dir = tempfile::tempdir().unwrap();
     // SAFETY: the only test in this binary; set before any thread reads the environment.
     unsafe { std::env::set_var("RDESK_CONFIG_DIR", dir.path()) };
@@ -69,12 +73,28 @@ async fn a_tunnel_carries_a_tcp_connection() {
         audio: None,
         group: false,
     };
+    // What the session said, shown when the test fails: a tunnel that could not open says why
+    // only in a notice.
+    let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let t0 = Instant::now();
+    let heard = said.clone();
     let handle = conn::spawn(opts, move |ev| {
         if let UiEvent::PasswordNeeded { reply, .. } = &ev {
             reply.send(Some(PasswordAnswer { password: zeroize::Zeroizing::new(PASSWORD.into()), remember: false }));
         }
+        let line = match &ev {
+            UiEvent::Status(s) => Some(format!("status: {s}")),
+            UiEvent::Notice(n) => Some(format!("notice: {n}")),
+            UiEvent::Reconnecting { reason, attempt } => Some(format!("reconnecting ({attempt}): {reason}")),
+            UiEvent::Fatal(m) => Some(format!("fatal: {m}")),
+            _ => None,
+        };
+        if let Some(line) = line {
+            heard.lock().unwrap().push(format!("{:>5} ms {line}", t0.elapsed().as_millis()));
+        }
         let _ = tx.send(ev);
     });
+    let said = move || said.lock().unwrap().join("\n");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         assert!(Instant::now() < deadline, "not connected");
@@ -95,10 +115,18 @@ async fn a_tunnel_carries_a_tcp_connection() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let mut s = s.expect("the tunnel's port never opened");
+    let mut s = s.unwrap_or_else(|| panic!("the tunnel's port never opened; the session said:\n{}", said()));
     s.write_all(b"hello through the tunnel").await.unwrap();
     let mut buf = [0u8; 24];
-    tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut buf)).await.expect("no echo").unwrap();
+    match tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut buf)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            // Give a notice sent as the connection was dropped the time to arrive.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            panic!("the tunnel's connection failed ({e}); the session said:\n{}", said());
+        }
+        Err(_) => panic!("no echo; the session said:\n{}", said()),
+    }
     assert_eq!(&buf, b"hello through the tunnel");
 
     handle.cmd.send(conn::Cmd::Quit).unwrap();
