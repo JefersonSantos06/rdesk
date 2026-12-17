@@ -39,12 +39,20 @@ pub fn map(code: KeyCode) -> Option<Key> {
     )
 }
 
+/// A low-level keyboard hook's scan code and extended flag → the code winit knows.
+/// The hook flags the right Shift (0x36) as extended, which no keyboard sends and winit
+/// does not know: taken as it comes, the right Shift was lost.
+#[cfg(windows)]
+pub fn windows_scan_code(scan: u32, extended: bool) -> u32 {
+    if extended && scan != 0x36 { scan | 0xE000 } else { scan }
+}
+
 /// A Windows keyboard's set-1 scan code (`extended`: the 0xE0 prefix) → protocol key.
 #[cfg(windows)]
 pub fn from_windows_scan(scan: u32, extended: bool) -> Option<Key> {
     use egui_winit::winit::keyboard::PhysicalKey;
     use egui_winit::winit::platform::scancode::PhysicalKeyExtScancode as _;
-    match PhysicalKey::from_scancode(scan | if extended { 0xE000 } else { 0 }) {
+    match PhysicalKey::from_scancode(windows_scan_code(scan, extended)) {
         PhysicalKey::Code(code) => map(code),
         PhysicalKey::Unidentified(_) => None,
     }
@@ -171,6 +179,9 @@ mod tests {
         assert_eq!(from_windows_scan(0x4B, true), Some(Key::ArrowLeft));
         assert_eq!(from_windows_scan(0x5B, true), Some(Key::MetaLeft));
         assert_eq!(from_windows_scan(0x1D, true), Some(Key::ControlRight));
+        assert_eq!(from_windows_scan(0x36, false), Some(Key::ShiftRight));
+        // A low-level keyboard hook flags the right Shift as extended; it is still the right Shift.
+        assert_eq!(from_windows_scan(0x36, true), Some(Key::ShiftRight));
     }
 
     #[cfg(target_os = "macos")]

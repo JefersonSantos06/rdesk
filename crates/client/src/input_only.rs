@@ -917,9 +917,9 @@ mod hook {
             let k = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
             // Keys other programs (or rdesk's own host) type go through as they are.
             if k.flags & LLKHF_INJECTED == 0 {
-                let ext = if k.flags & LLKHF_EXTENDED != 0 { 0xE000 } else { 0 };
+                let scan = crate::keys::windows_scan_code(k.scanCode, k.flags & LLKHF_EXTENDED != 0);
                 let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-                if let PhysicalKey::Code(code) = PhysicalKey::from_scancode(k.scanCode | ext)
+                if let PhysicalKey::Code(code) = PhysicalKey::from_scancode(scan)
                     && let Some(sink) = SINK.lock().unwrap().as_ref()
                     && sink.send_event(Ev::Key { code, down }).is_ok()
                 {
