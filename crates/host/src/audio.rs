@@ -1,7 +1,8 @@
 //! The computer's sound for the client ([`rdesk_proto::StreamOpen::Audio`]): what the speakers
 //! play, captured on Windows with WASAPI loopback, encoded as Opus (20 ms packets at 48 kHz,
 //! stereo), like every other remote desktop. A phone app brings its own ([`set_source`]: what
-//! the phone plays, already Opus). Elsewhere the feature is not offered yet.
+//! the phone plays, already Opus). On Linux the monitor of the default output comes from
+//! PulseAudio (or PipeWire's PulseAudio service). Elsewhere the feature is not offered yet.
 
 use std::sync::OnceLock;
 
@@ -37,6 +38,13 @@ pub fn why_not() -> Option<String> {
         Some(s) if !(s.available)() => Some(t!("no sound to send now", "sem som para mandar agora").into()),
         Some(_) => None,
         None if cfg!(windows) => None,
+        #[cfg(all(target_os = "linux", desktop))]
+        None => {
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+            let found = sound_server(std::env::var_os("PULSE_SERVER").as_deref(), runtime.as_deref());
+            (!found).then(|| t!("no sound server", "sem servidor de som").into())
+        }
+        #[cfg(not(all(target_os = "linux", desktop)))]
         None => Some(t!("this system does not send sound yet", "este sistema ainda não manda som").into()),
     }
 }
@@ -211,7 +219,70 @@ fn capture(tx: mpsc::Sender<Vec<u8>>, ready: &std::sync::mpsc::Sender<Result<()>
     }
 }
 
-#[cfg(not(windows))]
+/// Whether a PulseAudio server can be reached: `PULSE_SERVER` names one, or the user's runtime
+/// directory has its socket.
+#[cfg(all(target_os = "linux", desktop))]
+fn sound_server(pulse_server: Option<&std::ffi::OsStr>, runtime_dir: Option<&std::path::Path>) -> bool {
+    pulse_server.is_some() || runtime_dir.is_some_and(|d| d.join("pulse/native").exists())
+}
+
+/// The monitor of the default output, as 20 ms packets. PulseAudio converts to the format asked.
+#[cfg(all(target_os = "linux", desktop))]
+fn capture(tx: mpsc::Sender<Vec<u8>>, ready: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
+    use anyhow::Context;
+    use libpulse_binding::def::BufferAttr;
+    use libpulse_binding::sample::{Format, Spec};
+    use libpulse_binding::stream::Direction;
+    use libpulse_simple_binding::Simple;
+
+    let spec = Spec { format: Format::F32le, channels: CHANNELS, rate: RATE };
+    let bytes = FRAME * CHANNELS as usize * 4;
+    let attr = BufferAttr {
+        maxlength: u32::MAX,
+        tlength: u32::MAX,
+        prebuf: u32::MAX,
+        minreq: u32::MAX,
+        fragsize: bytes as u32,
+    };
+    let pulse = Simple::new(
+        None,
+        "rdesk",
+        Direction::Record,
+        Some("@DEFAULT_MONITOR@"),
+        "rdesk sound",
+        &spec,
+        None,
+        Some(&attr),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+    .context("listening to the default output")?;
+    let _ = ready.send(Ok(()));
+    tracing::info!("sending sound (PulseAudio)");
+
+    let mut enc = Encoder::new()?;
+    let mut buf = vec![0u8; bytes];
+    let mut samples = vec![0f32; FRAME * CHANNELS as usize];
+    loop {
+        if tx.is_closed() {
+            return Ok(());
+        }
+        if let Err(e) = pulse.read(&mut buf) {
+            tracing::debug!("audio capture: {e}");
+            return Ok(());
+        }
+        for (s, b) in samples.iter_mut().zip(buf.as_chunks::<4>().0) {
+            *s = f32::from_le_bytes(*b);
+        }
+        for p in enc.push(&samples)? {
+            // Full: the client is behind; this packet is dropped rather than delayed.
+            if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(p) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, all(target_os = "linux", desktop))))]
 fn capture(_: mpsc::Sender<Vec<u8>>, _: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
     anyhow::bail!("sound is only sent from Windows computers for now")
 }
@@ -257,5 +328,25 @@ mod tests {
         let mut d = opus::Decoder::new(RATE, opus::Channels::Stereo).unwrap();
         let mut pcm = vec![0f32; FRAME * 2];
         assert_eq!(d.decode_float(&packets[1], &mut pcm, false).unwrap(), FRAME);
+    }
+
+    #[cfg(all(target_os = "linux", desktop))]
+    #[test]
+    fn a_sound_server_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!sound_server(None, Some(dir.path())));
+        std::fs::create_dir_all(dir.path().join("pulse")).unwrap();
+        std::fs::write(dir.path().join("pulse/native"), b"").unwrap();
+        assert!(sound_server(None, Some(dir.path())));
+        assert!(sound_server(Some("tcp:localhost".as_ref()), None));
+        assert!(!sound_server(None, None));
+    }
+
+    #[cfg(all(target_os = "linux", desktop))]
+    #[test]
+    #[ignore = "needs a PulseAudio server (Docker: pulseaudio -D with a null sink)"]
+    fn linux_sends_what_the_speakers_play() {
+        let mut rx = start().unwrap();
+        assert!(rx.blocking_recv().is_some());
     }
 }
