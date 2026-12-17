@@ -112,6 +112,8 @@ pub struct Coordinator {
     home_held: Vec<Held>,
     ctrl: [bool; 2],
     alt: [bool; 2],
+    /// The computer that plays the group's sound, if any.
+    listener: Option<HostId>,
 }
 
 impl Coordinator {
@@ -131,6 +133,7 @@ impl Coordinator {
             home_held: Vec::new(),
             ctrl: [false; 2],
             alt: [false; 2],
+            listener: None,
         }
     }
 
@@ -217,6 +220,9 @@ impl Coordinator {
         let name = self.name(host);
         if up {
             let mut outs = vec![Out::AnnounceTo(host, GroupMsg::Start(self.plan.clone()))];
+            if let Some(at) = self.listener {
+                outs.push(Out::AnnounceTo(host, GroupMsg::Listen { id: self.plan.id, at: Some(at) }));
+            }
             if self.down.remove(&host) {
                 outs.push(Out::Notice(tf!(
                     "{name} is back in the keyboard-and-mouse group.",
@@ -270,8 +276,26 @@ impl Coordinator {
                 self.home()
             }
             GroupMsg::Stop { id } if id == self.plan.id => self.end(None),
+            GroupMsg::Listen { id, at } if id == self.plan.id && at.is_none_or(|h| self.is_member(&h)) => {
+                self.listener = at;
+                vec![]
+            }
             _ => vec![],
         }
+    }
+
+    /// The computer that plays the group's sound.
+    pub fn listener(&self) -> Option<HostId> {
+        self.listener
+    }
+
+    /// Chosen here: `at` plays the group's sound (`None`: nobody). Everyone hears of it.
+    pub fn listen(&mut self, at: Option<HostId>) -> Vec<Out> {
+        if self.ended || at.is_some_and(|h| !self.is_member(&h)) {
+            return vec![];
+        }
+        self.listener = at;
+        vec![Out::Announce(GroupMsg::Listen { id: self.plan.id, at })]
     }
 
     /// Parar here: the group ends everywhere.
@@ -335,6 +359,9 @@ impl Coordinator {
         self.plan = plan;
         // Refusals were for the old plan: a new one tries them again.
         self.out.clear();
+        if self.listener.is_some_and(|h| !self.is_member(&h)) {
+            self.listener = None;
+        }
         if !self.is_member(&self.me) {
             return self.end(None);
         }
@@ -854,6 +881,51 @@ mod tests {
         p.members[1].y = 100;
         assert_eq!(c.mail(GroupMsg::Start(p.clone())), vec![]);
         assert_eq!(c.plan(), &p);
+    }
+
+    #[test]
+    fn choosing_who_listens_tells_everyone() {
+        let mut c = coordinator();
+        assert_eq!(c.listen(Some(B)), vec![Announce(GroupMsg::Listen { id: 5, at: Some(B) })]);
+        assert_eq!(c.listener(), Some(B));
+        // Not a member: ignored.
+        assert_eq!(c.listen(Some([9; 32])), vec![]);
+        assert_eq!(c.listener(), Some(B));
+        assert_eq!(c.listen(None), vec![Announce(GroupMsg::Listen { id: 5, at: None })]);
+        assert_eq!(c.listener(), None);
+    }
+
+    #[test]
+    fn mail_says_who_listens() {
+        let mut c = coordinator();
+        assert_eq!(c.mail(GroupMsg::Listen { id: 5, at: Some(A) }), vec![]);
+        assert_eq!(c.listener(), Some(A));
+        // Another group's.
+        c.mail(GroupMsg::Listen { id: 6, at: None });
+        assert_eq!(c.listener(), Some(A));
+        // Someone outside the group cannot be the listener.
+        c.mail(GroupMsg::Listen { id: 5, at: Some([9; 32]) });
+        assert_eq!(c.listener(), Some(A));
+    }
+
+    #[test]
+    fn a_link_coming_back_hears_who_listens() {
+        let mut c = coordinator();
+        c.listen(Some(A));
+        c.link(B, false);
+        let outs = c.link(B, true);
+        assert_eq!(outs[0], AnnounceTo(B, GroupMsg::Start(plan())));
+        assert!(outs.contains(&AnnounceTo(B, GroupMsg::Listen { id: 5, at: Some(A) })), "{outs:?}");
+    }
+
+    #[test]
+    fn a_listener_that_leaves_the_plan_is_forgotten() {
+        let mut c = coordinator();
+        c.listen(Some(B));
+        let mut p = plan();
+        p.members.retain(|m| m.host != B);
+        c.replan(p);
+        assert_eq!(c.listener(), None);
     }
 
     const C: HostId = [3; 32];
