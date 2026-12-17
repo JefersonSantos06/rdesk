@@ -28,6 +28,9 @@ const FRESH: Duration = Duration::from_secs(60);
 pub(super) struct Saved {
     #[serde(default)]
     pub places: Vec<SavedPlace>,
+    /// The computer marked "Ouvir aqui": its host ID, as `format_host_id` writes it.
+    #[serde(default)]
+    pub listener: Option<String>,
 }
 
 /// A computer of the arrangement (this one too), where its screens start.
@@ -55,6 +58,18 @@ impl Saved {
     pub(super) fn save(&self) -> Result<()> {
         config::ensure_config_dir()?;
         config::save_toml(EXTEND_CONFIG, self)
+    }
+
+    /// The computer marked to play the group's sound.
+    pub(super) fn listener(&self) -> Option<HostId> {
+        self.listener.as_deref().and_then(|l| parse_host_id(l).ok())
+    }
+
+    /// Remembers who listens (`None`: nobody), keeping the rest of the saved file.
+    pub(super) fn set_listener(at: Option<HostId>) -> Result<()> {
+        let mut saved = Self::load();
+        saved.listener = at.as_ref().map(format_host_id);
+        saved.save()
     }
 
     /// Where `host` was placed.
@@ -166,6 +181,8 @@ pub(super) enum Decision {
     Join(GroupPlan),
     Ask(Pending),
     Forget(u64),
+    /// Who listens, for a group not running here (yet).
+    Heard(u64, Option<HostId>),
     Ignore,
 }
 
@@ -184,6 +201,9 @@ pub(super) fn decide(mail: &GroupMail, running: Option<u64>, ended: &[u64], me: 
             Decision::ToGroup(mail.msg.clone())
         }
         GroupMsg::Stop { id } => Decision::Forget(*id),
+        GroupMsg::Listen { id, .. } if ended.contains(id) => Decision::Ignore,
+        GroupMsg::Listen { id, .. } if running == Some(*id) => Decision::ToGroup(mail.msg.clone()),
+        GroupMsg::Listen { id, at } => Decision::Heard(*id, *at),
         _ => Decision::Ignore,
     }
 }
@@ -228,6 +248,8 @@ pub(super) struct Extend {
     /// This account's computers and sign-in, as now: the running group dials with them.
     machines: Arc<Mutex<Vec<Machine>>>,
     session: Arc<Mutex<Option<Session>>>,
+    /// Who listens, as heard for a group not running here yet (its id first).
+    heard: Option<(u64, Option<HostId>)>,
 }
 
 impl Extend {
@@ -242,6 +264,7 @@ impl Extend {
             alone_since: None,
             machines: Arc::default(),
             session: Arc::default(),
+            heard: None,
         }
     }
 
@@ -257,6 +280,7 @@ impl Extend {
     /// Starts `plan` here (from the arrangement, or joining someone's), leaving any other.
     pub(super) fn start(&mut self, plan: GroupPlan, here: &Here) -> Result<()> {
         self.pending = None;
+        let id = plan.id;
         if let Some(old) = self.quit() {
             // Its capture lets go of the keyboard and mouse before this one takes them.
             let until = std::time::Instant::now() + LET_GO;
@@ -289,9 +313,23 @@ impl Extend {
             swap_cmd_ctrl,
             pointer_here: here.pointer_here.clone(),
         };
-        self.running = Some(driver::start(setup, here.rt)?);
+        let running = driver::start(setup, here.rt)?;
+        // Who listens was said before this computer joined: apply it, without announcing.
+        if let Some((_, at)) = self.heard.take_if(|(h, _)| *h == id) {
+            running.mail(GroupMsg::Listen { id, at });
+        }
+        self.running = Some(running);
         self.alone_since = None;
         Ok(())
+    }
+
+    /// Chosen here: `at` plays the group's sound (`None`: nobody), for the running group and
+    /// for the next ones.
+    pub(super) fn listen(&self, at: Option<HostId>) {
+        if let Some(r) = self.running.as_ref().filter(|r| !r.ended()) {
+            r.listen(at);
+        }
+        let _ = Saved::set_listener(at);
     }
 
     /// The arrangement changed while the group runs.
@@ -374,6 +412,9 @@ impl Extend {
             let ended: Vec<u64> = self.ended.iter().map(|(id, _)| *id).collect();
             match decide(&m, running, &ended, here.me, here.user) {
                 Decision::ToGroup(msg) => {
+                    if let GroupMsg::Listen { at, .. } = &msg {
+                        let _ = Saved::set_listener(*at);
+                    }
                     if let Some(r) = &self.running {
                         r.mail(msg);
                     }
@@ -394,6 +435,10 @@ impl Extend {
                         self.pending = None;
                     }
                     self.remember_ended(id);
+                }
+                Decision::Heard(id, at) => {
+                    self.heard = Some((id, at));
+                    let _ = Saved::set_listener(at);
                 }
                 Decision::Ignore => {}
             }
@@ -488,6 +533,7 @@ mod tests {
         let (casa, sala) = (parse_host_id(&list[0].endpoint_id).unwrap(), parse_host_id(&list[1].endpoint_id).unwrap());
         let me = [7; 32];
         let saved = Saved {
+            listener: Some(format_host_id(&casa)),
             places: vec![
                 SavedPlace { host: format_host_id(&me), x: 10, y: 0, w: 3024, h: 1964 },
                 SavedPlace { host: format_host_id(&casa), x: 1930, y: -40, w: 0, h: 0 },
@@ -561,6 +607,41 @@ mod tests {
         assert!(!alone(&mut since, 1, t0 + Duration::from_secs(30)));
         assert!(!alone(&mut since, 0, t0 + Duration::from_secs(31)));
         assert!(alone(&mut since, 0, t0 + Duration::from_secs(62)));
+    }
+
+    #[test]
+    fn the_listener_is_saved_and_read_back() {
+        // Through toml only: the real extend.toml is never written by a test.
+        let casa = parse_host_id(&listed(&["Casa"])[0].endpoint_id).unwrap();
+        let saved = Saved { places: vec![], listener: Some(format_host_id(&casa)) };
+        let back: Saved = toml::from_str(&toml::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(back.listener(), Some(casa));
+        let old: Saved = toml::from_str("[[places]]\nhost = \"x\"\nx = 0\ny = 0\n").unwrap();
+        assert_eq!(old.listener(), None);
+        assert_eq!(Saved::default().listener(), None);
+    }
+
+    const B: HostId = [8; 32];
+
+    #[test]
+    fn a_listen_for_the_running_group_goes_to_it() {
+        assert_eq!(
+            decide(&mail(1, 0, Some(7), GroupMsg::Listen { id: 3, at: Some(B) }), Some(3), &[], ME, Some(7)),
+            Decision::ToGroup(GroupMsg::Listen { id: 3, at: Some(B) })
+        );
+    }
+
+    #[test]
+    fn a_listen_heard_before_joining_is_kept() {
+        assert_eq!(
+            decide(&mail(1, 0, Some(7), GroupMsg::Listen { id: 3, at: Some(B) }), None, &[], ME, Some(7)),
+            Decision::Heard(3, Some(B))
+        );
+        // Not for a group that ended here.
+        assert_eq!(
+            decide(&mail(1, 0, Some(7), GroupMsg::Listen { id: 3, at: Some(B) }), None, &[3], ME, Some(7)),
+            Decision::Ignore
+        );
     }
 
     #[test]

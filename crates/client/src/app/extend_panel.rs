@@ -54,6 +54,8 @@ pub(super) enum Action {
     /// A computer moved while the group runs.
     Replan(Saved),
     Stop,
+    /// The computer that plays the group's sound was chosen (`None`: nobody).
+    Listen(Option<HostId>),
     /// Ask the system for the permissions this computer's keyboard and mouse still need.
     Allow,
 }
@@ -65,6 +67,8 @@ pub(super) struct Panel {
     frozen: Option<(f32, egui::Pos2)>,
     /// Why this computer's keyboard and mouse cannot be shared yet (it would only receive).
     pub(super) missing: Option<String>,
+    /// The computer marked "Ouvir aqui".
+    pub(super) listener: Option<HostId>,
 }
 
 impl Panel {
@@ -93,7 +97,8 @@ impl Panel {
                 });
             }
         }
-        Panel { boxes, frozen: None, missing }
+        let listener = saved.listener().filter(|l| boxes.iter().any(|b| b.host == *l));
+        Panel { boxes, frozen: None, missing, listener }
     }
 
     /// The arrangement as it stands.
@@ -110,6 +115,7 @@ impl Panel {
                     h: b.h as u32,
                 })
                 .collect(),
+            listener: self.listener.as_ref().map(format_host_id),
         }
     }
 
@@ -131,6 +137,7 @@ impl Panel {
         ui: &mut egui::Ui,
         running: Option<&str>,
         may_join: &[(HostId, String)],
+        no_sound: &[(HostId, String)],
     ) -> Option<Action> {
         let mut action = None;
         let others = self.others();
@@ -168,6 +175,7 @@ impl Panel {
         ui.add_space(ui::space::M);
         let mut moved = false;
         let mut allow = false;
+        let mut listen = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if let Some(names) = running {
                 ui::paragraph(
@@ -197,18 +205,44 @@ impl Panel {
                 ui.add_space(ui::space::S);
             }
             let mut remove = None;
-            for (i, b) in self.boxes.iter().enumerate().skip(1) {
+            for (i, b) in self.boxes.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.label(&b.name);
-                    if ui.small_button(t!("Remove", "Tirar")).clicked() {
+                    if i == 0 {
+                        ui.label(format!("{}{}", b.name, t!(" (this computer)", " (este computador)")));
+                    } else {
+                        ui.label(&b.name);
+                    }
+                    let marked = self.listener == Some(b.host);
+                    if ui.radio(marked, t!("Listen here", "Ouvir aqui")).clicked() {
+                        listen = Some(if marked { None } else { Some(b.host) });
+                    }
+                    if i > 0 && ui.small_button(t!("Remove", "Tirar")).clicked() {
                         remove = Some(i);
                     }
                 });
+                if let Some((_, why)) = no_sound.iter().find(|(h, _)| *h == b.host) {
+                    ui::caption(ui, &tf!("No sound: {why}", "Sem som: {why}"));
+                }
             }
             if let Some(i) = remove {
+                if self.listener == Some(self.boxes[i].host) {
+                    self.listener = None;
+                }
                 self.boxes.remove(i);
                 moved = true;
             }
+            if let Some(at) = listen {
+                self.listener = at;
+            }
+            ui.add_space(ui::space::XS);
+            ui::caption(
+                ui,
+                t!(
+                    "The computer marked Listen here plays the sound of all the others while the desk is on. Each one keeps playing its own sound too.",
+                    "O computador marcado em Ouvir aqui toca o som de todos os outros enquanto a Mesa está ligada. Cada um continua tocando o próprio som também."
+                ),
+            );
+            ui.add_space(ui::space::S);
             let free: Vec<_> = may_join.iter().filter(|(h, _)| !self.boxes.iter().any(|b| b.host == *h)).collect();
             if free.is_empty() && self.boxes.len() == 1 {
                 ui::caption(
@@ -230,6 +264,9 @@ impl Panel {
         });
         if allow {
             return Some(Action::Allow);
+        }
+        if let Some(at) = listen {
+            return Some(Action::Listen(at));
         }
         if action.is_some() {
             return action;
@@ -334,6 +371,7 @@ pub(super) fn gallery() -> Vec<super::gallery::Screen> {
     let names = ["MacBook Pro de Jeferson Santos", "Casa — Ubuntu 24.04", "Notebook do escritório", "Sala"];
     let may_join: Vec<(HostId, String)> = ids[1..].iter().zip(&names[1..]).map(|(h, n)| (*h, n.to_string())).collect();
     let saved = Saved {
+        listener: Some(format_host_id(&ids[0])),
         places: vec![
             SavedPlace { host: format_host_id(&ids[0]), x: 0, y: 0, w: 0, h: 0 },
             SavedPlace { host: format_host_id(&ids[1]), x: 3024, y: 200, w: 0, h: 0 },
@@ -348,7 +386,7 @@ pub(super) fn gallery() -> Vec<super::gallery::Screen> {
                 let may_join = may_join.clone();
                 move |ui: &mut egui::Ui| {
                     with_sidebar(ui, super::Page::Desk, |ui| {
-                        panel.show(ui, None, &may_join);
+                        panel.show(ui, None, &may_join, &[]);
                     })
                 }
             }
@@ -356,9 +394,10 @@ pub(super) fn gallery() -> Vec<super::gallery::Screen> {
         screen("desk-running", move || {
             let mut panel = Panel::open((ids[0], names[0].into()), (3024, 1964), &saved, &may_join, None);
             let may_join = may_join.clone();
+            let no_sound = [(ids[1], t!("needs macOS 13", "precisa do macOS 13").to_string())];
             move |ui: &mut egui::Ui| {
                 with_sidebar(ui, super::Page::Desk, |ui| {
-                    panel.show(ui, Some("Casa — Ubuntu 24.04, Notebook do escritório"), &may_join);
+                    panel.show(ui, Some("Casa — Ubuntu 24.04, Notebook do escritório"), &may_join, &no_sound);
                 })
             }
         }),
@@ -372,7 +411,7 @@ pub(super) fn gallery() -> Vec<super::gallery::Screen> {
                 Panel::open((ids[0], names[0].into()), (3024, 1964), &Saved::default(), &[], Some(missing.into()));
             move |ui: &mut egui::Ui| {
                 with_sidebar(ui, super::Page::Desk, |ui| {
-                    panel.show(ui, None, &[]);
+                    panel.show(ui, None, &[], &[]);
                 })
             }
         }),

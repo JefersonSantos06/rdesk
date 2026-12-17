@@ -348,7 +348,12 @@ impl App {
         }
         let may_join = self.may_join(me);
         let running = self.group_names();
-        let action = self.desk.as_mut().and_then(|p| p.show(ui, running.as_deref(), &may_join));
+        let state = self.extend.state();
+        if let (Some(p), Some(st)) = (self.desk.as_mut(), &state) {
+            p.listener = st.listener;
+        }
+        let no_sound = state.map(|st| st.no_sound).unwrap_or_default();
+        let action = self.desk.as_mut().and_then(|p| p.show(ui, running.as_deref(), &may_join, &no_sound));
         let me = (me, self.my_name());
         match action {
             Some(extend_panel::Action::Start(saved)) => {
@@ -360,10 +365,13 @@ impl App {
                     .map_or(1, |d| d.as_nanos() as u64);
                 let owner = self.account.session().map(|s| s.user.id);
                 let plan = saved.plan(id, owner, me, &self.computers.machine_list());
-                if let Some(Err(e)) = self.with_here(|extend, here| extend.start(plan, here)) {
-                    self.toasts.push(format!("{e:#}"), true);
+                match self.with_here(|extend, here| extend.start(plan, here)) {
+                    Some(Err(e)) => self.toasts.push(format!("{e:#}"), true),
+                    Some(Ok(())) => self.extend.listen(saved.listener()),
+                    None => {}
                 }
             }
+            Some(extend_panel::Action::Listen(at)) => self.extend.listen(at),
             Some(extend_panel::Action::Replan(saved)) => {
                 let _ = saved.save();
                 if let Some(st) = self.extend.state() {
