@@ -220,9 +220,8 @@ impl Coordinator {
         let name = self.name(host);
         if up {
             let mut outs = vec![Out::AnnounceTo(host, GroupMsg::Start(self.plan.clone()))];
-            if let Some(at) = self.listener {
-                outs.push(Out::AnnounceTo(host, GroupMsg::Listen { id: self.plan.id, at: Some(at) }));
-            }
+            // Always: a member that missed "nobody listens" while its link was down must hear it.
+            outs.push(Out::AnnounceTo(host, GroupMsg::Listen { id: self.plan.id, at: self.listener }));
             if self.down.remove(&host) {
                 outs.push(Out::Notice(tf!(
                     "{name} is back in the keyboard-and-mouse group.",
@@ -817,11 +816,12 @@ mod tests {
     #[test]
     fn a_computer_back_gets_the_group_again() {
         let mut c = coordinator();
-        assert_eq!(c.link(B, true), vec![AnnounceTo(B, GroupMsg::Start(plan()))]);
+        let nobody = AnnounceTo(B, GroupMsg::Listen { id: 5, at: None });
+        assert_eq!(c.link(B, true), vec![AnnounceTo(B, GroupMsg::Start(plan())), nobody]);
         c.link(B, false);
         let outs = c.link(B, true);
         assert_eq!(outs[0], AnnounceTo(B, GroupMsg::Start(plan())));
-        assert!(matches!(&outs[1], Notice(n) if n.contains("Casa")), "{outs:?}");
+        assert!(matches!(&outs[2], Notice(n) if n.contains("Casa")), "{outs:?}");
         // A wall until its screens come again.
         assert_eq!(c.local(Local::Edge { side: Side::Right, x: 1919, y: 540 }), (Verdict::Pass, vec![]));
         c.screens(B, vec![ScreenRect { x: 0, y: 0, w: 1280, h: 720 }]);
@@ -916,6 +916,16 @@ mod tests {
         let outs = c.link(B, true);
         assert_eq!(outs[0], AnnounceTo(B, GroupMsg::Start(plan())));
         assert!(outs.contains(&AnnounceTo(B, GroupMsg::Listen { id: 5, at: Some(A) })), "{outs:?}");
+    }
+
+    #[test]
+    fn a_link_coming_back_hears_that_nobody_listens() {
+        let mut c = coordinator();
+        c.listen(Some(B));
+        c.link(B, false);
+        c.listen(None);
+        let outs = c.link(B, true);
+        assert!(outs.contains(&AnnounceTo(B, GroupMsg::Listen { id: 5, at: None })), "{outs:?}");
     }
 
     #[test]

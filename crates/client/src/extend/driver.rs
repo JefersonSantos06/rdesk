@@ -408,9 +408,10 @@ impl Driver {
                 let tells = features.contains(&Feature::GroupSound);
                 self.sound.lock().unwrap().features.insert(h, features);
                 // Who listens, to a computer that only now says it knows.
-                match c.listener() {
-                    Some(at) if tells => vec![Out::AnnounceTo(h, GroupMsg::Listen { id: c.plan().id, at: Some(at) })],
-                    _ => vec![],
+                if tells {
+                    vec![Out::AnnounceTo(h, GroupMsg::Listen { id: c.plan().id, at: c.listener() })]
+                } else {
+                    vec![]
                 }
             }
             UiEvent::GroupScreens { rects, .. } => {
