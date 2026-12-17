@@ -70,6 +70,20 @@ struct Member {
     owner: crate::input::Owner,
     /// What the status shows of it.
     info: SessionInfo,
+    /// Its audio streams open now (one stream's end must not hide a newer one).
+    streams: OpenStreams,
+}
+
+/// How many streams of a kind a session has open: it is on while any is.
+#[derive(Debug, Default)]
+struct OpenStreams(u32);
+
+impl OpenStreams {
+    /// A stream started (`true`) or ended (`false`); whether any is open now.
+    fn change(&mut self, started: bool) -> bool {
+        self.0 = if started { self.0 + 1 } else { self.0.saturating_sub(1) };
+        self.0 > 0
+    }
 }
 
 /// A keyboard-and-mouse group session may join beside the computer's one session: not while
@@ -229,7 +243,7 @@ impl Server {
     async fn set_group_sound(&self, owner: crate::input::Owner, on: bool) {
         let mut list = self.group.lock().await;
         if let Some(m) = list.iter_mut().find(|m| m.owner == owner) {
-            m.info.sound = on;
+            m.info.sound = m.streams.change(on);
         }
         self.show_group(&list);
     }
@@ -1076,7 +1090,15 @@ impl Server {
         });
         match (members, kind) {
             (Some(mut list), Kind::Group(owner)) => {
-                list.push(Member { conn, task, user, endpoint: peer_id, owner, info: member_info });
+                list.push(Member {
+                    conn,
+                    task,
+                    user,
+                    endpoint: peer_id,
+                    owner,
+                    info: member_info,
+                    streams: OpenStreams::default(),
+                });
                 self.show_group(&list);
             }
             _ => *cur = Some(Current { conn, session_id, task, user, endpoint: peer_id, displaced }),
@@ -1088,6 +1110,19 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_old_stream_ending_keeps_a_newer_one_on() {
+        let mut s = super::OpenStreams::default();
+        assert!(s.change(true));
+        // The listener turned it off and on: the new stream starts before the old one ends.
+        assert!(s.change(true));
+        assert!(s.change(false), "the old stream's end turned the sound off under the new one");
+        assert!(!s.change(false));
+        // A stray end never goes below none.
+        assert!(!s.change(false));
+        assert!(s.change(true));
+    }
+
     use rdesk_proto::ticket::AgentMark;
     use rdesk_proto::{Access, Perms};
 
