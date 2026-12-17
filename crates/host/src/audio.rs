@@ -6,6 +6,7 @@
 use std::sync::OnceLock;
 
 use anyhow::Result;
+use rdesk_common::t;
 use tokio::sync::mpsc;
 
 /// Sound from the program the host runs in: whether it can send it now, and its packets.
@@ -30,12 +31,19 @@ pub const FRAME: usize = (RATE / 1000 * rdesk_proto::AudioHost::FRAME_MS) as usi
 /// Packets waiting to be sent before the oldest are dropped (latency over completeness).
 const QUEUE: usize = 10;
 
+/// Why this computer cannot send its sound now (`None`: it can).
+pub fn why_not() -> Option<String> {
+    match SOURCE.get() {
+        Some(s) if !(s.available)() => Some(t!("no sound to send now", "sem som para mandar agora").into()),
+        Some(_) => None,
+        None if cfg!(windows) => None,
+        None => Some(t!("this system does not send sound yet", "este sistema ainda não manda som").into()),
+    }
+}
+
 /// Whether this computer can send its sound.
 pub fn supported() -> bool {
-    match SOURCE.get() {
-        Some(s) => (s.available)(),
-        None => cfg!(windows),
-    }
+    why_not().is_none()
 }
 
 /// Encoded packets of what the computer plays, until the receiver is dropped.

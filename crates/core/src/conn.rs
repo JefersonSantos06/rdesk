@@ -247,6 +247,8 @@ pub enum AudioEvent {
     Packet(Vec<u8>),
     /// No more for now (turned off, the host has none, the connection dropped).
     Stop,
+    /// The host cannot send its sound (and says why); [`AudioEvent::Stop`] follows.
+    Error(String),
 }
 
 /// Where the sound goes (called on the network thread: keep it quick).
@@ -649,10 +651,9 @@ pub fn test_handle() -> Handle {
 
 /// Start the connection manager on its own thread with its own tokio runtime.
 pub fn spawn(mut opts: ConnectOpts, notify: impl Fn(UiEvent) + Send + Sync + 'static) -> Handle {
-    // A group session has no picture or sound to ask for.
+    // A group session has no picture to ask for.
     if opts.group {
         opts.video = false;
-        opts.audio = None;
     }
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let view = Arc::new(Mutex::new(View::new()));
@@ -1803,7 +1804,10 @@ async fn audio_stream(
                     m = read_msg::<_, AudioHost>(&mut r, MAX_SMALL_MSG) => match m? {
                         Some(AudioHost::Start { sample_rate, channels }) => sink(AudioEvent::Start { sample_rate, channels }),
                         Some(AudioHost::Packet(p)) => sink(AudioEvent::Packet(p)),
-                        Some(AudioHost::Error(e)) => anyhow::bail!("{e}"),
+                        Some(AudioHost::Error(e)) => {
+                            sink(AudioEvent::Error(e.clone()));
+                            anyhow::bail!("{e}")
+                        }
                         None => return Ok(()),
                     },
                     c = on.changed() => if c.is_err() || !*on.borrow() {

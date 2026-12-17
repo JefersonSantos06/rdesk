@@ -40,6 +40,9 @@ pub struct Shared {
     pub shells: Arc<crate::shells::Shells>,
     /// This computer's own switch for AI agents, as it is now.
     pub agents: crate::agents::AgentsSwitch,
+    /// The server these are shared by (set right after it is made), for what a session says
+    /// about the group it is in ([`Shared::group_sound`]).
+    pub(crate) server: std::sync::OnceLock<std::sync::Weak<crate::server::Server>>,
 }
 
 /// How a session ended: whether (and when) to lock the computer afterwards.
@@ -152,8 +155,8 @@ pub enum Kind {
     Group(input::Owner),
 }
 
-/// All a group session may do, at most.
-pub const GROUP_PERMS: Perms = Perms::of(&[Perm::Input, Perm::Clipboard]);
+/// All a group session may do, at most: type, point, share the clipboard and hear the computer.
+pub const GROUP_PERMS: Perms = Perms::of(&[Perm::Input, Perm::Clipboard, Perm::Audio]);
 
 pub async fn run(
     conn: transport::Connection,
@@ -167,7 +170,7 @@ pub async fn run(
     let peer = transport::describe_peer(&conn);
     // What the login was given, less what this computer allows ([allow]) and, on a computer
     // with no screen now, what needs one: each thing a session does checks its permission.
-    // A group session only types, points and shares the clipboard.
+    // A group session only types, points, shares the clipboard and may hear the computer.
     let perms = match kind {
         Kind::Normal => auth.perms,
         Kind::Group(_) => auth.perms.intersect(GROUP_PERMS),
@@ -492,6 +495,8 @@ pub async fn run(
         // Turning AI agents on or off here: a person who could do it by hand.
         let switch = (!group && crate::agents::may_switch(agent, perms)).then(|| shared.clone());
         let screens_tx = screens_tx.clone();
+        // A group session says, in the status, when it hears the computer.
+        let hearing = group.then(|| (shared.clone(), owner));
         tasks.spawn(async move {
             loop {
                 let (mut w, r) = match conn.accept_bi().await {
@@ -508,6 +513,7 @@ pub async fn run(
                 let (report_rx, capturer) = (report_rx.clone(), capturer.clone());
                 let (clipboard, clip_images) = (clipboard.clone(), clip_images.clone());
                 let (shells, switch) = (shells.clone(), switch.clone());
+                let hearing = hearing.clone();
                 let screens = screens_tx.subscribe();
                 tokio::spawn(async move {
                     let res: Result<()> = async {
@@ -623,7 +629,11 @@ pub async fn run(
                                 reporter.terminal(-1, admin);
                                 r2
                             }
-                            StreamOpen::Audio => serve_audio(&mut r, &mut w, perms.has(Perm::Audio)).await,
+                            StreamOpen::Audio => {
+                                let heard =
+                                    hearing.map(|(shared, owner)| (shared, owner, reporter.clone(), who.clone()));
+                                serve_audio(&mut r, &mut w, perms.has(Perm::Audio), heard).await
+                            }
                             StreamOpen::Tunnel => {
                                 crate::tunnel::serve(&mut r, &mut w, tunnels, |to| {
                                     reporter.event(
@@ -791,17 +801,24 @@ pub const IDLE_REASON: &[u8] = b"idle";
 /// How often the pointer is looked at while the client follows it.
 const POINTER_EVERY: std::time::Duration = std::time::Duration::from_millis(33);
 
-/// The computer's sound ([`StreamOpen::Audio`]), for sessions that see the screen, until the
-/// client closes the stream.
-async fn serve_audio<R>(r: &mut R, w: &mut transport::SendStream, screen: bool) -> Result<()>
+/// A group session hearing the computer: where the status shows it, and who to name in the log.
+type Hearing = (Arc<Shared>, input::Owner, crate::control::Reporter, String);
+
+/// The computer's sound ([`StreamOpen::Audio`]), for sessions that may hear it, until the
+/// client closes the stream. `hearing` is set for a group session.
+async fn serve_audio<R>(r: &mut R, w: &mut transport::SendStream, allowed: bool, hearing: Option<Hearing>) -> Result<()>
 where
     R: AsyncRead + Unpin,
 {
     use rdesk_proto::AudioHost;
     use tokio::io::AsyncReadExt as _;
-    if !screen {
+    if !allowed {
         let why = t!("this session may not hear the computer", "esta sessão não pode ouvir o computador");
         write_msg(w, &AudioHost::Error(why.into())).await?;
+        return Ok(());
+    }
+    if let Some(why) = crate::audio::why_not() {
+        write_msg(w, &AudioHost::Error(why)).await?;
         return Ok(());
     }
     let mut packets = match crate::audio::start() {
@@ -813,17 +830,33 @@ where
     };
     let _ = w.set_priority(15);
     write_msg(w, &AudioHost::Start { sample_rate: crate::audio::RATE, channels: crate::audio::CHANNELS }).await?;
-    let mut buf = [0u8; 64];
-    loop {
-        tokio::select! {
-            p = packets.recv() => match p {
-                Some(p) => write_msg(w, &AudioHost::Packet(p)).await?,
-                None => return Ok(()),
-            },
-            // The client closed its side: no more sound.
-            n = r.read(&mut buf) => if !matches!(n, Ok(n) if n > 0) { return Ok(()) },
+    if let Some((shared, owner, reporter, who)) = &hearing {
+        shared.group_sound(*owner, true).await;
+        reporter
+            .event(tf!("{who} is hearing this computer's sound", "{who} está ouvindo o som deste computador"), false);
+    }
+    let sent: Result<()> = async {
+        let mut buf = [0u8; 64];
+        loop {
+            tokio::select! {
+                p = packets.recv() => match p {
+                    Some(p) => write_msg(w, &AudioHost::Packet(p)).await?,
+                    None => return Ok(()),
+                },
+                // The client closed its side: no more sound.
+                n = r.read(&mut buf) => if !matches!(n, Ok(n) if n > 0) { return Ok(()) },
+            }
         }
     }
+    .await;
+    if let Some((shared, owner, reporter, who)) = &hearing {
+        shared.group_sound(*owner, false).await;
+        reporter.event(
+            tf!("{who} stopped hearing this computer's sound", "{who} parou de ouvir o som deste computador"),
+            false,
+        );
+    }
+    sent
 }
 
 /// The black screen at the computer goes away (the session ended).
@@ -968,6 +1001,14 @@ where
     // Mail for this computer's app about the group.
     if rev >= 12 && group {
         features.push(Feature::GroupMail);
+    }
+    // The group's sound: listed even when the computer cannot send it now, so the reason
+    // reaches whoever listens.
+    if rev >= 13 && group {
+        features.push(Feature::GroupSound);
+        if perms.has(Perm::Audio) {
+            features.push(Feature::Audio);
+        }
     }
     write_msg(w, &ExtHost::Hello { rev: rev.min(EXT_REV), features }).await?;
     // What the session may do, in detail, for clients that know it.

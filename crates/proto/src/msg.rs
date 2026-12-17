@@ -580,6 +580,9 @@ pub enum GroupMsg {
     Lead { id: u64, by: [u8; 32] },
     /// The group ends, everywhere.
     Stop { id: u64 },
+    /// Who plays the group's sound now (`None`: nobody); sent only to sessions that list
+    /// [`Feature::GroupSound`].
+    Listen { id: u64, at: Option<[u8; 32]> },
 }
 
 /// A screen, in the coordinates the computer's pointer moves in.
@@ -665,6 +668,9 @@ pub enum Feature {
     /// Mail for this computer's app about the group ([`ExtClient::Group`]). Listed only to
     /// group sessions.
     GroupMail,
+    /// The group's sound: this computer's group session may hear it ([`StreamOpen::Audio`]),
+    /// and [`GroupMsg::Listen`] is understood. Listed only to group sessions.
+    GroupSound,
 }
 
 /// What [`ExtClient::Power`] asks for.
@@ -682,8 +688,9 @@ pub enum PowerAction {
 /// 7: terminals that outlive a dropped link; 8: moving the pointer by an offset; 9: commands
 /// without a terminal and files written at a path; 10: turning AI agents on from a session;
 /// 11: group sessions: screens, edge pushes, entering at a point; 12: group mail between
-/// apps, through the hosts).
-pub const EXT_REV: u16 = 12;
+/// apps, through the hosts; 13: who listens in a group, and group sessions hearing the
+/// computer).
+pub const EXT_REV: u16 = 13;
 
 /// The client's side of a terminal stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

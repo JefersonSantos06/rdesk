@@ -36,9 +36,21 @@ pub struct SessionInfo {
     /// How many of them have administrator rights.
     #[serde(default)]
     pub admin_terminals: u32,
+    /// A group session that is hearing this computer's sound now.
+    #[serde(default)]
+    pub sound: bool,
 }
 
 impl SessionInfo {
+    /// The name of a group session, with whether it hears this computer.
+    pub fn group_label(&self) -> String {
+        if self.sound {
+            format!("{}{}", self.client, t!(" (hearing the sound)", " (ouvindo o som)"))
+        } else {
+            self.client.clone()
+        }
+    }
+
     /// What else is open in it, for the session bar: " · terminal", " · terminal as administrator".
     pub fn extras(&self) -> &'static str {
         if self.admin_terminals > 0 {
@@ -287,5 +299,26 @@ impl HostHandle {
     pub async fn shutdown(self) {
         self.stop();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.task).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_label_says_when_it_hears() {
+        let session = |sound| SessionInfo {
+            client: "Casa".into(),
+            peer: String::new(),
+            method: String::new(),
+            since: SystemTime::now(),
+            terminals: 0,
+            admin_terminals: 0,
+            sound,
+        };
+        // No test of this crate changes the language: it is English.
+        assert_eq!(session(true).group_label(), "Casa (hearing the sound)");
+        assert_eq!(session(false).group_label(), "Casa");
     }
 }

@@ -61,6 +61,8 @@ impl Player {
                 }
             }
             AudioEvent::Stop => *self.playing.lock().unwrap() = None,
+            // The listener's page says why; a player has nothing to do.
+            AudioEvent::Error(_) => {}
         }
     }
 }

@@ -225,6 +225,15 @@ impl Server {
         self.reporter.group(list.iter().map(|m| m.info.clone()).collect());
     }
 
+    /// The group session of `owner` hears this computer's sound now (or no longer).
+    async fn set_group_sound(&self, owner: crate::input::Owner, on: bool) {
+        let mut list = self.group.lock().await;
+        if let Some(m) = list.iter_mut().find(|m| m.owner == owner) {
+            m.info.sound = on;
+        }
+        self.show_group(&list);
+    }
+
     /// A group session ended: off the list (a newer one may have replaced it already).
     async fn leave_group(&self, owner: crate::input::Owner) {
         let mut list = self.group.lock().await;
@@ -239,6 +248,16 @@ impl Server {
             m.conn.close(code, reason);
         }
         self.show_group(&list);
+    }
+}
+
+impl Shared {
+    /// The group session of `owner` hears this computer's sound now (or no longer): the status
+    /// shows it next to its name.
+    pub(crate) async fn group_sound(&self, owner: crate::input::Owner, on: bool) {
+        if let Some(server) = self.server.get().and_then(std::sync::Weak::upgrade) {
+            server.set_group_sound(owner, on).await;
+        }
     }
 }
 
@@ -327,7 +346,7 @@ fn start_notice(reporter: &Reporter, ctl: mpsc::UnboundedSender<Ctl>) {
             let st = reporter.snapshot();
             let one = st.session.map(|s| tf!("{} connected{}", "{} conectado{}", s.client, s.extras()));
             let group = (!st.group.is_empty()).then(|| {
-                let names = st.group.iter().map(|s| s.client.as_str()).collect::<Vec<_>>().join(", ");
+                let names = st.group.iter().map(|s| s.group_label()).collect::<Vec<_>>().join(", ");
                 tf!("Keyboard-and-mouse group: {names}", "Grupo de teclado e mouse: {names}")
             });
             let text = match (one, group) {
@@ -492,6 +511,7 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
         reporter: reporter.clone(),
         shells: crate::shells::Shells::new(auth::RESUME_TTL, crate::shells::BACKLOG),
         agents: crate::agents::AgentsSwitch::new(session_cfg.agents, true),
+        server: Default::default(),
         cfg: session_cfg,
     });
     match shared.capturer.monitors().await {
@@ -541,6 +561,8 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
         next_owner: std::sync::atomic::AtomicU64::new(1),
         reporter: reporter.clone(),
     });
+
+    let _ = server.shared.server.set(Arc::downgrade(&server));
 
     let ep = transport::bind(Some(identity.secret_key()), &net, &cfg.transport, Role::Host { port: cfg.port }).await?;
     // Announced on the local network (opt-in): others connect with the host ID alone.
@@ -985,7 +1007,15 @@ impl Server {
             Some(u) => format!("{} ({})", u.label(), authed.client_name),
             None => authed.client_name.clone(),
         };
-        let info = SessionInfo { client, peer, method, since: SystemTime::now(), terminals: 0, admin_terminals: 0 };
+        let info = SessionInfo {
+            client,
+            peer,
+            method,
+            since: SystemTime::now(),
+            terminals: 0,
+            admin_terminals: 0,
+            sound: false,
+        };
         if !matches!(authed.kind, AuthKind::Resume) {
             let text = if group {
                 tf!(

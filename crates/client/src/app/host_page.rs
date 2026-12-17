@@ -1122,7 +1122,7 @@ impl HostPage {
                         ui::avatar(ui, &s.client, 40.0);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
-                            ui::truncate(ui, RichText::new(&s.client).size(ui::size::SECTION).strong());
+                            ui::truncate(ui, RichText::new(s.group_label()).size(ui::size::SECTION).strong());
                             ui.add(egui::Label::new(RichText::new(&from).size(ui::size::SMALL).color(p.muted)).wrap());
                         });
                     },
@@ -3615,6 +3615,7 @@ mod sample {
             since: SystemTime::now() - Duration::from_secs(47 * 60),
             terminals: 2,
             admin_terminals: 1,
+            sound: false,
         }
     }
 
