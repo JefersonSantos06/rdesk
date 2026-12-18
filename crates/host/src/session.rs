@@ -840,7 +840,7 @@ where
         loop {
             tokio::select! {
                 p = packets.recv() => match p {
-                    Some(p) => write_msg(w, &AudioHost::Packet(p)).await?,
+                    Some(p) => write_msg(w, &AudioHost::Packet(crate::audio::newest(p, &mut packets))).await?,
                     None => return Ok(()),
                 },
                 // The client closed its side: no more sound.

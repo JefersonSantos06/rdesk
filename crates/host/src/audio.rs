@@ -1,6 +1,6 @@
 //! The computer's sound for the client ([`rdesk_proto::StreamOpen::Audio`]): what the speakers
-//! play, captured on Windows with WASAPI loopback, encoded as Opus (20 ms packets at 48 kHz,
-//! stereo), like every other remote desktop. A phone app brings its own ([`set_source`]: what
+//! play, captured on Windows with WASAPI loopback, encoded as Opus (10 ms packets at 48 kHz,
+//! stereo, in its low-delay mode), like every other remote desktop. A phone app brings its own ([`set_source`]: what
 //! the phone plays, already Opus). On Linux the monitor of the default output comes from
 //! PulseAudio (or PipeWire's PulseAudio service), and on a Mac (macOS 13 and later) from
 //! ScreenCaptureKit. Elsewhere the feature is not offered yet.
@@ -33,10 +33,25 @@ pub fn set_source(source: Source) {
 /// Opus at 48 kHz, stereo.
 pub const RATE: u32 = 48_000;
 pub const CHANNELS: u8 = 2;
-/// Samples per channel in a 20 ms packet.
+/// Samples per channel in a packet ([`rdesk_proto::AudioHost::FRAME_MS`]).
 pub const FRAME: usize = (RATE / 1000 * rdesk_proto::AudioHost::FRAME_MS) as usize;
-/// Packets waiting to be sent before the oldest are dropped (latency over completeness).
+/// Packets waiting to be sent before new ones are dropped; the session drops the oldest first
+/// ([`BEHIND`]).
 const QUEUE: usize = 10;
+/// More packets than this waiting (the connection stalled) are behind: the oldest are dropped,
+/// so the sound that goes is the newest and does not stay late.
+pub const BEHIND: usize = 4;
+
+/// The packet to send after `next`: itself, or, with more than [`BEHIND`] waiting after it (the
+/// connection stalled), a newer one, the older ones dropped.
+pub fn newest(mut next: Vec<u8>, waiting: &mut mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+    while waiting.len() >= BEHIND
+        && let Ok(newer) = waiting.try_recv()
+    {
+        next = newer;
+    }
+    next
+}
 
 /// Why this computer cannot send its sound now (`None`: it can).
 pub fn why_not() -> Option<String> {
@@ -144,7 +159,8 @@ impl Resampler {
     }
 }
 
-/// Opus encoding of 48 kHz stereo samples into 20 ms packets.
+/// Opus encoding of 48 kHz stereo samples into [`FRAME`] packets, in the low-delay mode (2.5 ms
+/// of look-ahead instead of 6.5 ms; music only, which is what a computer plays).
 #[cfg(desktop)]
 pub struct Encoder {
     enc: opus::Encoder,
@@ -155,7 +171,7 @@ pub struct Encoder {
 #[cfg(desktop)]
 impl Encoder {
     pub fn new() -> Result<Self> {
-        let mut enc = opus::Encoder::new(RATE, opus::Channels::Stereo, opus::Application::Audio)?;
+        let mut enc = opus::Encoder::new(RATE, opus::Channels::Stereo, opus::Application::LowDelay)?;
         enc.set_bitrate(opus::Bitrate::Bits(96_000))?;
         Ok(Self { enc, pending: Vec::with_capacity(FRAME * 4), out: vec![0; 4000] })
     }
@@ -234,7 +250,7 @@ fn capture(tx: mpsc::Sender<Vec<u8>>, ready: &std::sync::mpsc::Sender<Result<()>
         resampled.clear();
         resampler.run(&stereo, &mut resampled);
         for p in enc.push(&resampled)? {
-            // Full: the client is behind; this packet is dropped rather than delayed.
+            // Full: the session is not taking them; this one is dropped rather than delayed.
             if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(p) {
                 return Ok(());
             }
@@ -249,7 +265,7 @@ fn sound_server(pulse_server: Option<&std::ffi::OsStr>, runtime_dir: Option<&std
     pulse_server.is_some() || runtime_dir.is_some_and(|d| d.join("pulse/native").exists())
 }
 
-/// The monitor of the default output, as 20 ms packets. PulseAudio converts to the format asked.
+/// The monitor of the default output, a packet at a time. PulseAudio converts to the format asked.
 #[cfg(all(target_os = "linux", desktop))]
 fn capture(tx: mpsc::Sender<Vec<u8>>, ready: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
     use anyhow::Context;
@@ -275,7 +291,7 @@ fn capture(tx: mpsc::Sender<Vec<u8>>, ready: &std::sync::mpsc::Sender<Result<()>
             *s = f32::from_le_bytes(*b);
         }
         for p in enc.push(&samples)? {
-            // Full: the client is behind; this packet is dropped rather than delayed.
+            // Full: the session is not taking them; this one is dropped rather than delayed.
             if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(p) {
                 return Ok(());
             }
@@ -315,7 +331,7 @@ fn capture(tx: mpsc::Sender<Vec<u8>>, ready: &std::sync::mpsc::Sender<Result<()>
         resampled.clear();
         resampler.run(&stereo, &mut resampled);
         for p in enc.push(&resampled)? {
-            // Full: the client is behind; this packet is dropped rather than delayed.
+            // Full: the session is not taking them; this one is dropped rather than delayed.
             if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(p) {
                 return Ok(());
             }
@@ -356,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn encodes_twenty_millisecond_packets() {
+    fn encodes_ten_millisecond_packets() {
         let mut e = Encoder::new().unwrap();
         let tone: Vec<f32> = (0..FRAME * 3)
             .flat_map(|i| {
@@ -369,6 +385,22 @@ mod tests {
         let mut d = opus::Decoder::new(RATE, opus::Channels::Stereo).unwrap();
         let mut pcm = vec![0f32; FRAME * 2];
         assert_eq!(d.decode_float(&packets[1], &mut pcm, false).unwrap(), FRAME);
+    }
+
+    #[test]
+    fn a_stalled_connection_skips_to_the_newest_sound() {
+        let (tx, mut rx) = mpsc::channel(QUEUE);
+        // Keeping up: one waiting at most, nothing dropped.
+        tx.try_send(vec![1]).unwrap();
+        assert_eq!(newest(vec![0], &mut rx), [0]);
+        assert_eq!(newest(rx.try_recv().unwrap(), &mut rx), [1]);
+        // Stalled: ten waiting; what goes on is the newest few.
+        for i in 0..QUEUE as u8 {
+            tx.try_send(vec![i]).unwrap();
+        }
+        let next = rx.try_recv().unwrap();
+        assert_eq!(newest(next, &mut rx), [QUEUE as u8 - BEHIND as u8]);
+        assert_eq!(rx.len(), BEHIND - 1);
     }
 
     #[test]

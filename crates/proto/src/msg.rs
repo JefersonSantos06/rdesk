@@ -355,7 +355,8 @@ pub enum TunnelResp {
 /// The host's side of an audio stream ([`StreamOpen::Audio`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioHost {
-    /// Opus packets follow, each [`AudioHost::FRAME_MS`] long, at this rate and channel count.
+    /// Opus packets follow at this rate and channel count: [`AudioHost::FRAME_MS`] long from a
+    /// computer (a phone's are longer; each says its own length).
     Start { sample_rate: u32, channels: u8 },
     /// One Opus packet.
     Packet(Vec<u8>),
@@ -364,7 +365,8 @@ pub enum AudioHost {
 }
 
 impl AudioHost {
-    pub const FRAME_MS: u32 = 20;
+    /// Short, for little delay: the listener plays a packet only once all of it is here.
+    pub const FRAME_MS: u32 = 10;
 }
 
 /// What a client can do with the second frame format ([`StreamOpen::Acks2`]).
