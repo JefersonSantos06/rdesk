@@ -158,6 +158,18 @@ abrir na VM, baixe o arquivo em outro computador e copie para a VM, sem mudar o 
 (o nome diz qual é o servidor). Depois de instalado, o programa fica em
 `C:\Program Files\rdesk\rdesk.exe` (não entra no PATH).
 
+Para várias VMs, o script [`deploy/install-host-win7.ps1`](../../deploy/install-host-win7.ps1)
+faz tudo de uma vez: instala a raiz da Let's Encrypt, baixa o host certo (64 ou 32 bits),
+instala, cadastra com a chave, põe o `rdesk` no PATH e, com `-Port`, troca a porta UDP. No
+PowerShell como administrador, na pasta do script:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-host-win7.ps1 -Server rdesk.seu-dominio.com -Key rdk_COLE_A_CHAVE -Name "VM Win7 teste 1"
+```
+
+Se o download falhar (um PowerShell 2.0 sem o .NET atualizado não fala TLS 1.2), copie o
+`rdesk-host@….exe` para a pasta do script: ele usa esse arquivo em vez de baixar.
+
 O que muda nele:
 
 - a tela vem pelo GDI, mais lento que no Windows 10 (que usa a Desktop Duplication);
