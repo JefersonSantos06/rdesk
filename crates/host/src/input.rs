@@ -886,13 +886,58 @@ fn platform_backend() -> Result<Box<dyn Backend>> {
     if crate::wayland::active() {
         return Ok(Box::new(crate::wayland::Input::new()?));
     }
-    let enigo = enigo::Enigo::new(&enigo_settings())
-        .map_err(|e| anyhow::anyhow!("{e:?} (macOS: grant Accessibility; Linux: needs an X11 session)"))?;
+    // The display first: enigo takes the main one as it makes itself.
+    #[cfg(target_os = "macos")]
+    let enigo = Remade::new(main_display(), new_enigo()?);
+    #[cfg(not(target_os = "macos"))]
+    let enigo = new_enigo()?;
     Ok(Box::new(EnigoBackend {
         enigo,
         #[cfg(target_os = "linux")]
         x11: x11_locks::Locks::open(),
     }))
+}
+
+/// A value made for a `key` (the macOS enigo, for the main display it found when made), made
+/// again once the key changes.
+#[cfg(any(test, all(desktop, target_os = "macos")))]
+struct Remade<K, T> {
+    key: K,
+    value: T,
+}
+
+#[cfg(any(test, all(desktop, target_os = "macos")))]
+impl<K: PartialEq + std::fmt::Debug, T> Remade<K, T> {
+    fn new(key: K, value: T) -> Self {
+        Self { key, value }
+    }
+
+    /// The value for `key`, made again with `make` if the key changed. One that cannot be
+    /// made now leaves the old one, and the next call tries again.
+    fn get(&mut self, key: K, make: impl FnOnce() -> Result<T>) -> &mut T {
+        if key != self.key {
+            match make() {
+                Ok(value) => {
+                    tracing::info!("input injection made again: the main display is {key:?} now, was {:?}", self.key);
+                    self.value = value;
+                    self.key = key;
+                }
+                Err(e) => tracing::debug!("input injection not made again for display {key:?}: {e:#}"),
+            }
+        }
+        &mut self.value
+    }
+}
+
+/// The display macOS calls the main one now (the one with the menu bar, at 0,0).
+#[cfg(all(desktop, target_os = "macos"))]
+fn main_display() -> u32 {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+    }
+    // SAFETY: a plain query.
+    unsafe { CGMainDisplayID() }
 }
 
 /// enigo as the host uses it: what it types carries rdesk's mark.
@@ -902,7 +947,20 @@ fn enigo_settings() -> enigo::Settings {
 }
 
 #[cfg(all(desktop, not(windows)))]
+fn new_enigo() -> Result<enigo::Enigo> {
+    enigo::Enigo::new(&enigo_settings())
+        .map_err(|e| anyhow::anyhow!("{e:?} (macOS: grant Accessibility; Linux: needs an X11 session)"))
+}
+
+#[cfg(all(desktop, not(windows)))]
 struct EnigoBackend {
+    /// On macOS, made again when the main display changes: enigo turns the system's pointer
+    /// position around by the height of the main display it found when made, so after a
+    /// monitor is plugged in, unplugged or made the main one it would read the pointer (and
+    /// click) above where it is, and moves after a pause would jump it to the top.
+    #[cfg(target_os = "macos")]
+    enigo: Remade<u32, enigo::Enigo>,
+    #[cfg(not(target_os = "macos"))]
     enigo: enigo::Enigo,
     /// The X server, to ask it for Caps Lock.
     #[cfg(target_os = "linux")]
@@ -944,6 +1002,20 @@ mod x11_locks {
     }
 }
 
+#[cfg(all(desktop, target_os = "macos"))]
+impl EnigoBackend {
+    fn enigo(&mut self) -> &mut enigo::Enigo {
+        self.enigo.get(main_display(), new_enigo)
+    }
+}
+
+#[cfg(all(desktop, not(windows), not(target_os = "macos")))]
+impl EnigoBackend {
+    fn enigo(&mut self) -> &mut enigo::Enigo {
+        &mut self.enigo
+    }
+}
+
 #[cfg(all(desktop, not(windows)))]
 impl Backend for EnigoBackend {
     fn key(&mut self, key: Key, down: bool) -> Result<()> {
@@ -954,12 +1026,12 @@ impl Backend for EnigoBackend {
         let code = crate::keymap::evdev(key).map(|c| c + 8);
         let Some(code) = code else { return Ok(()) };
         let dir = if down { Direction::Press } else { Direction::Release };
-        self.enigo.raw(code, dir).map_err(|e| anyhow::anyhow!("{e:?}"))
+        self.enigo().raw(code, dir).map_err(|e| anyhow::anyhow!("{e:?}"))
     }
 
     fn mouse_abs(&mut self, x: i32, y: i32) -> Result<()> {
         use enigo::{Coordinate, Mouse};
-        self.enigo.move_mouse(x, y, Coordinate::Abs).map_err(|e| anyhow::anyhow!("{e:?}"))
+        self.enigo().move_mouse(x, y, Coordinate::Abs).map_err(|e| anyhow::anyhow!("{e:?}"))
     }
 
     fn button(&mut self, b: MouseButton, down: bool) -> Result<()> {
@@ -972,29 +1044,29 @@ impl Backend for EnigoBackend {
             MouseButton::Forward => Button::Forward,
         };
         let dir = if down { Direction::Press } else { Direction::Release };
-        self.enigo.button(btn, dir).map_err(|e| anyhow::anyhow!("{e:?}"))
+        self.enigo().button(btn, dir).map_err(|e| anyhow::anyhow!("{e:?}"))
     }
 
     fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
         use enigo::{Axis, Mouse};
         // enigo: positive = down / right.
         if dy != 0 {
-            self.enigo.scroll(-dy, Axis::Vertical).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            self.enigo().scroll(-dy, Axis::Vertical).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         }
         if dx != 0 {
-            self.enigo.scroll(dx, Axis::Horizontal).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            self.enigo().scroll(dx, Axis::Horizontal).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         }
         Ok(())
     }
 
     fn text(&mut self, s: &str) -> Result<()> {
         use enigo::Keyboard;
-        self.enigo.text(s).map_err(|e| anyhow::anyhow!("{e:?}"))
+        self.enigo().text(s).map_err(|e| anyhow::anyhow!("{e:?}"))
     }
 
     fn pointer(&mut self) -> Option<(i32, i32)> {
         use enigo::Mouse;
-        self.enigo.location().ok()
+        self.enigo().location().ok()
     }
 
     #[cfg(target_os = "linux")]
@@ -1017,6 +1089,29 @@ mod tests {
     }
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_value_is_made_again_when_what_it_was_made_for_changes() {
+        let mut made = 0;
+        let mut v = Remade::new(1, "first");
+        assert_eq!(*v.get(1, || unreachable!("same key: kept")), "first");
+        assert_eq!(
+            *v.get(2, || {
+                made += 1;
+                Ok("second")
+            }),
+            "second"
+        );
+        assert_eq!(*v.get(2, || unreachable!("made already for this key")), "second");
+        assert_eq!(made, 1);
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_made_again_is_kept_and_tried_next_time() {
+        let mut v = Remade::new(1, "first");
+        assert_eq!(*v.get(2, || anyhow::bail!("not now")), "first");
+        assert_eq!(*v.get(2, || Ok("second")), "second");
+    }
 
     #[test]
     fn pointer_maps_back_to_input_coordinates() {
