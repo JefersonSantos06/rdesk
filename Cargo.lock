@@ -6802,7 +6802,7 @@ dependencies = [
 
 [[package]]
 name = "rdesk"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6831,7 +6831,7 @@ dependencies = [
 
 [[package]]
 name = "rdesk-client"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6874,7 +6874,7 @@ dependencies = [
 
 [[package]]
 name = "rdesk-common"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6930,7 +6930,7 @@ dependencies = [
 
 [[package]]
 name = "rdesk-core"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "anyhow",
  "keyring",
@@ -6947,7 +6947,7 @@ dependencies = [
 
 [[package]]
 name = "rdesk-host"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -6996,7 +6996,7 @@ dependencies = [
 
 [[package]]
 name = "rdesk-mobile"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "anyhow",
  "flutter_rust_bridge",
@@ -7015,7 +7015,7 @@ dependencies = [
 
 [[package]]
 name = "rdesk-proto"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "postcard",
  "proptest",
@@ -7027,7 +7027,7 @@ dependencies = [
 
 [[package]]
 name = "rdesk-release"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -7042,7 +7042,7 @@ dependencies = [
 
 [[package]]
 name = "rdesk-server"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "anyhow",
  "axum",
