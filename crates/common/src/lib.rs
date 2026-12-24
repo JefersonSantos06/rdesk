@@ -16,6 +16,7 @@ pub mod release;
 pub mod ticket;
 pub mod tiles;
 pub mod transport;
+pub mod uplink;
 
 pub use rdesk_proto as proto;
 

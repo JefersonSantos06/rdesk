@@ -175,6 +175,9 @@ port = 7420              # UDP, para conexões diretas (LAN / porta redirecionad
 max_fps = 30
 jpeg_quality = 70
 clipboard = true
+# Com uma VPN ligada neste computador, só o rdesk acessa o servidor (e o relay) por fora dela,
+# pela placa de rede, para o computador continuar acessível. false: tudo dentro da VPN.
+around_vpn = true
 # false: este computador só é acessado; o app aqui não abre sessões em outros (também na rede local).
 open_sessions = true
 # Pedir permissão a quem estiver no computador antes de cada sessão (não pergunta com ele

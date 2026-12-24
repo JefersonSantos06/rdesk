@@ -1022,6 +1022,32 @@ impl HostPage {
                             );
                         }
                     }
+                    if let Some(v) = &st.vpn {
+                        if v.around {
+                            reach_line(
+                                ui,
+                                icons::CHECK_CIRCLE,
+                                p.success,
+                                t!(
+                                    "VPN on: the server is reached outside it",
+                                    "VPN ligada: o servidor é acessado por fora dela"
+                                ),
+                            )
+                            .on_hover_text(&v.name);
+                        } else {
+                            reach_line(
+                                ui,
+                                icons::WARNING,
+                                p.warning,
+                                t!(
+                                    "VPN on, and it blocks what goes outside it: this computer may be out of reach",
+                                    "VPN ligada, e ela bloqueia o que sai por fora: este computador pode ficar \
+                                     inacessível"
+                                ),
+                            )
+                            .on_hover_text(&v.name);
+                        }
+                    }
                     if direct {
                         reach_line(
                             ui,
@@ -1930,6 +1956,30 @@ impl HostPage {
             if by_server {
                 warn_line(ui, rdesk_common::account::managed_limit());
             }
+        });
+        ui.add_space(space::M);
+
+        // Staying within reach with a VPN on.
+        ui::card(ui, |ui| {
+            tall_row(
+                ui,
+                |ui| {
+                    ui.label(RichText::new(icons::GLOBE).size(ui::size::ICON + 4.0).color(p.muted));
+                    title_detail(
+                        ui,
+                        t!("Stay reachable with a VPN on", "Continuar acessível com VPN ligada"),
+                        Some(t!(
+                            "rdesk alone reaches your server outside the VPN; everything else stays in it. Turn it \
+                             off if your organization wants all traffic inside the VPN.",
+                            "Só o rdesk acessa o seu servidor por fora da VPN; todo o resto continua nela. Desligue \
+                             se a sua organização exige todo o tráfego dentro da VPN."
+                        )),
+                    );
+                },
+                |ui| {
+                    ui::toggle(ui, &mut cfg.around_vpn);
+                },
+            );
         });
         ui.add_space(space::M);
 

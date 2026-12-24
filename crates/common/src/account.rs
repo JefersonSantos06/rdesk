@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::config;
+use crate::uplink::Uplink;
 
 /// The accounts this person signed in to (one per server and user), and which one is in use.
 pub const ACCOUNTS_FILE: &str = "accounts.json";
@@ -477,6 +478,13 @@ pub fn here_proof(key: &iroh::SecretKey, user_id: i64, scope: api::Here) -> Stri
 impl Api {
     pub fn new(server: &str, token: Option<String>) -> Result<Self> {
         let http = http_client().timeout(Duration::from_secs(20)).build()?;
+        Ok(Self { base: normalize_server(server)?, token, here: None, http })
+    }
+
+    /// [`Self::new`], with the server reached through `uplink` (around a VPN).
+    pub fn via(server: &str, token: Option<String>, uplink: &Uplink) -> Result<Self> {
+        let proxy = reqwest::Proxy::all(uplink.proxy_url())?;
+        let http = http_client().timeout(Duration::from_secs(20)).proxy(proxy).build()?;
         Ok(Self { base: normalize_server(server)?, token, here: None, http })
     }
 

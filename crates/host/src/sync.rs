@@ -5,18 +5,26 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rdesk_common::account::{NotSignedIn, Registration};
+use rdesk_common::account::{Api, NotSignedIn, Registration};
 use rdesk_common::transport::Endpoint;
+use rdesk_common::uplink::{Uplink, Way};
 use rdesk_common::{t, tf};
 use rdesk_proto::api::AgentSync;
 
 use crate::control::Reporter;
 use crate::server::Server;
 
-pub(crate) async fn run(reg: Registration, ep: Endpoint, server: Arc<Server>, reporter: Reporter) {
-    let api = match reg.api() {
-        Ok(a) => a,
-        Err(e) => {
+pub(crate) async fn run(
+    reg: Registration,
+    ep: Endpoint,
+    server: Arc<Server>,
+    reporter: Reporter,
+    uplink: Option<Arc<Uplink>>,
+) {
+    let around = uplink.as_ref().map(|u| Api::via(&reg.server, Some(reg.token.clone()), u)).transpose();
+    let (plain, around) = match (reg.api(), around) {
+        (Ok(p), Ok(a)) => (p, a),
+        (Err(e), _) | (_, Err(e)) => {
             reporter.registration(Some(Err(format!("{e:#}"))));
             return;
         }
@@ -29,7 +37,11 @@ pub(crate) async fn run(reg: Registration, ep: Endpoint, server: Arc<Server>, re
     // The newest version offered so far (the server answers at once only for a newer one).
     let mut update_seen = String::new();
     let mut macs = Vec::new();
+    let mut way = uplink.as_ref().map(|u| u.watch());
     loop {
+        // Only around a VPN: otherwise the system's own settings (a proxy, say) count.
+        let outside = way.as_mut().is_some_and(|w| matches!(*w.borrow_and_update(), Way::Around(_)));
+        let api = around.as_ref().filter(|_| outside).unwrap_or(&plain);
         if macs.is_empty() || cursor == 0 {
             macs = tokio::task::spawn_blocking(crate::wake::local_macs).await.unwrap_or_default();
         }
@@ -61,6 +73,11 @@ pub(crate) async fn run(reg: Registration, ep: Endpoint, server: Arc<Server>, re
         let reply = tokio::select! {
             r = api.agent_sync(&req) => r,
             _ = server.sync_now.notified() => {
+                requeue(&server, req);
+                continue;
+            }
+            // A VPN came or went: this poll may never hear its answer.
+            _ = way_changed(&mut way) => {
                 requeue(&server, req);
                 continue;
             }
@@ -167,4 +184,13 @@ pub(crate) async fn run(reg: Registration, ep: Endpoint, server: Arc<Server>, re
             }
         }
     }
+}
+
+async fn way_changed(way: &mut Option<tokio::sync::watch::Receiver<Way>>) {
+    if let Some(w) = way
+        && w.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }

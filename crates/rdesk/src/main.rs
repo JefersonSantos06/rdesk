@@ -806,6 +806,14 @@ fn service_cmd(cmd: ServiceCmd) -> Result<()> {
                         if let Some(r) = &s.relay {
                             println!("Relay: {}", r.as_ref().unwrap_or_else(|e| e));
                         }
+                        if let Some(v) = &s.vpn {
+                            let how = if v.around {
+                                "the server is reached outside it"
+                            } else {
+                                "it blocks the way outside it"
+                            };
+                            println!("VPN: {} ({how})", v.name);
+                        }
                         if let Some(sess) = &s.session {
                             println!("In use by {} from {}", sess.client, sess.peer);
                         }

@@ -70,6 +70,14 @@ pub struct HostEvent {
     pub warning: bool,
 }
 
+/// A VPN that has this computer's routes, and how the server is reached meanwhile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VpnStatus {
+    pub name: String,
+    /// On the network card, outside the VPN; otherwise through it.
+    pub around: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostStatus {
     pub state: HostState,
@@ -77,6 +85,9 @@ pub struct HostStatus {
     pub fingerprint: Option<[u8; 32]>,
     /// `None`: no relay configured (or not known yet); `Ok(url)`: registered; `Err`: unreachable.
     pub relay: Option<Result<String, String>>,
+    /// A VPN on this computer has the routes.
+    #[serde(default)]
+    pub vpn: Option<VpnStatus>,
     /// Registered with a server: `Ok("name on server")`, `Err` when the server refused it.
     pub registration: Option<Result<String, String>>,
     /// Asking a server to add it (not registered yet): what is happening, e.g. waiting for
@@ -167,6 +178,10 @@ impl Reporter {
 
     pub fn relay(&self, r: Option<Result<String, String>>) {
         self.update(|st| st.relay = r);
+    }
+
+    pub fn vpn(&self, v: Option<VpnStatus>) {
+        self.update(|st| st.vpn = v);
     }
 
     pub fn registration(&self, r: Option<Result<String, String>>) {

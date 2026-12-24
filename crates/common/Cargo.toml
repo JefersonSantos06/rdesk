@@ -58,6 +58,17 @@ base64 = "0.23.1"
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
 
+# Going around a VPN (`uplink`): the network cards (the version netwatch already uses), and
+# sockets that keep to one of them.
+[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
+netdev = { version = "0.47", default-features = false }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
 # Android: the HTTPS roots built into the app (see `account::http_client`), and H.264
 # decoding by the phone's own decoder (`h264_android`).
 [target.'cfg(target_os = "android")'.dependencies]

@@ -183,6 +183,10 @@ pub struct HostConfig {
     /// Registered with a server: besides the server's ticket, also ask for this computer's
     /// own password or SSH key (an extra lock).
     pub require_local: bool,
+    /// While a VPN on this computer has the routes, reach the server and its relay on the
+    /// network card, outside the VPN, so this computer stays reachable. Off: everything goes
+    /// through the VPN, for networks whose rules ask for it.
+    pub around_vpn: bool,
     pub transport: TransportTuning,
     /// Join a server without anyone signing in on this computer.
     #[serde(skip_serializing_if = "EnrollConfig::is_empty")]
@@ -421,6 +425,7 @@ impl Default for HostConfig {
             jpeg_quality: 70,
             clipboard: true,
             require_local: false,
+            around_vpn: true,
             transport: TransportTuning::default(),
             enroll: EnrollConfig::default(),
             direct: DirectConfig::default(),

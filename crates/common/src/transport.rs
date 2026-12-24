@@ -21,9 +21,10 @@ pub use iroh::Endpoint;
 pub use iroh::SecretKey;
 use iroh::endpoint::{BindOpts, IdleTimeout, MtuDiscoveryConfig, QuicTransportConfig, presets};
 pub use iroh::endpoint::{Connection, ConnectionError, Incoming, IncomingAddr, RecvStream, SendStream, VarInt};
-use iroh::{EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl};
+use iroh::{EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, Watcher as _};
 
 use crate::config::{self, Congestion, NetworkConfig, TransportTuning};
+use crate::uplink::Uplink;
 
 /// Label for the TLS exporter that binds authentication to this QUIC connection.
 pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-rdesk-auth-v1";
@@ -199,9 +200,20 @@ const PORT_RELEASE_WAIT: Duration = Duration::from_secs(3);
 /// Create an endpoint. `key` is the host identity (clients pass `None`: a fresh key
 /// per process, since only the host's ID matters to rdesk).
 pub async fn bind(key: Option<SecretKey>, net: &NetworkConfig, t: &TransportTuning, role: Role) -> Result<Endpoint> {
+    bind_via(key, net, t, role, None).await
+}
+
+/// [`bind`], with the relay reached through `uplink` (around a VPN when one has the routes).
+pub async fn bind_via(
+    key: Option<SecretKey>,
+    net: &NetworkConfig,
+    t: &TransportTuning,
+    role: Role,
+    uplink: Option<&Uplink>,
+) -> Result<Endpoint> {
     let started = Instant::now();
     loop {
-        match bind_once(key.clone(), net, t, role).await {
+        match bind_once(key.clone(), net, t, role, uplink).await {
             Err(e) if e.downcast_ref::<PortInUse>().is_some() && started.elapsed() < PORT_RELEASE_WAIT => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -218,13 +230,22 @@ pub async fn bind(key: Option<SecretKey>, net: &NetworkConfig, t: &TransportTuni
 #[error("UDP port {0} is already in use (is another rdesk host running?)")]
 struct PortInUse(u16);
 
-async fn bind_once(key: Option<SecretKey>, net: &NetworkConfig, t: &TransportTuning, role: Role) -> Result<Endpoint> {
+async fn bind_once(
+    key: Option<SecretKey>,
+    net: &NetworkConfig,
+    t: &TransportTuning,
+    role: Role,
+    uplink: Option<&Uplink>,
+) -> Result<Endpoint> {
     let is_host = matches!(role, Role::Host { .. });
     let mut b = Endpoint::builder(presets::Minimal)
         .relay_mode(relay_mode(net)?)
         .transport_config(transport_config(t, is_host)?);
     if let Some(k) = key {
         b = b.secret_key(k);
+    }
+    if let Some(u) = uplink {
+        b = b.proxy_url(u.proxy_url());
     }
     let port = host_port(role);
     if is_host {
@@ -255,6 +276,34 @@ fn host_port(role: Role) -> u16 {
     match role {
         Role::Host { port } => port,
         Role::Client => 0,
+    }
+}
+
+/// Wait until being connected to the relay is no longer what was `said` of it (`None`: nothing
+/// yet), and say what it is now: connected, or why not. A break shorter than `grace` does not
+/// count: iroh connects again by itself.
+pub async fn relay_change(ep: &Endpoint, said: Option<bool>, grace: Duration) -> Result<(), String> {
+    let mut status = ep.home_relay_status();
+    let mut down_since = None;
+    loop {
+        let relays = status.get();
+        if relays.iter().any(|r| r.is_connected()) {
+            down_since = None;
+            if said != Some(true) {
+                return Ok(());
+            }
+        } else {
+            let since = *down_since.get_or_insert_with(Instant::now);
+            if said != Some(false) && since.elapsed() >= grace {
+                let why = relays.iter().find_map(|r| r.last_error().map(|e| format!("{e:#}")));
+                return Err(why.unwrap_or_else(|| format!("no answer within {} s", grace.as_secs())));
+            }
+        }
+        // Changes wake it; the time alone matters while the relay is away.
+        let _ = tokio::time::timeout(Duration::from_secs(1), status.updated()).await;
+        if ep.is_closed() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 

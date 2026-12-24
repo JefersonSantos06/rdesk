@@ -13,13 +13,14 @@ use rdesk_common::auth::{self, AuthKind, FailureLimiter, HostAuthConfig, OpaqueS
 use rdesk_common::config::{self, DirectConfig, HostConfig, format_host_id};
 use rdesk_common::ticket::{TicketPolicy, TicketUser};
 use rdesk_common::transport::{self, Connection, HostIdentity, Incoming, IncomingAddr, Role, close};
+use rdesk_common::uplink::{Uplink, Way};
 use rdesk_common::{t, tf};
 use rdesk_proto::{ClientMsg, HostInfo, HostMsg, MAX_CONTROL_MSG, Perm, expect_msg, write_msg};
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
 use crate::capture::Capturer;
-use crate::control::{Ctl, HostState, Reporter, SessionInfo};
+use crate::control::{Ctl, HostState, Reporter, SessionInfo, VpnStatus};
 use crate::input::Injector;
 use crate::session::{self, Kind, Shared};
 
@@ -577,7 +578,20 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
 
     let _ = server.shared.server.set(Arc::downgrade(&server));
 
-    let ep = transport::bind(Some(identity.secret_key()), &net, &cfg.transport, Role::Host { port: cfg.port }).await?;
+    // The server stays within reach while a VPN has this computer's routes. Not essential:
+    // without it the host works as the system routes it.
+    let uplink = match (&registration, &net.relay) {
+        (Some(reg), Some(relay)) if cfg.around_vpn => match Uplink::start(&[relay.clone(), reg.server.clone()]).await {
+            Ok(u) => Some(Arc::new(u)),
+            Err(e) => {
+                tracing::warn!("no way around a VPN: {e:#}");
+                None
+            }
+        },
+        _ => None,
+    };
+    let role = Role::Host { port: cfg.port };
+    let ep = transport::bind_via(Some(identity.secret_key()), &net, &cfg.transport, role, uplink.as_deref()).await?;
     // Announced on the local network (opt-in): others connect with the host ID alone.
     if server.direct.as_ref().is_some_and(|d| d.mdns) {
         match transport::local_discovery(&ep, true) {
@@ -609,36 +623,46 @@ pub async fn serve(opts: RunOpts, reporter: Reporter, mut outer: mpsc::Unbounded
         let (ep, net, reporter) = (ep.clone(), net.clone(), reporter.clone());
         holders.push(tokio::spawn(async move {
             let relay = net.relay.clone().unwrap_or_default();
-            match transport::wait_relay(&ep, &net, Duration::from_secs(10)).await {
-                Ok(true) => {
-                    reporter.relay(Some(Ok(relay.clone())));
-                    reporter.event(tf!("Connected to the relay {relay}", "Conectado ao relay {relay}"), false);
+            if transport::relay_url(&net).ok().flatten().is_none() {
+                reporter.relay(None);
+                reporter.event(
+                    t!(
+                        "Not registered with an rdesk server: reachable only by address (LAN)",
+                        "Não cadastrado em um servidor rdesk: acessível só pelo endereço (rede local)"
+                    ),
+                    true,
+                );
+                return;
+            }
+            // For as long as the host runs: a relay lost later is said too, not only at start.
+            let mut said = None;
+            loop {
+                let up = transport::relay_change(&ep, said, RELAY_GRACE).await;
+                match &up {
+                    Ok(()) => {
+                        reporter.relay(Some(Ok(relay.clone())));
+                        reporter.event(tf!("Connected to the relay {relay}", "Conectado ao relay {relay}"), false);
+                    }
+                    Err(e) => {
+                        reporter.relay(Some(Err(e.clone())));
+                        reporter.event(
+                            tf!(
+                                "Relay {relay}: {e} (direct connections still work)",
+                                "Relay {relay}: {e} (conexões diretas continuam funcionando)"
+                            ),
+                            true,
+                        );
+                    }
                 }
-                Ok(false) => {
-                    reporter.relay(None);
-                    reporter.event(
-                        t!(
-                            "Not registered with an rdesk server: reachable only by address (LAN)",
-                            "Não cadastrado em um servidor rdesk: acessível só pelo endereço (rede local)"
-                        ),
-                        true,
-                    );
-                }
-                Err(e) => {
-                    reporter.relay(Some(Err(format!("{e:#}"))));
-                    reporter.event(
-                        tf!(
-                            "Relay {relay}: {e:#} (direct connections still work)",
-                            "Relay {relay}: {e:#} (conexões diretas continuam funcionando)"
-                        ),
-                        true,
-                    );
-                }
+                said = Some(up.is_ok());
             }
         }));
     }
+    if let Some(u) = &uplink {
+        holders.push(tokio::spawn(report_vpn(u.watch(), reporter.clone())));
+    }
     if let Some(reg) = registration {
-        holders.push(tokio::spawn(crate::sync::run(reg, ep.clone(), server.clone(), reporter.clone())));
+        holders.push(tokio::spawn(crate::sync::run(reg, ep.clone(), server.clone(), reporter.clone(), uplink.clone())));
     }
     {
         let (ep, server) = (ep.clone(), server.clone());
@@ -1104,6 +1128,42 @@ impl Server {
         }
         self.sync_now.notify_one();
         Ok(())
+    }
+}
+
+/// The relay is said to be away only after this long (iroh gives one attempt 10 s).
+const RELAY_GRACE: Duration = Duration::from_secs(12);
+
+/// Tell the app and the log of events about a VPN that has the routes, and how it is dealt with.
+async fn report_vpn(mut way: tokio::sync::watch::Receiver<Way>, reporter: Reporter) {
+    let mut had = false;
+    loop {
+        let now = way.borrow_and_update().clone();
+        reporter.vpn(now.vpn().map(|name| VpnStatus { name: name.into(), around: matches!(now, Way::Around(_)) }));
+        match &now {
+            Way::Around(a) => reporter.event(
+                tf!(
+                    "VPN on ({}): the server is reached outside it, on {}",
+                    "VPN ligada ({}): o servidor é acessado por fora dela, por {}",
+                    a.vpn,
+                    a.card
+                ),
+                false,
+            ),
+            Way::Through(v) => reporter.event(
+                tf!(
+                    "VPN on ({v}) and it blocks what goes outside it: this computer may be out of reach",
+                    "VPN ligada ({v}) e ela bloqueia o que sai por fora: este computador pode ficar inacessível"
+                ),
+                true,
+            ),
+            Way::Normal if had => reporter.event(t!("VPN off", "VPN desligada"), false),
+            Way::Normal => {}
+        }
+        had = now != Way::Normal;
+        if way.changed().await.is_err() {
+            return;
+        }
     }
 }
 

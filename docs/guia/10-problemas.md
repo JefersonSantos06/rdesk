@@ -45,6 +45,16 @@ Confira **no computador que deveria estar online**:
 6. **Linux só acessado**: `systemctl --user status rdesk-host`. Precisa da sessão gráfica
    (X11) aberta: configure o login automático.
 
+**Aparece online, mas não conecta, com uma VPN ligada nele**
+O rdesk contorna a VPN sozinho: acessa o seu servidor pela placa de rede, e o resto do
+computador continua na VPN. *Este computador* mostra **VPN ligada: o servidor é acessado por
+fora dela**. A sessão pode ficar mais lenta, porque passa pelo relay.
+
+- O aviso diz que a VPN **bloqueia o que sai por fora**? Desligue o bloqueio dela (o *kill
+  switch*) ou a VPN. O rdesk volta a tentar por fora a cada minuto.
+- Confira se **Continuar acessível com VPN ligada** está ligado (*Este computador → Segurança*,
+  ou `around_vpn` no `host.toml`).
+
 ## Conecta, mas…
 
 **…a tela fica preta, ou "nenhum monitor"**
